@@ -41,12 +41,6 @@ patchesJson6902:
   - target:
       group: rbac.authorization.k8s.io
       kind: ClusterRoleBinding
-      name: proxy-rolebinding
-      version: v1
-    path: patch_serviceaccount.yaml
-  - target:
-      group: rbac.authorization.k8s.io
-      kind: ClusterRoleBinding
       name: webhook-manager-rolebinding
       version: v1
     path: patch_serviceaccount.yaml
