@@ -192,20 +192,13 @@ kind: ClusterRole
 metadata:
   labels:
     control-plane: capmaas-controller-manager
-  name: capmaas-proxy-role
+  name: capmaas-pprof-reader
 rules:
-- apiGroups:
-  - authentication.k8s.io
-  resources:
-  - tokenreviews
+- nonResourceURLs:
+  - /debug/pprof
+  - /debug/pprof/*
   verbs:
-  - create
-- apiGroups:
-  - authorization.k8s.io
-  resources:
-  - subjectaccessreviews
-  verbs:
-  - create
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -233,21 +226,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: capmaas-manager-role
-subjects:
-- kind: ServiceAccount
-  name: capmaas-manager
-  namespace: cluster-api-provider-maas-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  labels:
-    control-plane: capmaas-controller-manager
-  name: capmaas-proxy-rolebinding
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: capmaas-proxy-role
 subjects:
 - kind: ServiceAccount
   name: capmaas-manager
