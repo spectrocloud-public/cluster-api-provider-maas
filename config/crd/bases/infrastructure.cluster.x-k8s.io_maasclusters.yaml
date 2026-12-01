@@ -90,8 +90,8 @@ spec:
                     description: |-
                       AutoRefresh refreshes an already-initialized host whose LXD snap is older
                       than TargetVersion, one host at a time. Nil or false leaves those hosts
-                      unchanged. A new host still gets TargetVersion, including when the OS image
-                      already has an older snap.
+                      unchanged. A new host still gets TargetVersion, including when a snap is
+                      already present on the node.
                     type: boolean
                   enabled:
                     default: false
