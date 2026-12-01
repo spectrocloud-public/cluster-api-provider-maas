@@ -139,7 +139,7 @@ func TestMachine(t *testing.T) {
 					mockMachineReleaser.EXPECT().Release(gomock.Any()).Return(mockMachine, nil)
 				}
 
-				err := s.ReleaseMachine("abc123", tt.mode)
+				err := s.ReleaseMachine(context.Background(), "abc123", ReleaseOptions{EraseMode: tt.mode})
 				if tt.expectError {
 					g.Expect(err).To(HaveOccurred())
 					g.Expect(err.Error()).To(ContainSubstring("unsupported erase mode"))
