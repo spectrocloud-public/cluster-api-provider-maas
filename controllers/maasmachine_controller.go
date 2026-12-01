@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spectrocloud/maas-client-go/maasclient"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/go-logr/logr"
@@ -72,6 +71,16 @@ type MaasMachineReconciler struct {
 	// evacuationState deduplicates the "waiting for HMC" log: one line per
 	// distinct HostEvacuationReady state, not one every 10s.
 	evacuationState evacuationStateTracker
+
+	// Release policy. Zero values fall back to maint.DefaultReleaseConfig.
+	ReleaseAPITimeout      time.Duration
+	ReleaseRetryBudget     time.Duration
+	OrphanOnDeadHost       bool
+	DeadParentReleaseGrace time.Duration
+
+	// Test seams for the out-of-band guest path; nil uses the MAAS client.
+	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
+	deleteGuestVMsFunc func(context.Context, *scope.ClusterScope, []guestVM, time.Duration) error
 }
 
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines,verbs=get;list;watch;create;update;patch;delete
@@ -271,12 +280,19 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	if clusterScope != nil && clusterScope.MaasCluster != nil {
 		eraseMode = clusterScope.MaasCluster.Spec.EraseDisksOnRelease
 	}
-	if err := r.tryReleaseWithVMHostHandling(context.Background(), machineScope, clusterScope, machineSvc, m, eraseMode); err != nil {
-		return ctrl.Result{}, err
+	res, orphaned, err := r.releaseMachineWithPolicy(ctx, machineScope, clusterScope, machineSvc, m, eraseMode)
+	if orphaned {
+		return ctrl.Result{}, nil
+	}
+	if err != nil || !res.IsZero() {
+		return res, err
 	}
 
-	// If this is an LXD VM, delete it after successful release
-	r.maybeDeleteDynamicLXDVM(clusterScope, machineScope, m.ID)
+	// If this is an LXD VM, delete its MAAS record after release. A failed
+	// record delete keeps the finalizer and retries.
+	if res, err := r.maybeDeleteDynamicLXDVM(ctx, machineSvc, machineScope, m.ID); err != nil || !res.IsZero() {
+		return res, err
+	}
 
 	// HMC keeps noschedule through completion; release owns its removal now
 	// that the host is no longer under evacuation.
@@ -308,11 +324,11 @@ func (r *MaasMachineReconciler) shouldGateFinalizerRemoval(maasMachine *infrav1b
 
 // bestEffortUnregisterLXDHost unregisters the LXD VM host if possible, logging any errors
 func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, m *infrav1beta1.Machine) {
-	api := clusterScope.GetMaasClientIdentity()
 	hostName := canonicalLXDHostName(m.Hostname)
-	if hostName == "lxd-host-" {
+	if hostName == "lxd-host-" || clusterScope == nil {
 		return
 	}
+	api := clusterScope.GetMaasClientIdentity()
 	if uerr := lxd.UnregisterLXDHostByNameWithMaasClient(api.Token, api.URL, hostName); uerr != nil {
 		machineScope.Error(uerr, "best-effort unregister of LXD VM host before release failed", "hostName", hostName)
 		return
