@@ -266,6 +266,10 @@ func (r *MaasMachineReconciler) reconcileDelete(_ context.Context, machineScope 
 	// If this is an LXD VM, delete it after successful release
 	r.maybeDeleteDynamicLXDVM(clusterScope, machineScope, m.ID)
 
+	// HMC keeps noschedule through completion; release owns its removal now
+	// that the host is no longer under evacuation.
+	r.removeNoScheduleAfterRelease(machineScope, m.ID)
+
 	// Finalize deletion: mark conditions, event, and remove finalizer
 	r.finalizeMachineDeletion(machineScope, maasMachine, m.ID)
 
@@ -382,6 +386,24 @@ func (r *MaasMachineReconciler) maybeDeleteDynamicLXDVM(clusterScope *scope.Clus
 		return
 	}
 	machineScope.Info("Successfully deleted LXD VM after release", "system-id", systemID)
+}
+
+// removeNoScheduleAfterRelease removes the HMC/placement tag from a released
+// host. The tag is kept during evacuation so placement cannot put a VM on a
+// host that is about to be released.
+func (r *MaasMachineReconciler) removeNoScheduleAfterRelease(machineScope *scope.MachineScope, systemID string) {
+	mm := machineScope.MaasMachine
+	if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
+		return
+	}
+	maasClient, err := maintenance.NewMAASClient(r.Client, mm.Namespace)
+	if err != nil {
+		machineScope.Error(err, "failed to create MAAS client for noschedule cleanup", "systemID", systemID)
+		return
+	}
+	if err := maintenance.NewTagService(maasClient).RemoveTagFromHost(systemID, maintenance.TagHostNoSchedule); err != nil {
+		machineScope.Error(err, "failed to remove noschedule after release", "systemID", systemID)
+	}
 }
 
 // finalizeMachineDeletion marks conditions, records event, and removes the finalizer

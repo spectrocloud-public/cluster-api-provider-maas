@@ -61,6 +61,8 @@ var (
 	webhookPort          int
 	watchNamespace       string
 	clusterRole          string
+
+	hmcEvacuationTimeout time.Duration
 )
 
 const (
@@ -210,9 +212,10 @@ func main() {
 		// PCP-5336: Wire HMC controller when cluster-role is set to hcp
 		if clusterRole == HCPClusterRoleValue {
 			if err := (&controllers.HMCMaintenanceReconciler{
-				Client: mgr.GetClient(),
-				Log:    ctrl.Log.WithName("controllers").WithName("HMC"),
-				Scheme: mgr.GetScheme(),
+				Client:            mgr.GetClient(),
+				Log:               ctrl.Log.WithName("controllers").WithName("HMC"),
+				Scheme:            mgr.GetScheme(),
+				EvacuationTimeout: hmcEvacuationTimeout,
 			}).SetupWithManager(ctx, mgr, concurrency(1)); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "HMC")
 				os.Exit(1)
@@ -266,6 +269,8 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&clusterRole, "cluster-role", "",
 		"Role of this cluster: 'hcp' (Host Control Plane) or 'wlc' (Workload Cluster). When set to 'wlc', enables VM evacuation controller.",
 	)
+	fs.DurationVar(&hmcEvacuationTimeout, "hmc-evacuation-timeout", 120*time.Minute,
+		"How long HMC waits for evacuation gates before halting with EvacuationTimedOut.")
 
 	feature.MutableGates.AddFlag(fs)
 }

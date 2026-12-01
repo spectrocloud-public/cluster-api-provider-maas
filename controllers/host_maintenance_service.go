@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -106,29 +107,39 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	return true, vms, nil
 }
 
-// ClearMaintenanceTagsAndRemoveFinalizer clears maintenance tags and removes the evacuation finalizer
-func (s *HostMaintenanceService) ClearMaintenanceTagsAndRemoveFinalizer(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, log logr.Logger) error {
+// ClearMaintenanceTags removes the maintenance and session op tags from the
+// host. maas-lxd-host-noschedule is intentionally kept: the MaasMachine
+// controller removes it after the host release succeeds.
+func (s *HostMaintenanceService) ClearMaintenanceTags(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, opID string, log logr.Logger) error {
 	if maasMachine.Spec.SystemID == nil {
 		return fmt.Errorf("maasMachine has no systemID")
 	}
-	hostSystemID := *maasMachine.Spec.SystemID
+	return s.clearMaintenanceTags(ctx, *maasMachine.Spec.SystemID, opID, log)
+}
 
-	// Clear maintenance tags
-	if err := s.clearMaintenanceTags(ctx, hostSystemID, log); err != nil {
-		log.Error(err, "failed to clear maintenance tags")
-		return err
+// DeleteSessionTagDefinitions removes the op and ready-op tag definitions.
+// maas-client-go v0.1.9-beta1 has no Tags.Delete yet, so this is a no-op until
+// the client bump; the assignment cleanup above still removes them from hosts
+// and VMs. A 404 from the client counts as done.
+func (s *HostMaintenanceService) DeleteSessionTagDefinitions(opID string, log logr.Logger) {
+	if opID == "" {
+		return
 	}
-
-	// Remove finalizer
-	log.Info("Removing host evacuation finalizer")
-	maasMachine.Finalizers = removeString(maasMachine.Finalizers, HostEvacuationFinalizer)
-	if err := s.client.Update(ctx, maasMachine); err != nil {
-		log.Error(err, "failed to remove finalizer")
-		return err
+	deleter, ok := s.tagService.(interface{ DeleteTagDefinition(string) error })
+	if !ok {
+		log.Info("tag definition deletion is not supported by this maas-client-go version; skipping", "opID", opID)
+		return
 	}
-
-	log.Info("Host evacuation completed successfully")
-	return nil
+	for _, tag := range []string{maint.BuildOpTag(opID), maint.BuildVMReadyOpTag(opID)} {
+		err := deleter.DeleteTagDefinition(tag)
+		switch {
+		case err == nil, maint.IsTagNotFound(err):
+		case errors.Is(err, maint.ErrTagDefinitionDeleteUnsupported):
+			log.Info("tag definition deletion is not supported by this maas-client-go version; skipping", "tag", tag)
+		default:
+			log.Error(err, "failed to delete session tag definition", "tag", tag, "opID", opID)
+		}
+	}
 }
 
 // isHostMachine checks if the MaasMachine is a host (not a VM)
@@ -396,7 +407,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(ctx context.Context, hostSyst
 }
 
 // clearMaintenanceTags clears maintenance-related tags from the host
-func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID string, log logr.Logger) error {
+func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID, opID string, log logr.Logger) error {
 	// Get current machine details to check existing tags
 	hostDetails, err := s.inventoryService.GetHost(hostSystemID)
 	if err != nil {
@@ -404,10 +415,11 @@ func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostS
 		return err
 	}
 
-	// Clear static maintenance tags
+	// Clear the maintenance and current op tags but keep noschedule; the
+	// MaasMachine controller owns it until the host release succeeds.
 	maintenanceTags := []string{
 		maint.TagHostMaintenance,
-		maint.TagHostNoSchedule,
+		maint.BuildOpTag(opID),
 	}
 
 	for _, tag := range maintenanceTags {
