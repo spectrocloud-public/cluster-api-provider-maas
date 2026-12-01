@@ -42,6 +42,7 @@ func TestEnsureLXDScript(t *testing.T) {
 		{name: "records the version when autoRefresh is off", fragment: "if [[ -n \"${CUR}\" ]]; then label_version \"${CUR}\"; fi", want: true},
 		{name: "autoRefresh off still aligns a new host below the target", fragment: "this is a new host below ${LXD_TARGET_VERSION}; aligning to the target", want: true},
 		{name: "autoRefresh off leaves initialized hosts unchanged", fragment: "[[ \"${INIT}\" == \"true\" || \"${AT_TARGET}\" == \"true\" ]]", want: true},
+		{name: "does not treat a failed node GET as uninitialized", fragment: "retrying before deciding autoRefresh", want: true},
 		{name: "reads the refresh target from the channel", fragment: "snap info lxd", want: true},
 		{name: "retries a failed store read before the long wait", fragment: "(attempt ${attempt}/4)", want: true},
 		{name: "keeps the store error for the log", fragment: "snap info lxd 2>/dev/null", want: false},
