@@ -46,7 +46,7 @@ server. The endpoint also serves `/debug/flags/v`, which changes the log level a
 behind the same authorisation.
 
 To collect a profile, bind a ServiceAccount to the shipped `pprof-reader` ClusterRole
-(`capmaas-pprof-reader` in the Spectro bundle) and use its token:
+(installed as `capmaas-pprof-reader`) and use its token:
 
 ```bash
 kubectl -n <namespace> create serviceaccount pprof-collector
@@ -55,7 +55,9 @@ kubectl create clusterrolebinding pprof-collector --clusterrole=capmaas-pprof-re
 TOKEN=$(kubectl -n <namespace> create token pprof-collector)
 kubectl -n <namespace> port-forward deploy/capmaas-controller-manager 8443:8443 &
 curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/debug/pprof/heap > heap.pb.gz
+kill %1
 kubectl delete clusterrolebinding pprof-collector
+kubectl -n <namespace> delete serviceaccount pprof-collector
 ```
 
 ## LXD Integration
