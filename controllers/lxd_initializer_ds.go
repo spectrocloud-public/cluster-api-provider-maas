@@ -63,8 +63,8 @@ var lxdTargetPattern = regexp.MustCompile(`^5\.0\.[0-9]+$`)
 // lxdVersionPolicy decides whether a host is refreshed and what it is refreshed to.
 type lxdVersionPolicy struct {
 	AutoRefresh bool
-	// Target is the server version installed on new hosts and refreshed hosts. A
-	// host below it is refreshed when AutoRefresh is true.
+	// Target is the server version installed on new hosts and, when AutoRefresh
+	// is true, on already-initialized hosts older than it.
 	Target string
 	// TargetError explains why the configured target was rejected. AutoRefresh is
 	// false when it is set.
