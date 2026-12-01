@@ -43,12 +43,12 @@ const (
 	cmKeyEvictionStarted            = "evictionStarted"            // Set when Step 4 claims the session and starts eviction
 
 	// Exported keys for external use (e.g., machine.go, vmevacuation_controller.go)
-	CmKeyOpID             = cmKeyOpID
-	CmKeyStatus           = cmKeyStatus
-	CmKeyNewVMSystemID    = cmKeyNewVMSystemID
-	CmKeyCurrentHost      = cmKeyCurrentHost
-	CmKeyStartedAt        = cmKeyStartedAt
-	CmKeyEvictionStarted  = cmKeyEvictionStarted
+	CmKeyOpID            = cmKeyOpID
+	CmKeyStatus          = cmKeyStatus
+	CmKeyNewVMSystemID   = cmKeyNewVMSystemID
+	CmKeyCurrentHost     = cmKeyCurrentHost
+	CmKeyStartedAt       = cmKeyStartedAt
+	CmKeyEvictionStarted = cmKeyEvictionStarted
 
 	// Optional trigger keys to initiate a session
 	CmKeyTriggerStart = "start"
@@ -193,24 +193,35 @@ func StartSession(ctx context.Context, c client.Client, namespace, currentHost s
 	return st, nil
 }
 
-// CompleteSession marks the current session as completed and clears all session data.
-func CompleteSession(ctx context.Context, c client.Client, namespace string) error {
-	st, _, err := LoadSession(ctx, c, namespace)
+// CompleteSession marks the current session as completed and clears its
+// runtime data. It is a compare-and-swap: it returns false and does nothing
+// when the session names another host or opID.
+func CompleteSession(ctx context.Context, c client.Client, namespace, host, opID string) (bool, error) {
+	st, cm, err := LoadSession(ctx, c, namespace)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if st.Status == StatusCompleted {
-		return nil // Already completed
+	if cm == nil || st.Status != StatusActive {
+		return true, nil
 	}
-
-	// Clear all session data
-	st.Status = StatusCompleted
-	st.ActiveSessions = 0
-	st.CurrentHost = "" // Clear the current host
-	st.AffectedWLCClusters = []string{}
-	st.PendingReadyVMReplacements = []string{}
-
-	return SaveSession(ctx, c, namespace, st)
+	if host != "" && st.CurrentHost != host {
+		return false, nil
+	}
+	if opID != "" && st.OpID != opID {
+		return false, nil
+	}
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
+	}
+	cm.Data[cmKeyStatus] = string(StatusCompleted)
+	cm.Data[cmKeyActiveSessions] = "0"
+	cm.Data[cmKeyCurrentHost] = ""
+	cm.Data[cmKeyAffectedWLCClusters] = "[]"
+	cm.Data[cmKeyPendingReadyVMReplacements] = "[]"
+	if err := c.Update(ctx, cm); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ShouldStartFromTrigger inspects optional trigger fields in the session CM.

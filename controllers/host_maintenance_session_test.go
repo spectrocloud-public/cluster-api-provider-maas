@@ -1,0 +1,263 @@
+/*
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controllers
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+
+	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
+	maint "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
+)
+
+func hmcTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("core AddToScheme: %v", err)
+	}
+	if err := clusterv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("cluster AddToScheme: %v", err)
+	}
+	if err := infrav1beta1.AddToScheme(scheme); err != nil {
+		t.Fatalf("infra AddToScheme: %v", err)
+	}
+	return scheme
+}
+
+func hostMaasMachine(ownerDeleting bool, completed bool) (*infrav1beta1.MaasMachine, *clusterv1.Machine) {
+	machine := &clusterv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Name: "machine", Namespace: "default"},
+	}
+	if ownerDeleting {
+		now := metav1.Now()
+		machine.DeletionTimestamp = &now
+		machine.Finalizers = []string{"test"}
+	}
+	mm := &infrav1beta1.MaasMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "host",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: clusterv1.GroupVersion.String(),
+				Kind:       "Machine",
+				Name:       machine.Name,
+			}},
+		},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
+	}
+	if completed {
+		mm.Annotations = map[string]string{EvacuationCompletedAnnotation: "op-1"}
+	}
+	return mm, machine
+}
+
+func TestSessionOwnerLive(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deleting owner is live", func(t *testing.T) {
+		mm, machine := hostMaasMachine(true, false)
+		c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithObjects(mm, machine).Build()
+		r := &HMCMaintenanceReconciler{Client: c}
+		live, owner, mmFound, err := r.sessionOwner(ctx, "default", "host-1")
+		if err != nil {
+			t.Fatalf("sessionOwner: %v", err)
+		}
+		if !live || owner != "host" || mmFound == nil {
+			t.Fatalf("live=%v owner=%q mm=%v", live, owner, mmFound)
+		}
+	})
+
+	t.Run("completed host is not live", func(t *testing.T) {
+		mm, machine := hostMaasMachine(true, true)
+		c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithObjects(mm, machine).Build()
+		r := &HMCMaintenanceReconciler{Client: c}
+		live, _, _, err := r.sessionOwner(ctx, "default", "host-1")
+		if err != nil {
+			t.Fatalf("sessionOwner: %v", err)
+		}
+		if live {
+			t.Fatal("completed host must not own a session")
+		}
+	})
+
+	t.Run("non-deleting owner is not live", func(t *testing.T) {
+		mm, machine := hostMaasMachine(false, false)
+		c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithObjects(mm, machine).Build()
+		r := &HMCMaintenanceReconciler{Client: c}
+		live, _, _, err := r.sessionOwner(ctx, "default", "host-1")
+		if err != nil {
+			t.Fatalf("sessionOwner: %v", err)
+		}
+		if live {
+			t.Fatal("non-deleting owner must not own a session")
+		}
+	})
+
+	t.Run("missing host is not live", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+		r := &HMCMaintenanceReconciler{Client: c}
+		live, _, _, err := r.sessionOwner(ctx, "default", "host-1")
+		if err != nil {
+			t.Fatalf("sessionOwner: %v", err)
+		}
+		if live {
+			t.Fatal("missing host must not own a session")
+		}
+	})
+}
+
+func TestHMCTimeoutDefaults(t *testing.T) {
+	r := &HMCMaintenanceReconciler{}
+	if got := r.checkInterval(); got != 30*time.Second {
+		t.Errorf("checkInterval = %s, want 30s", got)
+	}
+	if got := r.evacuationTimeout(); got != 120*time.Minute {
+		t.Errorf("evacuationTimeout = %s, want 120m", got)
+	}
+
+	started := maint.State{StartedAt: time.Now().Add(-121 * time.Minute)}
+	if !r.evacuationTimedOut(started) {
+		t.Error("61m-old session should be timed out")
+	}
+	if r.evacuationTimedOut(maint.State{StartedAt: time.Now().Add(-10 * time.Minute)}) {
+		t.Error("10m-old session should not be timed out")
+	}
+}
+
+func TestReconcileConfigMapClosesStaleSession(t *testing.T) {
+	ctx := context.Background()
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: maint.SessionCMName, Namespace: "default"},
+		Data: map[string]string{
+			maint.CmKeyOpID:        "old-op",
+			maint.CmKeyStatus:      string(maint.StatusActive),
+			maint.CmKeyCurrentHost: "old-host",
+			maint.CmKeyStartedAt:   time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithObjects(cm).Build()
+	r := &HMCMaintenanceReconciler{Client: c, Log: logr.Discard(), Namespace: "default"}
+
+	if _, err := r.reconcileConfigMap(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
+		Namespace: "default", Name: maint.SessionCMName,
+	}}); err != nil {
+		t.Fatalf("reconcileConfigMap: %v", err)
+	}
+
+	st, _, err := maint.LoadSession(ctx, c, "default")
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if st.Status != maint.StatusCompleted || st.ActiveSessions != 0 {
+		t.Fatalf("stale session was not closed: %+v", st)
+	}
+}
+
+func TestHasMaasMachineAnnotation(t *testing.T) {
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		maint.SkipEvacuationAnnotation: "operator",
+	}}}
+	if !hasMaasMachineAnnotation(mm, maint.SkipEvacuationAnnotation) {
+		t.Fatal("expected annotation present")
+	}
+	if hasMaasMachineAnnotation(mm, "missing") {
+		t.Fatal("unexpected annotation")
+	}
+}
+
+type fakeTagService struct {
+	removed []string
+	deleted []string
+}
+
+func (f *fakeTagService) EnsureTagInInventory(string) error    { return nil }
+func (f *fakeTagService) AddTagToMachine(string, string) error { return nil }
+func (f *fakeTagService) RemoveTagFromMachine(_, tag string) error {
+	f.removed = append(f.removed, tag)
+	return nil
+}
+func (f *fakeTagService) AddTagToHost(string, string) error { return nil }
+func (f *fakeTagService) RemoveTagFromHost(_, tag string) error {
+	f.removed = append(f.removed, tag)
+	return nil
+}
+func (f *fakeTagService) DeleteTagDefinition(name string) error {
+	f.deleted = append(f.deleted, name)
+	return nil
+}
+
+type fakeInventoryService struct {
+	host maint.Machine
+}
+
+func (f *fakeInventoryService) ListHostVMs(string) ([]maint.Machine, error) { return nil, nil }
+func (f *fakeInventoryService) ListAllVMs() ([]maint.Machine, error)        { return nil, nil }
+func (f *fakeInventoryService) ResolveSystemIDByHostname(string) (string, error) {
+	return "", nil
+}
+func (f *fakeInventoryService) GetMachine(string) (maint.Machine, error) { return maint.Machine{}, nil }
+func (f *fakeInventoryService) GetHost(string) (maint.Machine, error)    { return f.host, nil }
+func (f *fakeInventoryService) GetVM(string) (maint.Machine, error)      { return maint.Machine{}, nil }
+func (f *fakeInventoryService) GetVMHostForVM(string) (string, error)    { return "", nil }
+
+func TestClearMaintenanceTagsKeepsNoSchedule(t *testing.T) {
+	tags := &fakeTagService{}
+	inv := &fakeInventoryService{host: maint.Machine{Tags: []string{
+		maint.TagHostMaintenance,
+		maint.BuildOpTag("op-1"),
+	}}}
+	s := &HostMaintenanceService{tagService: tags, inventoryService: inv}
+	if err := s.clearMaintenanceTags(context.Background(), "host-1", "op-1", logr.Discard()); err != nil {
+		t.Fatalf("clearMaintenanceTags: %v", err)
+	}
+	got := map[string]bool{}
+	for _, tag := range tags.removed {
+		got[tag] = true
+	}
+	if !got[maint.TagHostMaintenance] || !got[maint.BuildOpTag("op-1")] {
+		t.Fatalf("removed = %v, want maintenance and op tags", tags.removed)
+	}
+	if got[maint.TagHostNoSchedule] {
+		t.Fatalf("noschedule must be kept for the release path; removed = %v", tags.removed)
+	}
+}
+
+func TestCompleteSessionDeletesTagDefinitions(t *testing.T) {
+	tags := &fakeTagService{}
+	s := &HostMaintenanceService{tagService: tags}
+	s.DeleteSessionTagDefinitions("op-1", logr.Discard())
+	want := []string{maint.BuildOpTag("op-1"), maint.BuildVMReadyOpTag("op-1")}
+	if len(tags.deleted) != len(want) {
+		t.Fatalf("deleted = %v, want %v", tags.deleted, want)
+	}
+	for i := range want {
+		if tags.deleted[i] != want[i] {
+			t.Fatalf("deleted = %v, want %v", tags.deleted, want)
+		}
+	}
+}

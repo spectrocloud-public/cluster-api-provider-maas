@@ -776,7 +776,13 @@ func (r *VMEvacuationReconciler) tagReplacementVMAndCompleteSession(ctx context.
 		return false, errors.Wrap(err, "failed to mark session as completed")
 	}
 
-	log.Info("Marked maintenance session as completed", "opID", opID)
+	// A Completed session is terminal for VEC. Delete its ConfigMap so it does
+	// not linger and cannot be mistaken for an active session.
+	if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+		return false, errors.Wrap(err, "failed to delete completed maintenance session")
+	}
+
+	log.Info("Marked maintenance session as completed and deleted its ConfigMap", "opID", opID)
 	return true, nil
 }
 
