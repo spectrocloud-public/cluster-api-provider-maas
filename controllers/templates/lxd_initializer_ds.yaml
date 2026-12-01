@@ -59,11 +59,11 @@ spec:
           # revision: snap revisions are per-architecture, so a single number is not
           # installable everywhere (PCP-7159 reports the old pin, 38113, as unavailable
           # on amd64). The controller passes "arch=revision" pairs for the target.
-          # New hosts always land on LXD_TARGET_VERSION, including when the OS image
-          # already has an older snap. autoRefresh then refreshes already-initialized
-          # hosts older than the target, by known revision for this architecture, or
-          # by the channel only when the channel offers exactly that version. A host
-          # is never downgraded.
+          # New hosts always land on LXD_TARGET_VERSION, even if a snap is already
+          # present (image seed, leftover install, lxd-installer). autoRefresh then
+          # refreshes already-initialized hosts older than the target, by known
+          # revision for this architecture, or by the channel only when the channel
+          # offers exactly that version. A host is never downgraded.
           LXD_CHANNEL=5.0/stable
           LXD_TARGET_VERSION="${LXD_TARGET_VERSION:-5.0.10}"
           LXD_TARGET_REVISIONS="${LXD_TARGET_REVISIONS:-}"
@@ -464,8 +464,8 @@ spec:
           fi
           if [[ "${AUTO_REFRESH}" != "true" ]]; then
             # Opt-out covers already-initialized hosts. A new host (no initialized
-            # label) still has to reach the target, because PXK/golden images ship
-            # an older held snap and install_if_missing would otherwise leave it.
+            # label) still has to reach the target: install_if_missing is a no-op
+            # when /snap/bin/lxd already exists, whatever put it there.
             if [[ "${INIT}" == "true" || "${AT_TARGET}" == "true" ]]; then
               # The controller warns about hosts below 5.0.7 from this label.
               if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
