@@ -40,6 +40,8 @@ func TestEnsureLXDScript(t *testing.T) {
 		{name: "takes an unknown version from the channel only on an exact match", fragment: "[[ \"${chan_version}\" != \"${LXD_TARGET_VERSION}\" ]]", want: true},
 		{name: "refreshes only hosts older than the target", fragment: "version_ge \"${CUR}\" \"${LXD_TARGET_VERSION}\"", want: true},
 		{name: "records the version when autoRefresh is off", fragment: "if [[ -n \"${CUR}\" ]]; then label_version \"${CUR}\"; fi", want: true},
+		{name: "autoRefresh off still aligns a new host below the target", fragment: "this is a new host below ${LXD_TARGET_VERSION}; aligning to the target", want: true},
+		{name: "autoRefresh off leaves initialized hosts unchanged", fragment: "[[ \"${INIT}\" == \"true\" || \"${AT_TARGET}\" == \"true\" ]]", want: true},
 		{name: "reads the refresh target from the channel", fragment: "snap info lxd", want: true},
 		{name: "retries a failed store read before the long wait", fragment: "(attempt ${attempt}/4)", want: true},
 		{name: "keeps the store error for the log", fragment: "snap info lxd 2>/dev/null", want: false},
