@@ -1,0 +1,851 @@
+/*
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controllers
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
+	capipatch "sigs.k8s.io/cluster-api/util/patch"
+
+	"github.com/spectrocloud/maas-client-go/maasclient"
+
+	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
+	maasmachine "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/machine"
+	maint "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
+	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
+)
+
+const (
+	// ReleaseAttemptsAnnotation records the last release error class, count,
+	// first-failure time, submit time and parent host as JSON.
+	ReleaseAttemptsAnnotation = "maas.lxd.io/release-attempts"
+	// SkipEvacuationAnnotation is the audited replacement for removing the
+	// evacuation finalizer by hand.
+	SkipEvacuationAnnotation = "maas.lxd.io/skip-evacuation"
+	// ReleaseStuckEvent is emitted once when the retry budget is exhausted.
+	ReleaseStuckEvent = "ReleaseStuck"
+	// VMRecordOrphanedEvent marks a VM whose finalizer was released but whose
+	// MAAS record was left behind on a dead parent.
+	VMRecordOrphanedEvent = "VMRecordOrphaned"
+)
+
+const (
+	releaseClassNotFound        = "not-found"
+	releaseClassVMHostRemoval   = "vm-host-removal"
+	releaseClassTimeout         = "timeout"
+	releaseClassServerError     = "server-error"
+	releaseClassConflict        = "conflict"
+	releaseClassVMDelete        = "vm-delete"
+	releaseClassParentTags      = "parent-tags"
+	releaseClassGuestList       = "guest-list"
+	releaseClassGuestDelete     = "guest-delete"
+	releaseClassFailedReleasing = "failed-releasing"
+	releaseClassConnection      = "connection"
+	releaseClassSubmitted       = "submitted"
+	releaseClassUnknown         = "unknown"
+)
+
+type releaseAttempts struct {
+	Class         string `json:"class,omitempty"`
+	Count         int    `json:"count"`
+	FirstFailure  string `json:"firstFailure,omitempty"`
+	Submitted     bool   `json:"submitted,omitempty"`
+	SubmitOK      bool   `json:"submitOK,omitempty"`
+	SubmitTime    string `json:"submitTime,omitempty"`
+	ParentHost    string `json:"parentHost,omitempty"`
+	NextAttempt   string `json:"nextAttempt,omitempty"`
+	StuckNotified bool   `json:"stuckNotified,omitempty"`
+}
+
+type guestVM struct {
+	SystemID string
+	Name     string
+}
+
+type releaseService interface {
+	ParentHostInfo(ctx context.Context, systemID string, timeout time.Duration) (maasmachine.ParentHostInfo, error)
+	GetMachineState(ctx context.Context, systemID string, timeout time.Duration) (infrav1beta1.MachineState, error)
+	ReleaseMachine(ctx context.Context, systemID string, opts maasmachine.ReleaseOptions) error
+	TagMachine(ctx context.Context, systemID, tag string, timeout time.Duration) error
+	DeleteDynamicLXDVM(ctx context.Context, systemID string, timeout time.Duration) error
+}
+
+func (r *MaasMachineReconciler) releaseConfig() maint.ReleaseConfig {
+	cfg := maint.DefaultReleaseConfig()
+	if r.ReleaseAPITimeout > 0 {
+		cfg.APITimeout = r.ReleaseAPITimeout
+	}
+	if r.ReleaseRetryBudget > 0 {
+		cfg.RetryBudget = r.ReleaseRetryBudget
+	}
+	if r.DeadParentReleaseGrace > 0 {
+		cfg.DeadParentReleaseGrace = r.DeadParentReleaseGrace
+	}
+	cfg.OrphanOnDeadHost = r.OrphanOnDeadHost
+	return cfg
+}
+
+// releaseMachineWithPolicy submits at most one release per reconcile, then
+// polls state, applies jittered retries, raises a stuck alert, and orphans a
+// VM on a dead parent.
+// The bool result reports that the finalizer was released with the MAAS record
+// intentionally left behind.
+func (r *MaasMachineReconciler) releaseMachineWithPolicy(
+	ctx context.Context,
+	machineScope *scope.MachineScope,
+	clusterScope *scope.ClusterScope,
+	machineSvc releaseService,
+	m *infrav1beta1.Machine,
+	eraseMode infrav1beta1.EraseMode,
+) (ctrl.Result, bool, error) {
+	mm := machineScope.MaasMachine
+	cfg := r.releaseConfig()
+	skip := hasAnnotation(mm, SkipEvacuationAnnotation)
+	state := r.loadReleaseAttempts(mm)
+
+	// Controller-owned annotation writes wake the MaasMachine watch. Enforce
+	// the persisted deadline so a failed attempt cannot start a tight loop.
+	if wait, deferred := releaseDeferred(state); deferred {
+		return ctrl.Result{RequeueAfter: wait}, false, nil
+	}
+
+	// Release already completed; a VMDeleteFailed marker means the caller must
+	// retry only the record delete, not release the machine again.
+	if state.Class == releaseClassVMDelete {
+		return ctrl.Result{}, false, nil
+	}
+
+	if state.Submitted {
+		return r.pollRelease(ctx, machineSvc, machineScope, m, cfg, state)
+	}
+
+	parent, pgErr := machineSvc.ParentHostInfo(ctx, m.ID, cfg.APITimeout)
+	if pgErr != nil {
+		class := classifyReleaseError(pgErr)
+		if class != releaseClassTimeout {
+			class = releaseClassParentTags
+		}
+		res, err := r.retryRelease(ctx, mm, class, pgErr)
+		return res, false, err
+	}
+
+	// If a restart or upgrade lost the submitted marker, adopt an in-flight
+	// release instead of posting a second one.
+	if state.Count == 0 {
+		if st, serr := machineSvc.GetMachineState(ctx, m.ID, cfg.APITimeout); serr == nil {
+			switch st {
+			case infrav1beta1.MachineStateReady:
+				r.releaseComplete(ctx, mm, "machine was already released")
+				return ctrl.Result{}, false, nil
+			case infrav1beta1.MachineStateReleasing, infrav1beta1.MachineStateDiskErasing:
+				state = r.markReleaseSubmitted(ctx, mm, releaseClassSubmitted, parent.SystemID)
+				r.setReleaseInProgress(ctx, mm, state, fmt.Sprintf("adopted in-flight release (state=%s)", st))
+				return ctrl.Result{RequeueAfter: cfg.InitialBackoff}, false, nil
+			}
+		}
+	}
+
+	releaseErase := eraseMode
+	if skip {
+		releaseErase = infrav1beta1.EraseModeNone
+	}
+
+	err := machineSvc.ReleaseMachine(ctx, m.ID, maasmachine.ReleaseOptions{EraseMode: releaseErase, Timeout: cfg.APITimeout})
+	class := classifyReleaseError(err)
+	if class == releaseClassVMHostRemoval {
+		guests, gerr := r.listGuestVMsForRelease(ctx, clusterScope, m.ID, cfg.APITimeout)
+		if gerr != nil {
+			res, err := r.retryRelease(ctx, mm, releaseClassGuestList, gerr)
+			return res, false, err
+		}
+		// An empty VM host still blocks release until it is unregistered. Do
+		// that and retry; only real guest VMs need the operator's force flag.
+		if len(guests) == 0 {
+			r.bestEffortUnregisterLXDHost(clusterScope, machineScope, m)
+			rerr := machineSvc.ReleaseMachine(ctx, m.ID, maasmachine.ReleaseOptions{EraseMode: releaseErase, Timeout: cfg.APITimeout})
+			return r.handleReleaseResult(ctx, machineScope, machineSvc, m, parent, cfg,
+				rerr, "release submitted after unregistering an empty VM host")
+		}
+		names := guestNames(guests)
+		if !skip {
+			state = r.recordReleaseAttempt(ctx, mm, class)
+			r.deferRelease(&state, cfg.MaxBackoff)
+			r.saveReleaseAttempts(ctx, mm, state)
+			r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseBlockedReason,
+				clusterv1.ConditionSeverityWarning,
+				fmt.Sprintf("release blocked by %d guest VM(s) on host %s: %s; set %s to force",
+					len(guests), m.ID, names, SkipEvacuationAnnotation))
+			return ctrl.Result{RequeueAfter: cfg.MaxBackoff}, false, nil
+		}
+		if derr := r.deleteGuestVMsForRelease(ctx, clusterScope, guests, cfg.APITimeout); derr != nil {
+			res, err := r.retryRelease(ctx, mm, releaseClassGuestDelete, derr)
+			return res, false, err
+		}
+		r.bestEffortUnregisterLXDHost(clusterScope, machineScope, m)
+		rerr := machineSvc.ReleaseMachine(ctx, m.ID, maasmachine.ReleaseOptions{EraseMode: infrav1beta1.EraseModeNone, Timeout: cfg.APITimeout})
+		return r.handleReleaseResult(ctx, machineScope, machineSvc, m, parent, cfg,
+			rerr, "release submitted after skip-evacuation guest cleanup")
+	}
+
+	return r.handleReleaseResult(ctx, machineScope, machineSvc, m, parent, cfg,
+		err, fmt.Sprintf("release submitted (erase=%s); polling MAAS state", releaseErase))
+}
+
+// handleReleaseResult classifies the result of a release call. Both the initial
+// submit and the post-guest retry use it, so a 404, timeout, guest block and
+// orphan behave the same on either path.
+func (r *MaasMachineReconciler) handleReleaseResult(
+	ctx context.Context,
+	machineScope *scope.MachineScope,
+	machineSvc releaseService,
+	m *infrav1beta1.Machine,
+	parent maasmachine.ParentHostInfo,
+	cfg maint.ReleaseConfig,
+	err error,
+	message string,
+) (ctrl.Result, bool, error) {
+	mm := machineScope.MaasMachine
+	if err == nil {
+		state := r.markReleaseSubmitted(ctx, mm, releaseClassSubmitted, parent.SystemID)
+		r.setReleaseInProgress(ctx, mm, state, message)
+		return ctrl.Result{RequeueAfter: cfg.InitialBackoff}, false, nil
+	}
+
+	class := classifyReleaseError(err)
+	if class == releaseClassNotFound {
+		r.releaseComplete(ctx, mm, "MAAS record already gone")
+		return ctrl.Result{}, false, nil
+	}
+
+	if class == releaseClassTimeout {
+		// A timed-out submit is a failed attempt, but MAAS may still be working
+		// on it. Poll the state before submitting again so a second power-off is
+		// never stacked on a release that is already running.
+		state := r.markReleaseSubmitted(ctx, mm, releaseClassTimeout, parent.SystemID)
+		if r.orphanEligible(machineScope, cfg, state) &&
+			r.orphanOnDeadParent(ctx, machineScope, machineSvc, parent, state, cfg, err) {
+			return ctrl.Result{}, true, nil
+		}
+		res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
+		return res, false, rerr
+	}
+
+	state := r.recordReleaseAttempt(ctx, mm, class)
+	if r.orphanEligible(machineScope, cfg, state) &&
+		r.orphanOnDeadParent(ctx, machineScope, machineSvc, parent, state, cfg, err) {
+		return ctrl.Result{}, true, nil
+	}
+	res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
+	return res, false, rerr
+}
+
+// deferRelease records the earliest time the next release/poll/delete attempt
+// may run. The annotation patch itself wakes the controller watch; without this
+// deadline a persistent 500 would patch and reconcile in a tight loop.
+func (r *MaasMachineReconciler) deferRelease(state *releaseAttempts, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	state.NextAttempt = time.Now().UTC().Add(d).Format(time.RFC3339)
+}
+
+func releaseDeferred(state releaseAttempts) (time.Duration, bool) {
+	if state.NextAttempt == "" {
+		return 0, false
+	}
+	t, err := time.Parse(time.RFC3339, state.NextAttempt)
+	if err != nil {
+		return 0, false
+	}
+	if wait := time.Until(t); wait > 0 {
+		return wait, true
+	}
+	return 0, false
+}
+
+// orphanEligible reports whether the current failure sequence can orphan a
+// dynamic LXD VM. Every attempt since deletion must have failed with a 5xx, a
+// timeout or a MAAS-reported failed release, and the 30m window must be open.
+func (r *MaasMachineReconciler) orphanEligible(
+	machineScope *scope.MachineScope,
+	cfg maint.ReleaseConfig,
+	state releaseAttempts,
+) bool {
+	mm := machineScope.MaasMachine
+	if !cfg.OrphanOnDeadHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
+		return false
+	}
+	switch state.Class {
+	case releaseClassTimeout, releaseClassServerError, releaseClassFailedReleasing:
+	default:
+		return false
+	}
+	if mm.DeletionTimestamp.IsZero() || time.Since(mm.DeletionTimestamp.Time) < cfg.DeadParentReleaseGrace {
+		return false
+	}
+	return true
+}
+
+// orphanOnDeadParent releases the finalizer and leaves the MAAS record when
+// release has kept failing for the grace period and the parent has a second
+// signal: noschedule or a power state other than on.
+func (r *MaasMachineReconciler) orphanOnDeadParent(
+	ctx context.Context,
+	machineScope *scope.MachineScope,
+	machineSvc releaseService,
+	parent maasmachine.ParentHostInfo,
+	state releaseAttempts,
+	cfg maint.ReleaseConfig,
+	cause error,
+) bool {
+	mm := machineScope.MaasMachine
+	if !r.orphanEligible(machineScope, cfg, state) || parent.SystemID == "" {
+		return false
+	}
+	if !hasTag(parent.Tags, maint.TagHostNoSchedule) && parent.PowerState == "on" {
+		return false
+	}
+
+	systemID := ""
+	if mm.Spec.SystemID != nil {
+		systemID = *mm.Spec.SystemID
+	}
+	hostname := ""
+	if mm.Status.Hostname != nil {
+		hostname = *mm.Status.Hostname
+	}
+	tagState := fmt.Sprintf("tagged %s", maint.TagVMOrphaned)
+	if err := machineSvc.TagMachine(ctx, systemID, maint.TagVMOrphaned, cfg.APITimeout); err != nil {
+		tagState = fmt.Sprintf("orphan tag failed: %v", err)
+		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
+	}
+	message := fmt.Sprintf("orphaned VM %s (%s) on dead parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
+		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
+		tagState, state.Class, state.Count, cause)
+	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnDeadParentReason,
+		clusterv1.ConditionSeverityWarning, message)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(mm, corev1.EventTypeWarning, VMRecordOrphanedEvent,
+			"%s", message)
+	}
+	patch := client.MergeFrom(mm.DeepCopy())
+	controllerutil.RemoveFinalizer(mm, infrav1beta1.MachineFinalizer)
+	if err := r.Patch(ctx, mm, patch); err != nil && !apierrors.IsNotFound(err) {
+		r.Log.Error(err, "failed to remove finalizer after orphaning VM", "maasMachine", mm.Name)
+	}
+	return true
+}
+
+// pollRelease reads MAAS state; it never submits another release.
+func (r *MaasMachineReconciler) pollRelease(
+	ctx context.Context,
+	machineSvc releaseService,
+	machineScope *scope.MachineScope,
+	m *infrav1beta1.Machine,
+	cfg maint.ReleaseConfig,
+	state releaseAttempts,
+) (ctrl.Result, bool, error) {
+	mm := machineScope.MaasMachine
+	st, err := machineSvc.GetMachineState(ctx, m.ID, cfg.APITimeout)
+	if err != nil {
+		if isNotFoundError(err) {
+			r.releaseComplete(ctx, mm, "MAAS record already gone")
+			return ctrl.Result{}, false, nil
+		}
+		if classifyReleaseError(err) == releaseClassTimeout {
+			// Keep Submitted set: the state read failed, not the release. But
+			// count it so the retry budget and ReleaseStuck still fire.
+			state = r.recordReleaseAttempt(ctx, mm, releaseClassTimeout)
+			if r.orphanEligible(machineScope, cfg, state) {
+				parent, perr := machineSvc.ParentHostInfo(ctx, m.ID, cfg.APITimeout)
+				if perr == nil && r.orphanOnDeadParent(ctx, machineScope, machineSvc, parent, state, cfg, err) {
+					return ctrl.Result{}, true, nil
+				}
+			}
+			res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
+			return res, false, rerr
+		}
+		res, rerr := r.retryRelease(ctx, mm, releaseClassUnknown, err)
+		return res, false, rerr
+	}
+
+	switch st {
+	case infrav1beta1.MachineStateReady:
+		r.releaseComplete(ctx, mm, "machine released")
+		return ctrl.Result{}, false, nil
+	case infrav1beta1.MachineStateReleasing, infrav1beta1.MachineStateDiskErasing:
+		if r.reportReleaseStuckIfNeeded(ctx, mm, &state, cfg) {
+			d := cfg.MaxBackoff
+			r.deferRelease(&state, d)
+			r.saveReleaseAttempts(ctx, mm, state)
+			return ctrl.Result{RequeueAfter: d}, false, nil
+		}
+		r.setReleaseInProgress(ctx, mm, state, fmt.Sprintf("release in progress (state=%s)", st))
+		return ctrl.Result{RequeueAfter: cfg.InitialBackoff}, false, nil
+	case infrav1beta1.MachineStateFailedReleasing:
+		state.Submitted = false
+		state.SubmitOK = false
+		state.Class = releaseClassFailedReleasing
+		if state.FirstFailure == "" {
+			state.FirstFailure = time.Now().UTC().Format(time.RFC3339)
+		}
+		r.saveReleaseAttempts(ctx, mm, state)
+		return r.retryPollFailure(ctx, machineSvc, machineScope, m, cfg, state,
+			fmt.Errorf("MAAS reported state %q", st))
+	default:
+		// Deployed, Allocated or New after a submit means the release did not
+		// take (MAAS rolled it back). Poll first, then submit again on a later
+		// reconcile; never stack a second release onto one still running.
+		state.Submitted = false
+		state.SubmitOK = false
+		state.Class = releaseClassFailedReleasing
+		if state.FirstFailure == "" {
+			state.FirstFailure = time.Now().UTC().Format(time.RFC3339)
+		}
+		r.saveReleaseAttempts(ctx, mm, state)
+		return r.retryPollFailure(ctx, machineSvc, machineScope, m, cfg, state,
+			fmt.Errorf("release did not progress (state=%s)", st))
+	}
+}
+
+// retryPollFailure records no new release attempt: the submit already counted.
+// It reads the parent again (orphan eligibility must see the current second
+// signal) and orphans when the window is open, otherwise backs off before the
+// next submit.
+func (r *MaasMachineReconciler) retryPollFailure(
+	ctx context.Context,
+	machineSvc releaseService,
+	machineScope *scope.MachineScope,
+	m *infrav1beta1.Machine,
+	cfg maint.ReleaseConfig,
+	state releaseAttempts,
+	cause error,
+) (ctrl.Result, bool, error) {
+	if r.orphanEligible(machineScope, cfg, state) {
+		parent, err := machineSvc.ParentHostInfo(ctx, m.ID, cfg.APITimeout)
+		if err == nil && r.orphanOnDeadParent(ctx, machineScope, machineSvc, parent, state, cfg, cause) {
+			return ctrl.Result{}, true, nil
+		}
+	}
+	res, err := r.retryReleaseWithState(ctx, machineScope.MaasMachine, state, cause)
+	return res, false, err
+}
+
+func (r *MaasMachineReconciler) retryRelease(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	class string,
+	cause error,
+) (ctrl.Result, error) {
+	state := r.recordReleaseAttempt(ctx, mm, class)
+	return r.retryReleaseWithState(ctx, mm, state, cause)
+}
+
+func (r *MaasMachineReconciler) retryReleaseWithState(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	state releaseAttempts,
+	cause error,
+) (ctrl.Result, error) {
+	cfg := r.releaseConfig()
+	d := releaseBackoff(state, cfg)
+	if r.reportReleaseStuckIfNeeded(ctx, mm, &state, cfg) {
+		d = cfg.MaxBackoff
+	} else {
+		r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseFailedReason,
+			clusterv1.ConditionSeverityWarning,
+			fmt.Sprintf("release failed (%s, attempt %d, first failure %s): %v",
+				state.Class, state.Count, state.FirstFailure, cause))
+	}
+	r.deferRelease(&state, d)
+	r.saveReleaseAttempts(ctx, mm, state)
+	return ctrl.Result{RequeueAfter: d}, nil
+}
+
+func (r *MaasMachineReconciler) reportReleaseStuckIfNeeded(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	state *releaseAttempts,
+	cfg maint.ReleaseConfig,
+) bool {
+	if !releaseOverBudget(*state, cfg) {
+		return false
+	}
+	if !state.StuckNotified {
+		state.StuckNotified = true
+		r.saveReleaseAttempts(ctx, mm, *state)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(mm, corev1.EventTypeWarning, ReleaseStuckEvent,
+				"Release stuck after %s (class=%s, attempts=%d)", cfg.RetryBudget, state.Class, state.Count)
+		}
+	}
+	// Report the Error even when the event was already emitted. A later state
+	// transition must not hide a release that is still over budget.
+	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseFailedReason,
+		clusterv1.ConditionSeverityError,
+		fmt.Sprintf("release stuck after %s (class=%s, attempts=%d, first failure %s, submit %s, parent %s)",
+			cfg.RetryBudget, state.Class, state.Count, state.FirstFailure, state.SubmitTime, state.ParentHost))
+	return true
+}
+
+func releaseOverBudget(state releaseAttempts, cfg maint.ReleaseConfig) bool {
+	// The budget runs from the first failure, not from the latest resubmit.
+	ref := state.FirstFailure
+	if ref == "" {
+		ref = state.SubmitTime
+	}
+	if ref == "" || cfg.RetryBudget <= 0 {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, ref)
+	if err != nil {
+		return false
+	}
+	return time.Since(t) >= cfg.RetryBudget
+}
+
+func (r *MaasMachineReconciler) releaseComplete(ctx context.Context, mm *infrav1beta1.MaasMachine, message string) {
+	r.clearReleaseAttempts(ctx, mm)
+	r.setReleaseReady(ctx, mm, corev1.ConditionTrue, infrav1beta1.ReleaseCompleteReason,
+		clusterv1.ConditionSeverityNone, message)
+}
+
+func (r *MaasMachineReconciler) setReleaseInProgress(ctx context.Context, mm *infrav1beta1.MaasMachine, state releaseAttempts, message string) {
+	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseInProgressReason,
+		clusterv1.ConditionSeverityInfo,
+		fmt.Sprintf("%s (class=%s, submit %s, parent %s)", message, state.Class, state.SubmitTime, state.ParentHost))
+}
+
+// maybeDeleteDynamicLXDVM deletes the MAAS record for a dynamic LXD VM and
+// keeps the finalizer when that delete fails.
+func (r *MaasMachineReconciler) maybeDeleteDynamicLXDVM(
+	ctx context.Context,
+	machineSvc releaseService,
+	machineScope *scope.MachineScope,
+	systemID string,
+) (ctrl.Result, error) {
+	if !machineScope.GetDynamicLXD() {
+		return ctrl.Result{}, nil
+	}
+	cfg := r.releaseConfig()
+	machineScope.Info("Deleting LXD VM after release", "system-id", systemID)
+	if err := machineSvc.DeleteDynamicLXDVM(ctx, systemID, cfg.APITimeout); err != nil {
+		if isNotFoundError(err) {
+			return ctrl.Result{}, nil
+		}
+		state := r.recordReleaseAttempt(ctx, machineScope.MaasMachine, releaseClassVMDelete)
+		d := releaseBackoff(state, cfg)
+		r.deferRelease(&state, d)
+		r.saveReleaseAttempts(ctx, machineScope.MaasMachine, state)
+		r.setReleaseReady(ctx, machineScope.MaasMachine, corev1.ConditionFalse, infrav1beta1.VMDeleteFailedReason,
+			clusterv1.ConditionSeverityWarning,
+			fmt.Sprintf("VM record delete failed (attempt %d): %v", state.Count, err))
+		return ctrl.Result{RequeueAfter: d}, nil
+	}
+	r.clearReleaseAttempts(ctx, machineScope.MaasMachine)
+	r.setReleaseReady(ctx, machineScope.MaasMachine, corev1.ConditionTrue, infrav1beta1.ReleaseCompleteReason,
+		clusterv1.ConditionSeverityNone, "MAAS record deleted")
+	machineScope.Info("Successfully deleted LXD VM after release", "system-id", systemID)
+	return ctrl.Result{}, nil
+}
+
+func (r *MaasMachineReconciler) loadReleaseAttempts(mm *infrav1beta1.MaasMachine) releaseAttempts {
+	state := releaseAttempts{}
+	if mm.Annotations != nil {
+		if raw := mm.Annotations[ReleaseAttemptsAnnotation]; raw != "" {
+			_ = json.Unmarshal([]byte(raw), &state)
+		}
+	}
+	return state
+}
+
+func (r *MaasMachineReconciler) saveReleaseAttempts(ctx context.Context, mm *infrav1beta1.MaasMachine, state releaseAttempts) {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		r.Log.Error(err, "failed to marshal release attempts")
+		return
+	}
+	patch := client.MergeFrom(mm.DeepCopy())
+	if mm.Annotations == nil {
+		mm.Annotations = map[string]string{}
+	}
+	mm.Annotations[ReleaseAttemptsAnnotation] = string(raw)
+	if err := r.Patch(ctx, mm, patch); err != nil {
+		r.Log.Error(err, "failed to save release attempts", "annotations", ReleaseAttemptsAnnotation)
+	}
+}
+
+func (r *MaasMachineReconciler) markReleaseSubmitted(ctx context.Context, mm *infrav1beta1.MaasMachine, class, parentID string) releaseAttempts {
+	state := r.loadReleaseAttempts(mm)
+	if state.FirstFailure == "" && class != releaseClassSubmitted {
+		state.FirstFailure = time.Now().UTC().Format(time.RFC3339)
+	}
+	state.Class = class
+	state.Count++
+	state.Submitted = true
+	state.SubmitOK = class == releaseClassSubmitted
+	state.SubmitTime = time.Now().UTC().Format(time.RFC3339)
+	state.ParentHost = parentID
+	state.NextAttempt = ""
+	r.saveReleaseAttempts(ctx, mm, state)
+	return state
+}
+
+func (r *MaasMachineReconciler) recordReleaseAttempt(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	class string,
+) releaseAttempts {
+	state := r.loadReleaseAttempts(mm)
+	if state.FirstFailure == "" {
+		state.FirstFailure = time.Now().UTC().Format(time.RFC3339)
+	}
+	state.Class = class
+	state.Count++
+	r.saveReleaseAttempts(ctx, mm, state)
+	return state
+}
+
+func (r *MaasMachineReconciler) clearReleaseAttempts(ctx context.Context, mm *infrav1beta1.MaasMachine) {
+	if mm.Annotations == nil || mm.Annotations[ReleaseAttemptsAnnotation] == "" {
+		return
+	}
+	patch := client.MergeFrom(mm.DeepCopy())
+	delete(mm.Annotations, ReleaseAttemptsAnnotation)
+	if err := r.Patch(ctx, mm, patch); err != nil {
+		r.Log.Error(err, "failed to clear release attempts", "annotations", ReleaseAttemptsAnnotation)
+	}
+}
+
+func (r *MaasMachineReconciler) setReleaseReady(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	status corev1.ConditionStatus,
+	reason string,
+	severity clusterv1.ConditionSeverity,
+	message string,
+) {
+	if existing := conditions.Get(mm, infrav1beta1.ReleaseReadyCondition); existing != nil &&
+		existing.Status == status && existing.Severity == severity &&
+		existing.Reason == reason && existing.Message == message {
+		return
+	}
+	// Own only ReleaseReady so a concurrent writer of another condition (for
+	// example HostEvacuationReady from HMC) is not reverted.
+	helper, err := capipatch.NewHelper(mm, r.Client)
+	if err != nil {
+		r.Log.Error(err, "failed to prepare ReleaseReady patch")
+		return
+	}
+	conditions.Set(mm, &clusterv1.Condition{
+		Type:     infrav1beta1.ReleaseReadyCondition,
+		Status:   status,
+		Reason:   reason,
+		Severity: severity,
+		Message:  message,
+	})
+	if err := helper.Patch(ctx, mm, capipatch.WithOwnedV1Beta1Conditions{
+		Conditions: []clusterv1.ConditionType{infrav1beta1.ReleaseReadyCondition},
+	}); err != nil {
+		r.Log.Error(err, "failed to set ReleaseReady condition", "reason", reason)
+	}
+}
+
+func classifyReleaseError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case isNotFoundError(err):
+		return releaseClassNotFound
+	case isVMHostRemovalRequiredError(err):
+		return releaseClassVMHostRemoval
+	case strings.Contains(msg, "status: 409") || strings.Contains(msg, "409 conflict"):
+		return releaseClassConflict
+	case strings.Contains(msg, "status: 5"),
+		strings.Contains(msg, " 500"),
+		strings.Contains(msg, " 502"),
+		strings.Contains(msg, " 503"),
+		strings.Contains(msg, " 504"):
+		return releaseClassServerError
+	case strings.Contains(msg, "connection refused"),
+		strings.Contains(msg, "no route to host"),
+		strings.Contains(msg, "network is unreachable"):
+		return releaseClassConnection
+	case strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "timed out"),
+		strings.Contains(msg, "deadline exceeded"),
+		strings.Contains(msg, "connect"):
+		return releaseClassTimeout
+	default:
+		return releaseClassUnknown
+	}
+}
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "status: 404") || strings.Contains(msg, "no machine matches")
+}
+
+func releaseBackoff(state releaseAttempts, cfg maint.ReleaseConfig) time.Duration {
+	initial := cfg.InitialBackoff
+	if initial <= 0 {
+		initial = time.Minute
+	}
+	max := cfg.MaxBackoff
+	if max <= 0 {
+		max = 10 * time.Minute
+	}
+
+	backoff := initial
+	for i := 1; i < state.Count && backoff < max; i++ {
+		backoff *= 2
+	}
+	if backoff > max {
+		backoff = max
+	}
+	return withJitter(backoff, cfg.Jitter)
+}
+
+func withJitter(d time.Duration, pct float64) time.Duration {
+	if d <= 0 || pct <= 0 {
+		return d
+	}
+	delta := float64(d) * pct
+	return d + time.Duration((rand.Float64()*2-1)*delta)
+}
+
+func hasTag(tags []string, want string) bool {
+	for _, tag := range tags {
+		if tag == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnnotation(mm *infrav1beta1.MaasMachine, key string) bool {
+	return mm != nil && mm.Annotations != nil && mm.Annotations[key] != ""
+}
+
+func guestNames(guests []guestVM) string {
+	if len(guests) == 0 {
+		return "none"
+	}
+	names := make([]string, 0, len(guests))
+	for _, g := range guests {
+		name := g.Name
+		if name == "" {
+			name = g.SystemID
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
+}
+
+func (r *MaasMachineReconciler) listGuestVMsForRelease(
+	ctx context.Context,
+	clusterScope *scope.ClusterScope,
+	hostSystemID string,
+	timeout time.Duration,
+) ([]guestVM, error) {
+	if r.listGuestVMsFunc != nil {
+		return r.listGuestVMsFunc(ctx, clusterScope, hostSystemID, timeout)
+	}
+	return listGuestVMs(ctx, clusterScope, hostSystemID, timeout)
+}
+
+func (r *MaasMachineReconciler) deleteGuestVMsForRelease(
+	ctx context.Context,
+	clusterScope *scope.ClusterScope,
+	guests []guestVM,
+	timeout time.Duration,
+) error {
+	if r.deleteGuestVMsFunc != nil {
+		return r.deleteGuestVMsFunc(ctx, clusterScope, guests, timeout)
+	}
+	return deleteGuestVMs(ctx, clusterScope, guests, timeout)
+}
+
+func listGuestVMs(
+	ctx context.Context,
+	clusterScope *scope.ClusterScope,
+	hostSystemID string,
+	timeout time.Duration,
+) ([]guestVM, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	api := clusterScope.GetMaasClientIdentity()
+	client := maasclient.NewAuthenticatedClientSet(api.URL, api.Token)
+
+	// The client's VMHostMachines.List calls /vm-hosts/{id}/machines/, which
+	// MAAS does not have. Until CAPMAAS picks up maas-client-go PR #54
+	// (ListPopulated with ?pod=<name>), read the populated machine list once
+	// and filter by Parent(), rather than one GET per machine.
+	machines, err := client.Machines().List(cctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	guests := make([]guestVM, 0)
+	for _, m := range machines {
+		if m.Parent() != hostSystemID {
+			continue
+		}
+		guests = append(guests, guestVM{SystemID: m.SystemID(), Name: m.Hostname()})
+	}
+	return guests, nil
+}
+
+func deleteGuestVMs(ctx context.Context, clusterScope *scope.ClusterScope, guests []guestVM, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	api := clusterScope.GetMaasClientIdentity()
+	client := maasclient.NewAuthenticatedClientSet(api.URL, api.Token)
+	var failures []string
+	for _, guest := range guests {
+		if err := client.Machines().Machine(guest.SystemID).Delete(cctx); err != nil && !isNotFoundError(err) {
+			failures = append(failures, fmt.Sprintf("%s: %v", guest.SystemID, err))
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("failed to delete guest VMs: %s", strings.Join(failures, "; "))
+	}
+	return nil
+}
