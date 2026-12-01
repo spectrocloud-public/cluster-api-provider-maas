@@ -59,10 +59,11 @@ spec:
           # revision: snap revisions are per-architecture, so a single number is not
           # installable everywhere (PCP-7159 reports the old pin, 38113, as unavailable
           # on amd64). The controller passes "arch=revision" pairs for the target.
-          # New hosts install LXD_TARGET_VERSION, and with autoRefresh a host older than
-          # it is refreshed to it: by its known revision for this architecture, or by
-          # the channel only when the channel offers exactly that version. A host is
-          # never downgraded.
+          # New hosts always land on LXD_TARGET_VERSION, even if a snap is already
+          # present (image seed, leftover install, lxd-installer). autoRefresh then
+          # refreshes already-initialized hosts older than the target, by known
+          # revision for this architecture, or by the channel only when the channel
+          # offers exactly that version. A host is never downgraded.
           LXD_CHANNEL=5.0/stable
           LXD_TARGET_VERSION="${LXD_TARGET_VERSION:-5.0.10}"
           LXD_TARGET_REVISIONS="${LXD_TARGET_REVISIONS:-}"
@@ -191,6 +192,18 @@ spec:
             url="$(k8s_api_base)/api/v1/nodes/${NODE_NAME}"
             k8s_curl -H "Authorization: Bearer ${token}" "${url}" 2>/dev/null \
               | grep -oE "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | cut -d'"' -f4 || true
+          }
+          # Succeeds only when the Node GET works. A missing label is an empty
+          # string, not a failure: callers must not treat a transport error as
+          # "label unset".
+          fetch_node() {
+            local token url
+            token="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+            url="$(k8s_api_base)/api/v1/nodes/${NODE_NAME}"
+            k8s_curl --fail -H "Authorization: Bearer ${token}" "${url}"
+          }
+          label_from_json() {
+            grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" <<< "$2" | head -1 | cut -d'"' -f4 || true
           }
           patch_node() {
             local body="$1" token url
@@ -456,11 +469,27 @@ spec:
 
           CUR="$(server_version)"
           echo "Current LXC Server version: ${CUR:-unknown}"
+          NODE_JSON=""
+          until NODE_JSON="$(fetch_node)"; do
+            echo "Could not read node ${NODE_NAME}; retrying before deciding autoRefresh"
+            sleep 10
+          done
+          INIT="$(label_from_json lxdhost.cluster.com/initialized "${NODE_JSON}")"
+          AT_TARGET=false
+          if [[ -n "${CUR}" ]] && version_ge "${CUR}" "${LXD_TARGET_VERSION}"; then
+            AT_TARGET=true
+          fi
           if [[ "${AUTO_REFRESH}" != "true" ]]; then
-            # The controller warns about hosts below 5.0.7 from this label.
-            if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
-            echo "autoRefresh is off; leaving the installed snap unchanged"
-            exit 0
+            # Opt-out covers already-initialized hosts. A new host (no initialized
+            # label) still has to reach the target: install_if_missing is a no-op
+            # when /snap/bin/lxd already exists, whatever put it there.
+            if [[ "${INIT}" == "true" || "${AT_TARGET}" == "true" ]]; then
+              # The controller warns about hosts below 5.0.7 from this label.
+              if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
+              echo "autoRefresh is off; leaving the installed snap unchanged"
+              exit 0
+            fi
+            echo "autoRefresh is off but this is a new host below ${LXD_TARGET_VERSION}; aligning to the target"
           fi
 
           while vm_in_transition; do

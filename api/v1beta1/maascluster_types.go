@@ -77,9 +77,10 @@ type LXDConfig struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// AutoRefresh refreshes an installed LXD snap that is older than TargetVersion,
-	// one host at a time. Nil or false leaves installed snaps unchanged; a host
-	// without the snap still gets TargetVersion installed.
+	// AutoRefresh refreshes an already-initialized host whose LXD snap is older
+	// than TargetVersion, one host at a time. Nil or false leaves those hosts
+	// unchanged. A new host still gets TargetVersion, including when a snap is
+	// already present on the node.
 	// +optional
 	AutoRefresh *bool `json:"autoRefresh,omitempty"`
 
