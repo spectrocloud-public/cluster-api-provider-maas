@@ -193,6 +193,18 @@ spec:
             k8s_curl -H "Authorization: Bearer ${token}" "${url}" 2>/dev/null \
               | grep -oE "\"${key}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | cut -d'"' -f4 || true
           }
+          # Succeeds only when the Node GET works. A missing label is an empty
+          # string, not a failure: callers must not treat a transport error as
+          # "label unset".
+          fetch_node() {
+            local token url
+            token="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+            url="$(k8s_api_base)/api/v1/nodes/${NODE_NAME}"
+            k8s_curl --fail -H "Authorization: Bearer ${token}" "${url}"
+          }
+          label_from_json() {
+            grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" <<< "$2" | head -1 | cut -d'"' -f4 || true
+          }
           patch_node() {
             local body="$1" token url
             token="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
@@ -457,7 +469,12 @@ spec:
 
           CUR="$(server_version)"
           echo "Current LXC Server version: ${CUR:-unknown}"
-          INIT="$(node_label lxdhost.cluster.com/initialized || true)"
+          NODE_JSON=""
+          until NODE_JSON="$(fetch_node)"; do
+            echo "Could not read node ${NODE_NAME}; retrying before deciding autoRefresh"
+            sleep 10
+          done
+          INIT="$(label_from_json lxdhost.cluster.com/initialized "${NODE_JSON}")"
           AT_TARGET=false
           if [[ -n "${CUR}" ]] && version_ge "${CUR}" "${LXD_TARGET_VERSION}"; then
             AT_TARGET=true
