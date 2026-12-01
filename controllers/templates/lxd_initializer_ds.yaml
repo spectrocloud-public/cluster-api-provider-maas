@@ -507,18 +507,26 @@ spec:
 
           # Only a refresh needs the store, so leave snapd's proxy alone otherwise.
           configure_snap_proxy
-          # A new host whose image already has LXD must still join if the store is
-          # down (4.9 / 4.10). Align to the target only when the store answers.
-          # Initialized hosts keep waiting so autoRefresh can retry.
-          if [[ "${INIT}" != "true" ]] && snap_lxd_present && ! channel_candidate >/dev/null; then
-            echo "snap store unreachable; keeping installed LXD ${CUR:-unknown} so this host can still initialise"
-            if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
-            mark_status "ok" "kept installed LXD ${CUR:-unknown}; snap store unreachable"
-            exit 0
-          fi
+          # autoRefresh off: a new host whose image already has LXD must still join
+          # if the store is down (4.9 / 4.10). autoRefresh on keeps waiting so a
+          # recovered store can still align this host; the init container has not
+          # finished, so there is a retry path.
+          maybe_keep_image_lxd() {
+            if [[ "${AUTO_REFRESH}" == "true" || "${INIT}" == "true" ]]; then
+              return 0
+            fi
+            if snap_lxd_present && ! channel_candidate >/dev/null; then
+              echo "snap store unreachable; keeping installed LXD ${CUR:-unknown} so this host can still initialise"
+              if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
+              mark_status "ok" "kept installed LXD ${CUR:-unknown}; snap store unreachable"
+              exit 0
+            fi
+          }
+          maybe_keep_image_lxd
           # Wait here, outside the lease, until the target resolves. A new targetVersion
           # arrives as a DaemonSet change, which restarts this pod.
           until resolve_target "${CUR}"; do
+            maybe_keep_image_lxd
             sleep 600
           done
           echo "Refresh target: ${CAND_VERSION} revision ${CAND_REV} (${ARCH})"
