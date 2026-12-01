@@ -507,12 +507,12 @@ spec:
 
           # Only a refresh needs the store, so leave snapd's proxy alone otherwise.
           configure_snap_proxy
-          # autoRefresh off: a new host whose image already has LXD must still join
-          # if the store is down (4.9 / 4.10). autoRefresh on keeps waiting so a
-          # recovered store can still align this host; the init container has not
-          # finished, so there is a retry path.
+          # A new host whose image already has LXD must still join if the store is
+          # down (4.9 / 4.10), including when autoRefresh is on. Init exits so the
+          # main container can register the host. autoRefresh on an already-initialized
+          # host still waits in this loop until the store answers.
           maybe_keep_image_lxd() {
-            if [[ "${AUTO_REFRESH}" == "true" || "${INIT}" == "true" ]]; then
+            if [[ "${INIT}" == "true" ]]; then
               return 0
             fi
             if snap_lxd_present && ! channel_candidate >/dev/null; then
