@@ -141,6 +141,57 @@ func containsTag(tags []string, want string) bool {
 	return false
 }
 
+// ListHostVMs exposes the host inventory for the dead-host verdict.
+func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machine, error) {
+	return s.inventoryService.ListHostVMs(hostSystemID)
+}
+
+// RackGuardOK reports whether at least one VM on another HCP host reports a
+// definite on/off power state in the same check. If none does, the rack or
+// power monitor is failing, not this host, and the LXD signal is not trusted.
+func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string) bool {
+	list := &infrav1beta1.MaasMachineList{}
+	if err := s.client.List(ctx, list, client.InNamespace(s.namespace)); err != nil {
+		return false
+	}
+	for i := range list.Items {
+		mm := &list.Items[i]
+		if mm.Spec.SystemID == nil || *mm.Spec.SystemID == "" || *mm.Spec.SystemID == currentHost {
+			continue
+		}
+		if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
+			continue
+		}
+		vms, err := s.inventoryService.ListHostVMs(*mm.Spec.SystemID)
+		if err != nil {
+			continue
+		}
+		for _, vm := range vms {
+			if vm.PowerState == "on" || vm.PowerState == "off" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// lxdDeadSignal reports whether the host's VM records show an unreachable LXD:
+// at least one VM at power_state=error and none at on/off. unknown counts as
+// neither.
+func lxdDeadSignal(vms []maint.Machine) bool {
+	hasError := false
+	hasOnOff := false
+	for _, vm := range vms {
+		switch vm.PowerState {
+		case "error":
+			hasError = true
+		case "on", "off":
+			hasOnOff = true
+		}
+	}
+	return hasError && !hasOnOff
+}
+
 // ClearMaintenanceTags removes the maintenance and session op tags from the
 // host. maas-lxd-host-noschedule is intentionally kept: the MaasMachine
 // controller removes it after the host release succeeds.
