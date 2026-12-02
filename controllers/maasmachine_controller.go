@@ -239,6 +239,32 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
+	// A dead HCP host is left allocated. Make no release, power or erase call;
+	// the admin retires it through the runbook.
+	if hostDeadOp := maasMachine.Annotations[HostDeadAnnotation]; hostDeadOp != "" {
+		systemID := ""
+		if maasMachine.Spec.SystemID != nil {
+			systemID = *maasMachine.Spec.SystemID
+		}
+		msg := fmt.Sprintf("dead host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostDeadOp)
+		statusPatch := client.MergeFrom(maasMachine.DeepCopy())
+		conditions.MarkFalse(maasMachine, infrav1beta1.ReleaseReadyCondition, infrav1beta1.HostLeftAllocatedReason,
+			clusterv1.ConditionSeverityWarning, "%s", msg)
+		if err := r.Status().Patch(ctx, maasMachine, statusPatch); err != nil {
+			machineScope.Error(err, "failed to set ReleaseReady HostLeftAllocated")
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostDead", "%s", msg)
+		}
+		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
+		controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
+		if err := r.Patch(ctx, maasMachine, finalizerPatch); err != nil {
+			machineScope.Error(err, "failed to remove Machine finalizer for dead host")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
 	// Enforce the deadline the release policy persisted before touching MAAS. A
 	// lookup failure must not bypass that budget: without this, a persistent read
 	// failure would reconcile straight back into the lookup every time and
@@ -929,6 +955,7 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	maintenanceTags := []string{
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
+		maintenance.TagHostDead,
 		maintenance.TagVMControlPlane, // VM control plane tag
 	}
 

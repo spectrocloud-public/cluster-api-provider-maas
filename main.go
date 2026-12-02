@@ -62,7 +62,9 @@ var (
 	watchNamespace       string
 	clusterRole          string
 
-	hmcEvacuationTimeout time.Duration
+	hmcEvacuationTimeout        time.Duration
+	hmcUnhealthyNoScheduleAfter time.Duration
+	hmcDeadHostGracePeriod      time.Duration
 
 	releaseAPITimeout      time.Duration
 	releaseRetryBudget     time.Duration
@@ -222,10 +224,12 @@ func main() {
 		// PCP-5336: Wire HMC controller when cluster-role is set to hcp
 		if clusterRole == HCPClusterRoleValue {
 			if err := (&controllers.HMCMaintenanceReconciler{
-				Client:            mgr.GetClient(),
-				Log:               ctrl.Log.WithName("controllers").WithName("HMC"),
-				Scheme:            mgr.GetScheme(),
-				EvacuationTimeout: hmcEvacuationTimeout,
+				Client:                   mgr.GetClient(),
+				Log:                      ctrl.Log.WithName("controllers").WithName("HMC"),
+				Scheme:                   mgr.GetScheme(),
+				EvacuationTimeout:        hmcEvacuationTimeout,
+				UnhealthyNoScheduleAfter: hmcUnhealthyNoScheduleAfter,
+				DeadHostGracePeriod:      hmcDeadHostGracePeriod,
 			}).SetupWithManager(ctx, mgr, concurrency(1)); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "HMC")
 				os.Exit(1)
@@ -281,6 +285,10 @@ func initFlags(fs *pflag.FlagSet) {
 	)
 	fs.DurationVar(&hmcEvacuationTimeout, "hmc-evacuation-timeout", 120*time.Minute,
 		"How long HMC waits for evacuation gates before halting with EvacuationTimedOut.")
+	fs.DurationVar(&hmcUnhealthyNoScheduleAfter, "hmc-unhealthy-noschedule-after", 5*time.Minute,
+		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
+	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,
+		"How long both dead-host signals must hold before HMC publishes the verdict.")
 
 	fs.DurationVar(&releaseAPITimeout, "maas-api-timeout", 2*time.Minute,
 		"Per-call MAAS API timeout for release, reads, lists and deletes.")
