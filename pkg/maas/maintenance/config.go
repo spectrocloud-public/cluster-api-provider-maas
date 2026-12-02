@@ -31,10 +31,12 @@ import "time"
 
 // HMCConfig configures Host Maintenance Controller timeouts and policy.
 type HMCConfig struct {
-	PerWLCMoveTimeout       time.Duration
-	PerHostWaveTimeout      time.Duration
-	EvacuationTimeout       time.Duration
-	EvacuationCheckInterval time.Duration
+	PerWLCMoveTimeout        time.Duration
+	PerHostWaveTimeout       time.Duration
+	EvacuationTimeout        time.Duration
+	EvacuationCheckInterval  time.Duration
+	UnhealthyNoScheduleAfter time.Duration
+	DeadHostGracePeriod      time.Duration
 }
 
 // VECConfig configures VM Evacuation Controller timeouts and checks.
@@ -47,10 +49,12 @@ type VECConfig struct {
 // DefaultHMCConfig returns conservative defaults for HMC operation.
 func DefaultHMCConfig() HMCConfig {
 	return HMCConfig{
-		PerWLCMoveTimeout:       20 * time.Minute,
-		PerHostWaveTimeout:      60 * time.Minute,
-		EvacuationTimeout:       120 * time.Minute,
-		EvacuationCheckInterval: 30 * time.Second,
+		PerWLCMoveTimeout:        20 * time.Minute,
+		PerHostWaveTimeout:       60 * time.Minute,
+		EvacuationTimeout:        120 * time.Minute,
+		EvacuationCheckInterval:  30 * time.Second,
+		UnhealthyNoScheduleAfter: 5 * time.Minute,
+		DeadHostGracePeriod:      10 * time.Minute,
 	}
 }
 
