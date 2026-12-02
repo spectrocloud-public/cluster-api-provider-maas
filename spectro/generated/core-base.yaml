@@ -103,6 +103,18 @@ rules:
   - list
   - watch
 - apiGroups:
+  - authentication.k8s.io
+  resources:
+  - tokenreviews
+  verbs:
+  - create
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+- apiGroups:
   - cluster.x-k8s.io
   resources:
   - clusters
@@ -180,20 +192,13 @@ kind: ClusterRole
 metadata:
   labels:
     control-plane: capmaas-controller-manager
-  name: capmaas-proxy-role
+  name: capmaas-pprof-reader
 rules:
-- apiGroups:
-  - authentication.k8s.io
-  resources:
-  - tokenreviews
+- nonResourceURLs:
+  - /debug/pprof
+  - /debug/pprof/*
   verbs:
-  - create
-- apiGroups:
-  - authorization.k8s.io
-  resources:
-  - subjectaccessreviews
-  verbs:
-  - create
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -231,21 +236,6 @@ kind: ClusterRoleBinding
 metadata:
   labels:
     control-plane: capmaas-controller-manager
-  name: capmaas-proxy-rolebinding
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: capmaas-proxy-role
-subjects:
-- kind: ServiceAccount
-  name: capmaas-manager
-  namespace: cluster-api-provider-maas-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  labels:
-    control-plane: capmaas-controller-manager
   name: capmaas-webhook-manager-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -265,9 +255,10 @@ metadata:
   namespace: cluster-api-provider-maas-system
 spec:
   ports:
-  - name: https
+  - name: metrics
     port: 8443
-    targetPort: https
+    protocol: TCP
+    targetPort: metrics
   selector:
     control-plane: capmaas-controller-manager
 ---
@@ -307,6 +298,10 @@ spec:
         image: gcr.io/spectro-images-public/release/cluster-api-provider-maas:latest
         imagePullPolicy: IfNotPresent
         name: manager
+        ports:
+        - containerPort: 8443
+          name: metrics
+          protocol: TCP
         resources:
           limits:
             cpu: 200m
