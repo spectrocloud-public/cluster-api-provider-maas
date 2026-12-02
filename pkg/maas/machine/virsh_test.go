@@ -76,6 +76,7 @@ type fakeMachine struct {
 	deployer  *fakeDeployer
 	deleted   bool
 	deleteErr error
+	tags      []string
 }
 
 func (m *fakeMachine) Get(context.Context) (maasclient.Machine, error) { return m, nil }
@@ -103,6 +104,29 @@ func (m *fakeMachine) IPAddresses() []net.IP    { return nil }
 func (m *fakeMachine) Zone() maasclient.Zone    { return m.zone }
 func (m *fakeMachine) ZoneName() string         { return "" }
 func (m *fakeMachine) ResourcePoolName() string { return "" }
+func (m *fakeMachine) Tags() []string           { return m.tags }
+
+// fakeTags applies assignments to the machines the client set knows, including VMs its hosts
+// compose, so a later Get sees them.
+type fakeTags struct {
+	maasclient.Tags
+	c *fakeClientSet
+}
+
+func (f *fakeTags) Create(context.Context, string) error { return nil }
+func (f *fakeTags) Assign(_ context.Context, tag, systemID string) error {
+	if m, ok := f.c.machines.byID[systemID]; ok {
+		m.tags = append(m.tags, tag)
+		return nil
+	}
+	for _, h := range f.c.vmHosts.hosts {
+		if r := h.(*fakeVMHost).composer.result; r != nil && r.systemID == systemID {
+			r.tags = append(r.tags, tag)
+			return nil
+		}
+	}
+	return errors.New("404 no such machine " + systemID)
+}
 
 type fakeMachines struct {
 	maasclient.Machines
@@ -191,8 +215,10 @@ type fakeClientSet struct {
 	machines *fakeMachines
 	vmHosts  *fakeVMHosts
 	pools    *fakeResourcePools
+	tags     *fakeTags
 }
 
+func (c *fakeClientSet) Tags() maasclient.Tags                   { return c.tags }
 func (c *fakeClientSet) Machines() maasclient.Machines           { return c.machines }
 func (c *fakeClientSet) VMHosts() maasclient.VMHosts             { return c.vmHosts }
 func (c *fakeClientSet) ResourcePools() maasclient.ResourcePools { return c.pools }
@@ -202,11 +228,19 @@ func newFakeClientSet(machines ...*fakeMachine) *fakeClientSet {
 	for _, m := range machines {
 		byID[m.systemID] = m
 	}
-	return &fakeClientSet{
+	c := &fakeClientSet{
 		machines: &fakeMachines{byID: byID},
 		vmHosts:  &fakeVMHosts{},
 		pools:    &fakeResourcePools{},
 	}
+	c.tags = &fakeTags{c: c}
+	return c
+}
+
+// own tags vm as composed by the cluster s belongs to.
+func own(s *Service, vm *fakeMachine) *fakeMachine {
+	vm.tags = append(vm.tags, s.virshOwnerTag())
+	return vm
 }
 
 func newVirshService(t *testing.T, c maasclient.ClientSetInterface, mutate func(*infrav1beta1.MaasMachine)) *Service {
@@ -268,6 +302,7 @@ func TestVirshComposeRecordsVMWhoseZoneIsNotFetched(t *testing.T) {
 	g.Expect(host.composer.calls).To(Equal(1))
 	g.Expect(s.scope.MaasMachine.Spec.SystemID).To(Equal(ptr.To("vm1")))
 	g.Expect(s.scope.MaasMachine.Spec.ProviderID).To(Equal(ptr.To("maas:///zone-a/vm1")))
+	g.Expect(composed.tags).To(ContainElement(s.virshOwnerTag()))
 }
 
 func TestVirshAdoptsAnOrphanedVMByHostname(t *testing.T) {
@@ -283,6 +318,79 @@ func TestVirshAdoptsAnOrphanedVMByHostname(t *testing.T) {
 	g.Expect(err).To(MatchError(ErrVMComposing))
 	g.Expect(host.composer.calls).To(BeZero(), "an existing VM must be adopted, not composed again")
 	g.Expect(s.scope.MaasMachine.Spec.ProviderID).To(Equal(ptr.To("maas:///zone-a/vm9")))
+	g.Expect(orphan.tags).To(ContainElement(s.virshOwnerTag()), "an adopted orphan must be tagged before it is recorded")
+}
+
+// Tags, unlike spec.systemID, spec.providerID and the vm-name annotation, are not writable by
+// a tenant, so a VM another cluster composed must be left alone even when those fields name it.
+func TestVirshRefusesVMsOwnedByAnotherCluster(t *testing.T) {
+	victim := func() *fakeMachine {
+		return &fakeMachine{
+			systemID: "vm7", hostname: "vm-victim-0-99999", state: "Ready", powerType: "virsh",
+			zone: &fakeZone{id: 3, name: "zone-a"}, tags: []string{virshOwnerTagPrefix + "other"},
+		}
+	}
+
+	t.Run("deploy by provider ID", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+			mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm7")
+		})
+
+		_, err := s.DeployMachine("userdata")
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(vm.deployer).To(BeNil())
+	})
+
+	t.Run("prepare by system ID", func(t *testing.T) {
+		g := NewWithT(t)
+		s := newVirshService(t, newFakeClientSet(victim()), func(mm *infrav1beta1.MaasMachine) {
+			mm.Spec.SystemID = ptr.To("vm7")
+		})
+
+		_, err := s.PrepareVirshVM(context.Background())
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+	})
+
+	t.Run("adopt by hostname", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		c := newFakeClientSet(vm)
+		s := newVirshService(t, c, func(mm *infrav1beta1.MaasMachine) {
+			mm.Annotations = map[string]string{vmNameAnnotation: "vm-victim-0-99999"}
+		})
+
+		_, err := s.PrepareVirshVM(context.Background())
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(s.scope.MaasMachine.Spec.SystemID).To(BeNil())
+		g.Expect(vm.tags).ToNot(ContainElement(s.virshOwnerTag()))
+	})
+
+	t.Run("adopt an untagged VM under a hostname this Machine did not generate", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		vm.tags = nil
+		s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+			mm.Annotations = map[string]string{vmNameAnnotation: "vm-victim-0-99999"}
+		})
+
+		_, err := s.PrepareVirshVM(context.Background())
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(vm.tags).To(BeEmpty())
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+			mm.Annotations = map[string]string{vmNameAnnotation: "vm-victim-0-99999"}
+			mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm7")
+		})
+
+		g.Expect(s.ReleaseMachine("vm7")).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(vm.deleted).To(BeFalse())
+	})
 }
 
 func TestVirshDeployWaitsForCommissioning(t *testing.T) {
@@ -295,6 +403,7 @@ func TestVirshDeployWaitsForCommissioning(t *testing.T) {
 				mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
 				mm.Spec.SystemID = ptr.To("vm1")
 			})
+			own(s, vm)
 
 			_, err := s.DeployMachine("userdata")
 			g.Expect(err).To(MatchError(ErrVMComposing))
@@ -310,10 +419,10 @@ func TestVirshDeployRejectsFailedCommissioning(t *testing.T) {
 	s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
 		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
 	})
+	own(s, vm)
 
 	_, err := s.DeployMachine("userdata")
-	g.Expect(err).To(HaveOccurred())
-	g.Expect(errors.Is(err, ErrVMComposing)).To(BeFalse())
+	g.Expect(err).To(MatchError(ContainSubstring("not ready to deploy")))
 	g.Expect(vm.deployer).To(BeNil())
 }
 
@@ -326,6 +435,7 @@ func TestVirshDeployForwardsDeployInMemory(t *testing.T) {
 			mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
 			mm.Spec.DeployInMemory = inMemory
 		})
+		own(s, vm)
 
 		m, err := s.DeployMachine("userdata")
 		g.Expect(err).ToNot(HaveOccurred())
@@ -410,12 +520,13 @@ func TestVirshTeardownDeletesTheVM(t *testing.T) {
 	notFound := errors.New("ServerError: 404 Not Found (No Machine matches the given query.)")
 
 	for _, tc := range []struct {
-		name      string
-		hostname  string
-		getErr    error
-		deleteErr error
-		wantErr   bool
-		wantDel   bool
+		name       string
+		hostname   string
+		getErr     error
+		deleteErr  error
+		otherOwner bool
+		wantErr    bool
+		wantDel    bool
 	}{
 		{name: "deletes this machine's VM", hostname: "vm-worker-0-abcde", wantDel: true},
 		{name: "hostname matches case-insensitively", hostname: "VM-Worker-0-abcde", wantDel: true},
@@ -423,6 +534,7 @@ func TestVirshTeardownDeletesTheVM(t *testing.T) {
 		{name: "deleted concurrently", hostname: "vm-worker-0-abcde", deleteErr: notFound, wantDel: true},
 		{name: "delete failure keeps the finalizer", hostname: "vm-worker-0-abcde", deleteErr: errors.New("500"), wantErr: true, wantDel: true},
 		{name: "refuses a machine that is not this VM", hostname: "someone-else", wantErr: true},
+		{name: "refuses a VM another cluster owns", hostname: "vm-worker-0-abcde", otherOwner: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -431,6 +543,15 @@ func TestVirshTeardownDeletesTheVM(t *testing.T) {
 			clientSet := mockclientset.NewMockClientSetInterface(ctrl)
 			machines := mockclientset.NewMockMachines(ctrl)
 			vm := mockclientset.NewMockMachine(ctrl)
+			s := newVirshService(t, clientSet, func(mm *infrav1beta1.MaasMachine) {
+				mm.Annotations = map[string]string{vmNameAnnotation: "vm-worker-0-abcde"}
+				mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+			})
+			owner := s.virshOwnerTag()
+			if tc.otherOwner {
+				owner = virshOwnerTagPrefix + "other"
+			}
+
 			clientSet.EXPECT().Machines().Return(machines).AnyTimes()
 			machines.EXPECT().Machine("vm1").Return(vm).AnyTimes()
 			if tc.getErr != nil {
@@ -439,15 +560,12 @@ func TestVirshTeardownDeletesTheVM(t *testing.T) {
 				vm.EXPECT().Get(gomock.Any()).Return(vm, nil)
 				vm.EXPECT().Hostname().Return(tc.hostname).AnyTimes()
 				vm.EXPECT().PowerType().Return("virsh").AnyTimes()
+				vm.EXPECT().SystemID().Return("vm1").AnyTimes()
+				vm.EXPECT().Tags().Return([]string{owner}).AnyTimes()
 			}
 			if tc.wantDel {
 				vm.EXPECT().Delete(gomock.Any()).Return(tc.deleteErr)
 			}
-
-			s := newVirshService(t, clientSet, func(mm *infrav1beta1.MaasMachine) {
-				mm.Annotations = map[string]string{vmNameAnnotation: "vm-worker-0-abcde"}
-				mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
-			})
 
 			err := s.ReleaseMachine("vm1")
 			if tc.wantErr {
@@ -531,6 +649,7 @@ func TestVirshTeardownWithoutAnnotationUsesTheGeneratedName(t *testing.T) {
 	s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
 		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
 	})
+	own(s, vm)
 
 	g.Expect(s.ReleaseMachine("vm1")).To(Succeed())
 	g.Expect(vm.deleted).To(BeTrue())

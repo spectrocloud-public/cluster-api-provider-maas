@@ -3,12 +3,14 @@ package machine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
+	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/virsh"
 	"github.com/spectrocloud/maas-client-go/maasclient"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -18,6 +20,10 @@ import (
 // compose and the status write can adopt the orphan instead of composing a second VM.
 // See virsh.HostnameTakenError.
 const vmNameAnnotation = "maas.spectrocloud.com/vm-name"
+
+// virshOwnerTagPrefix marks a composed VM with the cluster that owns it. Not maas-lxd-wlc-:
+// host maintenance treats that prefix as an LXD workload VM.
+const virshOwnerTagPrefix = "maas-virsh-wlc-"
 
 const (
 	vmStateCommissioning = infrav1beta1.MachineState("Commissioning")
@@ -51,6 +57,12 @@ func (s *Service) generatedVirshVMName() string {
 	return strings.ToLower(fmt.Sprintf("vm-%s-%s", s.scope.Machine.Name, short))
 }
 
+// virshOwnerTag is derived from the cluster namespace, which, unlike the annotations and
+// spec fields that name a VM, a tenant cannot set for another cluster.
+func (s *Service) virshOwnerTag() string {
+	return virshOwnerTagPrefix + maintenance.SanitizeID(s.deriveClusterID())
+}
+
 // requireVirshVM guards every action taken on a machine named by spec.systemID,
 // spec.providerID or the vm-name annotation: all three are user-writable.
 func requireVirshVM(m maasclient.Machine, action string) error {
@@ -58,6 +70,27 @@ func requireVirshVM(m maasclient.Machine, action string) error {
 		return errors.Errorf("virsh: refusing to %s machine %s: power type %q is not virsh", action, m.SystemID(), m.PowerType())
 	}
 	return nil
+}
+
+func (s *Service) requireOwnedVirshVM(m maasclient.Machine, action string) error {
+	if err := requireVirshVM(m, action); err != nil {
+		return err
+	}
+	if !slices.Contains(m.Tags(), s.virshOwnerTag()) {
+		return errors.Errorf("virsh: refusing to %s machine %s: not owned by this cluster (no %q tag)", action, m.SystemID(), s.virshOwnerTag())
+	}
+	return nil
+}
+
+// requireAdoptableVirshVM also accepts an untagged VM, which a compose interrupted before
+// tagging leaves behind, but only under the hostname generated from the Machine UID: the
+// vm-name annotation is user-writable.
+func (s *Service) requireAdoptableVirshVM(m maasclient.Machine) error {
+	if !slices.ContainsFunc(m.Tags(), func(t string) bool { return strings.HasPrefix(t, virshOwnerTagPrefix) }) &&
+		strings.EqualFold(m.Hostname(), s.generatedVirshVMName()) {
+		return requireVirshVM(m, "adopt")
+	}
+	return s.requireOwnedVirshVM(m, "adopt")
 }
 
 // virshSelectOptions builds host constraints from the cluster and machine specs.
@@ -108,7 +141,7 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		if err != nil {
 			return nil, errors.Wrap(err, "virsh: failed to get composed VM by system-id")
 		}
-		if err := requireVirshVM(m, "use"); err != nil {
+		if err := s.requireOwnedVirshVM(m, "use"); err != nil {
 			return nil, err
 		}
 		return fromSDKTypeToMachine(m), nil
@@ -118,7 +151,7 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		if err != nil {
 			return nil, errors.Wrap(err, "virsh: failed to get composed VM by provider id")
 		}
-		if err := requireVirshVM(m, "use"); err != nil {
+		if err := s.requireOwnedVirshVM(m, "use"); err != nil {
 			return nil, err
 		}
 		return fromSDKTypeToMachine(m), nil
@@ -130,8 +163,11 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 	if existing, err := virsh.FindByHostname(ctx, s.maasClient, vmName); err != nil {
 		return nil, err
 	} else if existing != nil {
+		if err := s.requireAdoptableVirshVM(existing); err != nil {
+			return nil, err
+		}
 		s.scope.Info("Adopting a previously composed virsh VM", "hostname", vmName, "system-id", existing.SystemID())
-		return s.recordComposedVM(existing, "")
+		return s.recordComposedVM(ctx, existing, "")
 	}
 
 	hosts, err := s.maasClient.VMHosts().List(ctx, nil)
@@ -176,14 +212,17 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		var taken *virsh.HostnameTakenError
 		if errors.As(err, &taken) {
 			if existing, ferr := virsh.FindByHostname(ctx, s.maasClient, vmName); ferr == nil && existing != nil {
+				if aerr := s.requireAdoptableVirshVM(existing); aerr != nil {
+					return nil, aerr
+				}
 				s.scope.Info("Compose raced; adopting the existing VM", "hostname", vmName)
-				return s.recordComposedVM(existing, zoneName(host))
+				return s.recordComposedVM(ctx, existing, zoneName(host))
 			}
 		}
 		return nil, err
 	}
 
-	return s.recordComposedVM(composed, zoneName(host))
+	return s.recordComposedVM(ctx, composed, zoneName(host))
 }
 
 func zoneName(h maasclient.VMHost) string {
@@ -195,8 +234,16 @@ func zoneName(h maasclient.VMHost) string {
 
 // recordComposedVM persists the composed VM's identity onto the MaasMachine. fallbackZone is
 // used when m carries no zone: Compose returns a handle without fetched details, whose Zone()
-// is a typed nil.
-func (s *Service) recordComposedVM(m maasclient.Machine, fallbackZone string) (*infrav1beta1.Machine, error) {
+// is a typed nil. The owner tag goes on before the system ID is recorded, so every recorded VM
+// passes requireOwnedVirshVM.
+func (s *Service) recordComposedVM(ctx context.Context, m maasclient.Machine, fallbackZone string) (*infrav1beta1.Machine, error) {
+	tag := s.virshOwnerTag()
+	// Create fails when the tag already exists; Assign below reports anything real.
+	_ = s.maasClient.Tags().Create(ctx, tag)
+	if err := s.maasClient.Tags().Assign(ctx, tag, m.SystemID()); err != nil {
+		return nil, errors.Wrapf(err, "virsh: failed to tag VM %s as owned by this cluster", m.SystemID())
+	}
+
 	zone := fallbackZone
 	if z := m.Zone(); z != nil && !hasNilValue(z) {
 		zone = z.Name()
@@ -223,7 +270,7 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 		if err != nil {
 			return nil, errors.Wrap(err, "virsh: failed to get composed VM for deploy")
 		}
-		if err := requireVirshVM(m, "deploy"); err != nil {
+		if err := s.requireOwnedVirshVM(m, "deploy"); err != nil {
 			return nil, err
 		}
 
@@ -291,7 +338,7 @@ func (s *Service) deleteVirshVM(ctx context.Context, systemID string) error {
 		return errors.Wrapf(err, "virsh: failed to get VM %s for deletion", systemID)
 	}
 
-	if err := requireVirshVM(m, "delete"); err != nil {
+	if err := s.requireOwnedVirshVM(m, "delete"); err != nil {
 		return err
 	}
 	want := s.scope.MaasMachine.Annotations[vmNameAnnotation]
