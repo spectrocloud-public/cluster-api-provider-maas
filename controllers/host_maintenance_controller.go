@@ -398,7 +398,7 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		return ctrl.Result{RequeueAfter: interval}, err
 	}
 
-	evacuationReady, vms, err := hmcService.CheckEvacuationGates(ctx, maasMachine, log)
+	evacuationReady, vms, blockedGate, err := hmcService.CheckEvacuationGates(ctx, maasMachine, log)
 	if err != nil {
 		log.Error(err, "failed to check evacuation gates")
 		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
@@ -424,7 +424,7 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 				"host", hostSystemID, "opID", st.OpID, "remainingVMs", len(vms))
 			return ctrl.Result{RequeueAfter: interval}, nil
 		}
-		r.reportEvacuationSnapshot(ctx, maasMachine, log, hostSystemID, st.OpID, vms)
+		r.reportEvacuationSnapshot(ctx, maasMachine, log, hostSystemID, st.OpID, st.StartedAt, blockedGate, vms)
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 
@@ -634,6 +634,8 @@ func (r *HMCMaintenanceReconciler) reportEvacuationSnapshot(
 	maasMachine *infrav1beta1.MaasMachine,
 	log logr.Logger,
 	hostSystemID, opID string,
+	startedAt time.Time,
+	blockedGate string,
 	vms []maint.Machine,
 ) {
 	snap := buildHostEvacuationSnapshot(vms)
@@ -652,6 +654,41 @@ func (r *HMCMaintenanceReconciler) reportEvacuationSnapshot(
 	}
 
 	key := evacuationStateKey(maasMachine)
+
+	// An unmanaged VM is an operator action, not a replacement wait. Use the
+	// dedicated event and repeat it every 10 minutes while it remains.
+	var unmanaged []maint.Machine
+	for _, vm := range vms {
+		if classifyMaintenanceVM(vm) == vmClassUnmanaged {
+			unmanaged = append(unmanaged, vm)
+		}
+	}
+	if len(unmanaged) > 0 && blockedGate == "empty" {
+		details := make([]string, 0, len(unmanaged))
+		signatureParts := make([]string, 0, len(unmanaged))
+		for _, vm := range unmanaged {
+			details = append(details, fmt.Sprintf("%s (%s, pool=%s)", maintenanceVMName(vm), vm.SystemID, vm.ResourcePool))
+			signatureParts = append(signatureParts, vm.SystemID)
+		}
+		blockedFor := "unknown"
+		if !startedAt.IsZero() {
+			blockedFor = time.Since(startedAt).Round(time.Second).String()
+		}
+		unmanagedMessage := fmt.Sprintf("opID=%s; host %s has %d unmanaged VM(s): %s; blocked for %s; move or delete them, or run: "+
+			"kubectl annotate maasmachine %s -n %s %s=\"unmanaged\"",
+			opID, hostSystemID, len(unmanaged), strings.Join(details, ", "), blockedFor,
+			maasMachine.Name, maasMachine.Namespace, maint.SkipEvacuationAnnotation)
+		signature := opID + "|" + strings.Join(signatureParts, ",")
+		if r.evacuationState.shouldEmit(key+"|unmanaged", signature, 10*time.Minute) {
+			log.Info("Unmanaged VMs block evacuation", "host", hostSystemID, "opID", opID,
+				"count", len(unmanaged), "detail", unmanagedMessage)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, UnmanagedVMsBlockingEvacuationEvent,
+					"%s", unmanagedMessage)
+			}
+		}
+		return
+	}
 	if r.evacuationState.changed(key, opID+"|"+reason+"|"+snap.Signature) {
 		log.Info("Host evacuation blocked",
 			"host", hostSystemID, "opID", opID, "reason", reason,
