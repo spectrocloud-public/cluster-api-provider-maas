@@ -2,6 +2,8 @@ package machine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,7 +12,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
-	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/virsh"
 	"github.com/spectrocloud/maas-client-go/maasclient"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -57,10 +58,13 @@ func (s *Service) generatedVirshVMName() string {
 	return strings.ToLower(fmt.Sprintf("vm-%s-%s", s.scope.Machine.Name, short))
 }
 
-// virshOwnerTag is derived from the cluster namespace, which, unlike the annotations and
-// spec fields that name a VM, a tenant cannot set for another cluster.
+// virshOwnerTag hashes the cluster's namespace and name, which, unlike the annotations and
+// spec fields that name a VM, a tenant cannot set for another cluster. deriveClusterID is not
+// used: its "cluster-<id>" shortcut and hash fallback share one value space, so two
+// namespaces can derive the same ID.
 func (s *Service) virshOwnerTag() string {
-	return virshOwnerTagPrefix + maintenance.SanitizeID(s.deriveClusterID())
+	sum := sha256.Sum256([]byte(s.scope.Cluster.Namespace + "/" + s.scope.Cluster.Name))
+	return virshOwnerTagPrefix + hex.EncodeToString(sum[:16])
 }
 
 // requireVirshVM guards every action taken on a machine named by spec.systemID,

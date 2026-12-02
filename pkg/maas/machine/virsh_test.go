@@ -2,6 +2,8 @@ package machine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net"
 	"testing"
@@ -152,11 +154,20 @@ type fakeComposer struct {
 	params maasclient.Params
 	result *fakeMachine
 	calls  int
+	err    error
+	// onCompose runs before Compose returns, to model a VM appearing in MAAS meanwhile.
+	onCompose func()
 }
 
 func (c *fakeComposer) Compose(_ context.Context, p maasclient.Params) (maasclient.Machine, error) {
 	c.calls++
 	c.params = p
+	if c.onCompose != nil {
+		c.onCompose()
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
 	return c.result, nil
 }
 
@@ -391,6 +402,62 @@ func TestVirshRefusesVMsOwnedByAnotherCluster(t *testing.T) {
 		g.Expect(s.ReleaseMachine("vm7")).To(MatchError(ContainSubstring("not owned by this cluster")))
 		g.Expect(vm.deleted).To(BeFalse())
 	})
+
+	// Two clusters' Machines can share a name and UID prefix, so the generated hostname alone
+	// does not make a VM this Machine's.
+	t.Run("adopt a VM under the generated hostname that another cluster tagged", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		vm.hostname = "vm-worker-0-abcde"
+		s := newVirshService(t, newFakeClientSet(vm), nil)
+
+		_, err := s.PrepareVirshVM(context.Background())
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(s.scope.MaasMachine.Spec.SystemID).To(BeNil())
+		g.Expect(vm.tags).ToNot(ContainElement(s.virshOwnerTag()))
+	})
+
+	t.Run("adopt after a compose race finds another cluster's VM", func(t *testing.T) {
+		g := NewWithT(t)
+		vm := victim()
+		vm.hostname = "vm-worker-0-abcde"
+		c := newFakeClientSet()
+		host := &fakeVMHost{name: "kvm1", cores: 32, memory: 65536, composer: &fakeComposer{
+			err:       errors.New(`{"hostname": ["Node with this Hostname already exists."]}`),
+			onCompose: func() { c.machines.byID[vm.systemID] = vm },
+		}}
+		c.vmHosts.hosts = []maasclient.VMHost{host}
+		s := newVirshService(t, c, nil)
+
+		_, err := s.PrepareVirshVM(context.Background())
+		g.Expect(err).To(MatchError(ContainSubstring("not owned by this cluster")))
+		g.Expect(host.composer.calls).To(Equal(1))
+		g.Expect(s.scope.MaasMachine.Spec.SystemID).To(BeNil())
+		g.Expect(vm.tags).ToNot(ContainElement(s.virshOwnerTag()))
+	})
+}
+
+func TestVirshOwnerTagIsDistinctPerCluster(t *testing.T) {
+	hashed := sha256.Sum256([]byte("victim"))
+
+	for _, tc := range []struct {
+		name string
+		a, b [2]string // namespace, cluster name
+	}{
+		{"prefixed namespace vs hash of an unprefixed one", [2]string{"victim", "c"}, [2]string{"cluster-" + hex.EncodeToString(hashed[:])[:8], "c"}},
+		{"namespaces differing only in repeated dashes", [2]string{"cluster-a-b", "c"}, [2]string{"cluster-a--b", "c"}},
+		{"two clusters in one namespace", [2]string{"ns", "c1"}, [2]string{"ns", "c2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			tag := func(ns, name string) string {
+				s := newVirshService(t, newFakeClientSet(), nil)
+				s.scope.Cluster.Namespace, s.scope.Cluster.Name = ns, name
+				return s.virshOwnerTag()
+			}
+			g.Expect(tag(tc.a[0], tc.a[1])).ToNot(Equal(tag(tc.b[0], tc.b[1])))
+		})
+	}
 }
 
 func TestVirshDeployWaitsForCommissioning(t *testing.T) {
