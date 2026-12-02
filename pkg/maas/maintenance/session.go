@@ -167,6 +167,8 @@ func SaveSessionAt(ctx context.Context, c client.Client, cm *corev1.ConfigMap, s
 		cm.Data[cmKeyProgress] = "{}"
 	}
 
+	// Create or update. ResourceVersion is empty only for a new object; UID is
+	// left empty by some clients even after Get.
 	if cm.ResourceVersion == "" {
 		return c.Create(ctx, cm)
 	}

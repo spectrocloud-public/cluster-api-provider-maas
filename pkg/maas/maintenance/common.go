@@ -129,45 +129,41 @@ func (s *maasTagService) RemoveTagFromHost(systemID, tag string) error {
 	return s.client.Tags().Unassign(ctx, tag, systemID)
 }
 
+func machineFromClient(det maasclient.Machine) Machine {
+	return Machine{
+		SystemID:     det.SystemID(),
+		HostSystemID: det.Parent(),
+		Tags:         det.Tags(),
+		Zone:         det.ZoneName(),
+		ResourcePool: det.ResourcePoolName(),
+		FQDN:         det.FQDN(),
+		PowerState:   det.PowerState(),
+		PowerType:    det.PowerType(),
+		Hostname:     det.Hostname(),
+		IPAddresses:  convertIPAddresses(det.IPAddresses()),
+	}
+}
+
 // ListHostVMs lists all VMs running on the specified BM/LXD host (by host machine systemID).
 // Prefer the MAAS vm-hosts API to enumerate instances on a VM host, which is
 // more accurate than scanning all machines and filtering by parent.
 func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, error) {
 	ctx := context.Background()
 
-	// Try server-side parent filter
-	params := maasclient.ParamsBuilder().Set("parent", hostSystemID)
-	all, err := s.client.Machines().List(ctx, params)
+	// The API ignores the parent filter, and the client's list response already
+	// carries tags, state and parent. Filter that populated list instead of a
+	// GET per machine. S5 replaces this with the pod-filtered ListPopulated.
+	all, err := s.client.Machines().List(ctx, maasclient.ParamsBuilder())
 	if err != nil {
-		// fallback to no filter
-		all, err = s.client.Machines().List(ctx, maasclient.ParamsBuilder())
-		if err != nil {
-			return nil, fmt.Errorf("failed to list machines: %w", err)
-		}
+		return nil, fmt.Errorf("failed to list machines: %w", err)
 	}
 
 	var out []Machine
-	for _, m := range all {
-		det, err := m.Get(ctx)
-		if err != nil {
-			continue
-		}
-		// Only keep LXD VMs hosted on this BM/LXD host
+	for _, det := range all {
 		if det.Parent() != hostSystemID {
 			continue
 		}
-		out = append(out, Machine{
-			SystemID:     det.SystemID(),
-			HostSystemID: det.Parent(),
-			Tags:         det.Tags(),
-			Zone:         det.ZoneName(),
-			ResourcePool: det.ResourcePoolName(),
-			FQDN:         det.FQDN(),
-			PowerState:   det.PowerState(),
-			PowerType:    det.PowerType(),
-			Hostname:     det.Hostname(),
-			IPAddresses:  convertIPAddresses(det.IPAddresses()),
-		})
+		out = append(out, machineFromClient(det))
 	}
 	return out, nil
 }
@@ -182,17 +178,9 @@ func (s *maasInventoryService) ListAllVMs() ([]Machine, error) {
 		return nil, err
 	}
 
-	// Filter for VMs (power_type="lxd") and convert to maintenance.Machine objects
+	// The list response is already populated, so no GET per machine is needed.
 	var vms []Machine
-	for _, maasMachine := range allMachines {
-		// Get detailed machine info to access all fields including power type
-		detailedMachine, err := maasMachine.Get(ctx)
-		if err != nil {
-			// Skip machines we can't fetch details for
-			continue
-		}
-
-		// Only include LXD VMs
+	for _, detailedMachine := range allMachines {
 		if detailedMachine.PowerType() != "lxd" {
 			continue
 		}
