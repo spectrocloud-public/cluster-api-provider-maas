@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,9 +36,10 @@ import (
 
 // Event reasons introduced or reused by PCP-7843.
 const (
-	HostEvacuationBlockedEvent   = "EvacuationBlocked"
-	WLCReplacementPendingEvent   = "WLCReplacementPending"
-	HostEvacuationCompletedEvent = "HostEvacuationCompleted"
+	HostEvacuationBlockedEvent          = "EvacuationBlocked"
+	WLCReplacementPendingEvent          = "WLCReplacementPending"
+	HostEvacuationCompletedEvent        = "HostEvacuationCompleted"
+	UnmanagedVMsBlockingEvacuationEvent = "UnmanagedVMsBlockingEvacuation"
 )
 
 // vmClass is the classification used in the HostEvacuationReady message.
@@ -184,17 +186,34 @@ func setHostEvacuationCondition(
 // evacuationStateTracker remembers the last state signature per object so HMC
 // and the MaasMachine controller log/emit an event only when something changes.
 // The zero value is usable.
+type evacuationStateEntry struct {
+	signature string
+	at        time.Time
+}
+
 type evacuationStateTracker struct {
 	states sync.Map
 }
 
 func (t *evacuationStateTracker) changed(key, signature string) bool {
 	if current, ok := t.states.Load(key); ok {
-		if s, _ := current.(string); s == signature {
+		if e, _ := current.(evacuationStateEntry); e.signature == signature {
 			return false
 		}
 	}
-	t.states.Store(key, signature)
+	t.states.Store(key, evacuationStateEntry{signature: signature, at: time.Now()})
+	return true
+}
+
+// shouldEmit is like changed, but also allows a repeat after interval even when
+// the state is unchanged. Used for the 10-minute unknown-VM notice.
+func (t *evacuationStateTracker) shouldEmit(key, signature string, interval time.Duration) bool {
+	if current, ok := t.states.Load(key); ok {
+		if e, _ := current.(evacuationStateEntry); e.signature == signature && time.Since(e.at) < interval {
+			return false
+		}
+	}
+	t.states.Store(key, evacuationStateEntry{signature: signature, at: time.Now()})
 	return true
 }
 

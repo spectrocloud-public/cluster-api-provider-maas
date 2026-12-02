@@ -159,8 +159,9 @@ func SaveSession(ctx context.Context, c client.Client, namespace string, st Stat
 		cm.Data[cmKeyProgress] = "{}"
 	}
 
-	// Create or update
-	if cm.UID == "" {
+	// Create or update. ResourceVersion is empty only for a new object; UID is
+	// left empty by some clients even after Get.
+	if cm.ResourceVersion == "" {
 		return c.Create(ctx, cm)
 	}
 	return c.Update(ctx, cm)
