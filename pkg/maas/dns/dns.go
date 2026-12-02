@@ -5,6 +5,7 @@ import (
 	"github.com/pkg/errors"
 	infrainfrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
+	infrautil "github.com/spectrocloud/cluster-api-provider-maas/pkg/util"
 	"github.com/spectrocloud/maas-client-go/maasclient"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
@@ -29,6 +30,9 @@ func (s *Service) ReconcileDNS() error {
 	s.scope.V(2).Info("Reconciling DNS")
 
 	if s.scope.IsCustomEndpoint() {
+		if s.scope.MaasCluster.Spec.ControlPlaneEndpoint.Host == "" {
+			return errors.Errorf("annotation %s is set but spec.controlPlaneEndpoint.host is empty", infrautil.CustomEndpointProvidedAnnotation)
+		}
 		return nil
 	}
 

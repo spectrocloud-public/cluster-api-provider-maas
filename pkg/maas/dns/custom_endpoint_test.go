@@ -106,3 +106,12 @@ func TestWithoutCustomEndpointQueriesMaasDNS(t *testing.T) {
 	_, err := s.GetDNSResource()
 	g.Expect(err).To(MatchError(ErrNotFound))
 }
+
+func TestCustomEndpointWithoutHostFailsReconcile(t *testing.T) {
+	g := NewWithT(t)
+	s, mc := newDNSService(true, mockclientset.NewMockClientSetInterface(gomock.NewController(t)))
+	mc.Spec.ControlPlaneEndpoint.Host = ""
+
+	g.Expect(s.ReconcileDNS()).To(MatchError(ContainSubstring("spec.controlPlaneEndpoint.host is empty")))
+	g.Expect(mc.Status.Network.DNSName).To(BeEmpty())
+}
