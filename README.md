@@ -30,6 +30,36 @@ make deploy
 make test
 ```
 
+### Diagnostics and profiling
+
+The manager serves metrics and `pprof` from one TLS diagnostics
+endpoint (`--diagnostics-address`, default `:8443`), authorised per request via
+TokenReview/SubjectAccessReview. `--metrics-bind-addr` is deprecated and ignored.
+`--insecure-diagnostics` keeps the same address but switches it to plain HTTP with no
+authentication, and serves `/metrics` only (no `pprof`).
+
+The serving certificate is self-signed for `localhost` and regenerated at every start, so
+scrapers and `curl` must skip verification (`-k`, or `insecureSkipVerify: true`). Requests
+are authenticated, but the endpoint's identity is not verified.
+`--tls-min-version` and `--tls-cipher-suites` apply to this endpoint and to the webhook
+server. The endpoint also serves `/debug/flags/v`, which changes the log level at runtime,
+behind the same authorisation.
+
+To collect a profile, bind a ServiceAccount to the shipped `pprof-reader` ClusterRole
+(installed as `capmaas-pprof-reader`) and use its token:
+
+```bash
+kubectl -n <namespace> create serviceaccount pprof-collector
+kubectl create clusterrolebinding pprof-collector --clusterrole=capmaas-pprof-reader \
+  --serviceaccount=<namespace>:pprof-collector
+TOKEN=$(kubectl -n <namespace> create token pprof-collector)
+kubectl -n <namespace> port-forward deploy/capmaas-controller-manager 8443:8443 &
+curl -sk -H "Authorization: Bearer $TOKEN" https://localhost:8443/debug/pprof/heap > heap.pb.gz
+kill %1
+kubectl delete clusterrolebinding pprof-collector
+kubectl -n <namespace> delete serviceaccount pprof-collector
+```
+
 ## LXD Integration
 
 This provider supports dynamic LXD VM creation for workload clusters. This involves two main stages:
