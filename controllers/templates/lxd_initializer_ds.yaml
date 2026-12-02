@@ -507,20 +507,45 @@ spec:
 
           # Only a refresh needs the store, so leave snapd's proxy alone otherwise.
           configure_snap_proxy
+          # A new host whose image already has LXD must still join if it cannot
+          # align (store down, unknown target, queue paused). Init exits so the
+          # main container can register it. The 10-minute wait is only for an
+          # already-initialized host with autoRefresh on.
+          new_host_with_image_lxd() {
+            [[ "${INIT}" != "true" ]] && snap_lxd_present
+          }
+          join_on_image_lxd() {
+            echo "cannot align this new host to ${LXD_TARGET_VERSION} ($1); keeping installed LXD ${CUR:-unknown} so it can still initialise"
+            if [[ -n "${CUR}" ]]; then label_version "${CUR}"; fi
+            mark_status "ok" "kept installed LXD ${CUR:-unknown}; $1"
+            exit 0
+          }
+          if new_host_with_image_lxd && ! channel_candidate >/dev/null; then
+            join_on_image_lxd "snap store unreachable"
+          fi
           # Wait here, outside the lease, until the target resolves. A new targetVersion
           # arrives as a DaemonSet change, which restarts this pod.
           until resolve_target "${CUR}"; do
+            if new_host_with_image_lxd; then
+              join_on_image_lxd "target ${LXD_TARGET_VERSION} is not available"
+            fi
             sleep 600
           done
           echo "Refresh target: ${CAND_VERSION} revision ${CAND_REV} (${ARCH})"
           mark_status "queued" "waiting for lease ${LOCK_NAME} to refresh to ${CAND_VERSION}"
 
           if ! host snap changes >/dev/null 2>&1; then
+            if new_host_with_image_lxd; then
+              join_on_image_lxd "snapd not responsive"
+            fi
             echo "ERROR: snapd not responsive — refresh would be treated as host shutdown and stop every VM"
             exit 1
           fi
           FREE_KB="$(host df -Pk / | awk 'NR==2{print $4}')"
           if [[ "${FREE_KB}" -lt 512000 ]]; then
+            if new_host_with_image_lxd; then
+              join_on_image_lxd "insufficient free space for a snap refresh"
+            fi
             echo "ERROR: insufficient free space for snap + core22 (${FREE_KB}KB)"; exit 1
           fi
           JMARK="lxd-initializer-jcheck-${NODE_NAME}-$(date -u +%s)"
@@ -529,6 +554,9 @@ spec:
           # grep without -q reads the whole stream; -q exits early and pipefail then
           # reports the journalctl SIGPIPE as a missing marker.
           if ! host journalctl --no-pager --since "-2 min" 2>/dev/null | grep -F "${JMARK}" >/dev/null; then
+            if new_host_with_image_lxd; then
+              join_on_image_lxd "journal capture not working"
+            fi
             echo "ERROR: journal capture not working; refusing to refresh blind"; exit 1
           fi
 
@@ -538,6 +566,9 @@ spec:
           # and leave the host below its target.
           while true; do
             while refresh_queue_blocked; do
+              if new_host_with_image_lxd; then
+                join_on_image_lxd "refresh queue is paused"
+              fi
               echo "LXD refresh paused; a node has a failed or unverified LXD refresh"
               sleep 30
             done
@@ -547,6 +578,9 @@ spec:
               sleep 15
               LOCK_WAITED=$((LOCK_WAITED + 15))
               if (( LOCK_WAITED > 3600 )); then
+                if new_host_with_image_lxd; then
+                  join_on_image_lxd "could not acquire the LXD refresh lease"
+                fi
                 echo "ERROR: could not acquire lease within 3600s"
                 exit 1
               fi
@@ -591,6 +625,9 @@ spec:
           host snap refresh --unhold lxd || true
           if ! host snap refresh lxd --revision="${TARGET_REV}"; then
             host snap refresh --hold lxd || true
+            if new_host_with_image_lxd; then
+              join_on_image_lxd "could not snap refresh to ${TARGET_REV}"
+            fi
             mark_failed "failed-refresh" "snap refresh to revision ${TARGET_REV} failed on ${NODE_NAME}"
             exit 1
           fi
