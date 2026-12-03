@@ -213,7 +213,7 @@ func TestReleaseOrphanOnDeadParent(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -265,7 +265,7 @@ func TestReleaseNoOrphanBeforeGrace(t *testing.T) {
 	markEligibleSince(mm, 29*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -284,7 +284,7 @@ func TestReleaseOrphanOnPowerOff(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "off"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "off"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -372,7 +372,7 @@ func TestReleaseTimeoutOrphansOnDeadParent(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -401,7 +401,7 @@ func TestReleaseBareMetalIsNeverOrphaned(t *testing.T) {
 	mm.Spec.LXD = nil
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)
@@ -579,7 +579,7 @@ func TestReleaseSubmittedPollOrphansOnDeadParent(t *testing.T) {
 		`{"class":"timeout","count":1,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`, first, first, first)}
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
 		state:  infrav1beta1.MachineStateDeployed,
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)

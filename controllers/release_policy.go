@@ -66,6 +66,7 @@ const (
 	releaseClassGuestDelete     = "guest-delete"
 	releaseClassFailedReleasing = "failed-releasing"
 	releaseClassConnection      = "connection"
+	releaseClassStateRead       = "state-read"
 	releaseClassSubmitted       = "submitted"
 	releaseClassUnknown         = "unknown"
 )
@@ -332,7 +333,10 @@ func (r *MaasMachineReconciler) orphanOnDeadParent(
 		r.Log.Error(perr, "cannot read parent for orphan decision; keeping finalizer", "maasMachine", mm.Name)
 		return false
 	}
-	if parent.SystemID == "" || !hasTag(parent.Tags, maint.TagHostDead) {
+	if parent.SystemID == "" {
+		return false
+	}
+	if !hasTag(parent.Tags, maint.TagHostNoSchedule) && parent.PowerState == "on" {
 		return false
 	}
 
@@ -344,12 +348,11 @@ func (r *MaasMachineReconciler) orphanOnDeadParent(
 	if mm.Status.Hostname != nil {
 		hostname = *mm.Status.Hostname
 	}
-	if err := machineSvc.TagMachine(ctx, systemID, maint.TagVMOrphaned, cfg.APITimeout); err != nil {
-		r.Log.Error(err, "failed to tag orphaned VM record; keeping finalizer for retry", "maasMachine", mm.Name)
-		r.recordReleaseAttempt(ctx, mm, releaseClassServerError)
-		return false
-	}
 	tagState := fmt.Sprintf("tagged %s", maint.TagVMOrphaned)
+	if err := machineSvc.TagMachine(ctx, systemID, maint.TagVMOrphaned, cfg.APITimeout); err != nil {
+		tagState = fmt.Sprintf("orphan tag failed: %v", err)
+		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
+	}
 	message := fmt.Sprintf("orphaned VM %s (%s) on dead parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
 		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
 		tagState, state.Class, state.Count, cause)
@@ -387,8 +390,8 @@ func (r *MaasMachineReconciler) pollRelease(
 			// Keep Submitted set: the state read failed, not the release. But
 			// count it so the retry budget and ReleaseStuck still fire.
 			// A state-read timeout is not proof that the release failed. Keep
-			// polling and never orphan from this read error.
-			state = r.recordReleaseAttempt(ctx, mm, releaseClassTimeout)
+			// polling and never start or advance the orphan window from a read.
+			state = r.recordObservationAttempt(ctx, mm, releaseClassStateRead)
 			res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
 			return res, false, rerr
 		}
@@ -648,6 +651,19 @@ func (r *MaasMachineReconciler) recordReleaseAttempt(
 	} else {
 		state.EligibleSince = ""
 	}
+	r.saveReleaseAttempts(ctx, mm, state)
+	return state
+}
+
+// recordObservationAttempt records a read-observation failure without changing
+// the confirmed-failure window used by orphan eligibility.
+func (r *MaasMachineReconciler) recordObservationAttempt(ctx context.Context, mm *infrav1beta1.MaasMachine, class string) releaseAttempts {
+	state := r.loadReleaseAttempts(mm)
+	if state.FirstFailure == "" {
+		state.FirstFailure = time.Now().UTC().Format(time.RFC3339)
+	}
+	state.Class = class
+	state.Count++
 	r.saveReleaseAttempts(ctx, mm, state)
 	return state
 }

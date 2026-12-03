@@ -38,10 +38,6 @@ const (
 	TagVMClusterPrefix = "maas-lxd-wlc-"
 	// TagVMReadyOpPrefix prefixes the ready acknowledgement for a given session opId.
 	TagVMReadyOpPrefix = "maas-lxd-ready-op-"
-	// TagVMOrphaned marks a VM record left behind on a dead parent.
-	TagVMOrphaned = "maas-lxd-orphaned"
-	// TagHostDead marks a host with an authoritative dead-host verdict.
-	TagHostDead = "maas-lxd-host-dead"
 )
 
 // IsVMClusterTag reports whether tag is an owning WLC cluster tag,

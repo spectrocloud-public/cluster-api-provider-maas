@@ -334,82 +334,6 @@ func canonicalLXDHostName(hostname string) string {
 	return fmt.Sprintf("lxd-host-%s", name)
 }
 
-// tryReleaseWithVMHostHandling releases the machine, handling VM host dependencies when required
-func (r *MaasMachineReconciler) tryReleaseWithVMHostHandling(ctx context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, machineSvc *maasmachine.Service, m *infrav1beta1.Machine, eraseMode infrav1beta1.EraseMode) error {
-	if err := machineSvc.ReleaseMachine(m.ID, eraseMode); err != nil {
-		// If MAAS requires VM host removal first, attempt best-effort unregister and retry once
-		if isVMHostRemovalRequiredError(err) {
-			api := clusterScope.GetMaasClientIdentity()
-
-			// For control-plane BM that backs an LXD VM host, force-delete guest VMs to unblock release
-			if clusterScope.IsLXDHostEnabled() && machineScope.IsControlPlane() {
-				r.forceDeleteGuestVMsIfControlPlane(ctx, clusterScope, machineScope, m.ID)
-			}
-
-			// Unregister by canonical name lxd-host-<hostname>
-			hostName := canonicalLXDHostName(m.Hostname)
-			if hostName == "lxd-host-" {
-				return err
-			}
-			if uerr := lxd.UnregisterLXDHostByNameWithMaasClient(api.Token, api.URL, hostName); uerr != nil {
-				machineScope.Error(uerr, "failed to unregister LXD VM host prior to release")
-				return err
-			}
-			machineScope.Info("Unregistered LXD VM host prior to release", "hostName", hostName)
-			// retry release
-			if rerr := machineSvc.ReleaseMachine(m.ID, eraseMode); rerr != nil {
-				machineScope.Error(rerr, "failed to release machine after unregistering VM host")
-				return rerr
-			}
-			return nil
-		}
-		machineScope.Error(err, "failed to release machine")
-		return err
-	}
-	return nil
-}
-
-// forceDeleteGuestVMsIfControlPlane removes guest VMs from a VM host backed by this control-plane machine
-func (r *MaasMachineReconciler) forceDeleteGuestVMsIfControlPlane(ctx context.Context, clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, hostSystemID string) {
-	api := clusterScope.GetMaasClientIdentity()
-	client := maasclient.NewAuthenticatedClientSet(api.URL, api.Token)
-	if hosts, herr := client.VMHosts().List(ctx, nil); herr == nil {
-		for _, h := range hosts {
-			if h.HostSystemID() == hostSystemID {
-				if guests, gerr := h.Machines().List(ctx); gerr == nil {
-					for _, g := range guests {
-						gid := g.SystemID()
-						if gid == "" {
-							continue
-						}
-						// Fetch details to confirm and delete
-						if gm, ge := client.Machines().Machine(gid).Get(ctx); ge == nil {
-							if derr := client.Machines().Machine(gm.SystemID()).Delete(ctx); derr != nil {
-								machineScope.Error(derr, "failed to delete guest VM during host release cleanup", "guestSystemID", gm.SystemID())
-							}
-						}
-					}
-				}
-				break
-			}
-		}
-	}
-}
-
-// maybeDeleteDynamicLXDVM deletes the LXD VM if the MaasMachine was dynamically created
-func (r *MaasMachineReconciler) maybeDeleteDynamicLXDVM(clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, systemID string) {
-	if !machineScope.GetDynamicLXD() {
-		return
-	}
-	machineScope.Info("Deleting LXD VM after release", "system-id", systemID)
-	api := clusterScope.GetMaasClientIdentity()
-	if uerr := lxd.DeleteLXDVMWithMaasClient(api.Token, api.URL, systemID); uerr != nil {
-		machineScope.Error(uerr, "failed to delete LXD VM after release", "system-id", systemID)
-		return
-	}
-	machineScope.Info("Successfully deleted LXD VM after release", "system-id", systemID)
-}
-
 // removeNoScheduleAfterRelease removes the HMC/placement tag from a released
 // host. The tag is kept during evacuation so placement cannot put a VM on a
 // host that is about to be released.
@@ -462,7 +386,11 @@ func (r *MaasMachineReconciler) findMachine(ctx context.Context, machineScope *s
 		return nil, nil
 	}
 
-	m, err := machineSvc.GetMachineContext(ctx, *id, 2*time.Minute)
+	timeout := r.ReleaseAPITimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	m, err := machineSvc.GetMachineContext(ctx, *id, timeout)
 	if err != nil {
 		r.Log.Error(err, "Unable to find machine")
 		return nil, errors.Wrapf(err, "Unable to find machine")
