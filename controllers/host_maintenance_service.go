@@ -148,11 +148,12 @@ func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machi
 // RackGuardOK reports whether at least one VM on another HCP host reports a
 // definite on/off power state in the same check. If none does, the rack or
 // power monitor is failing, not this host, and the LXD signal is not trusted.
-func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string) bool {
+func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string) (bool, error) {
 	list := &infrav1beta1.MaasMachineList{}
 	if err := s.client.List(ctx, list, client.InNamespace(s.namespace)); err != nil {
-		return false
+		return false, err
 	}
+	var firstErr error
 	for i := range list.Items {
 		mm := &list.Items[i]
 		if mm.Spec.SystemID == nil || *mm.Spec.SystemID == "" || *mm.Spec.SystemID == currentHost {
@@ -163,15 +164,22 @@ func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost st
 		}
 		vms, err := s.inventoryService.ListHostVMs(*mm.Spec.SystemID)
 		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		for _, vm := range vms {
 			if vm.PowerState == "on" || vm.PowerState == "off" {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	// A read failure is unknown, not proof that the rack guard failed.
+	if firstErr != nil {
+		return false, firstErr
+	}
+	return false, nil
 }
 
 // lxdDeadSignal reports whether the host's VM records show an unreachable LXD:
