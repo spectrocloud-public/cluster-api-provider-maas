@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
@@ -99,12 +100,22 @@ func logVMHostDiagnostics(s *Service, err error) {
 }
 
 func (s *Service) GetMachine(systemID string) (*infrav1beta1.Machine, error) {
+	return s.GetMachineContext(context.Background(), systemID, 2*time.Minute)
+}
+
+// GetMachineContext reads a machine with the caller's context and timeout.
+func (s *Service) GetMachineContext(ctx context.Context, systemID string, timeout time.Duration) (*infrav1beta1.Machine, error) {
 
 	if systemID == "" {
 		return nil, nil
 	}
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	m, err := s.maasClient.Machines().Machine(systemID).Get(context.Background())
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
 	if err != nil {
 		// Treat MAAS 404 as not found (already deleted)
 		msg := err.Error()
@@ -119,17 +130,94 @@ func (s *Service) GetMachine(systemID string) (*infrav1beta1.Machine, error) {
 	return machine, nil
 }
 
-func (s *Service) ReleaseMachine(systemID string, eraseMode infrav1beta1.EraseMode) error {
-	ctx := context.TODO()
+type ReleaseOptions struct {
+	EraseMode infrav1beta1.EraseMode
+	Timeout   time.Duration
+}
 
-	// MAAS wipe-disks erases every writable disk the host can see, including SAN
-	// LUNs that are still mapped, so erase is requested only when the MaasCluster
-	// sets it. A region with enable_disk_erasing_on_release=true can still erase
-	// on its own.
-	releaser := s.maasClient.Machines().
-		Machine(systemID).
-		Releaser()
-	switch eraseMode {
+// GetMachineState reads the current MAAS state for a machine.
+func (s *Service) GetMachineState(ctx context.Context, systemID string, timeout time.Duration) (infrav1beta1.MachineState, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
+	if err != nil {
+		return "", err
+	}
+	return infrav1beta1.MachineState(m.State()), nil
+}
+
+// ParentHostInfo returns the parent system ID, tags and power state of the VM
+// host that owns an LXD VM. SystemID is empty for bare metal.
+type ParentHostInfo struct {
+	SystemID   string
+	Tags       []string
+	PowerState string
+}
+
+func (s *Service) ParentHostInfo(ctx context.Context, systemID string, timeout time.Duration) (ParentHostInfo, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
+	if err != nil {
+		return ParentHostInfo{}, err
+	}
+	parent := m.Parent()
+	if parent == "" {
+		return ParentHostInfo{}, nil
+	}
+	host, err := s.maasClient.Machines().Machine(parent).Get(cctx)
+	if err != nil {
+		return ParentHostInfo{SystemID: parent}, err
+	}
+	return ParentHostInfo{SystemID: parent, Tags: host.Tags(), PowerState: host.PowerState()}, nil
+}
+
+// TagMachine applies a tag to a machine record, creating the tag definition if
+// it is missing. Used for the orphan marker.
+func (s *Service) TagMachine(ctx context.Context, systemID, tag string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	tags := s.maasClient.Tags()
+	_ = tags.Create(cctx, tag)
+	return tags.Assign(cctx, tag, systemID)
+}
+
+// DeleteDynamicLXDVM deletes the MAAS record for a dynamically composed LXD VM.
+func (s *Service) DeleteDynamicLXDVM(ctx context.Context, systemID string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
+	if err != nil {
+		return err
+	}
+	if m.PowerType() != "lxd" {
+		return fmt.Errorf("machine %s is not an LXD VM (power_type: %s)", systemID, m.PowerType())
+	}
+	return s.maasClient.Machines().Machine(systemID).Delete(cctx)
+}
+
+func (s *Service) ReleaseMachine(ctx context.Context, systemID string, opts ReleaseOptions) error {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	releaser := s.maasClient.Machines().Machine(systemID).Releaser()
+	switch opts.EraseMode {
 	case infrav1beta1.EraseModeNone, "":
 	case infrav1beta1.EraseModeFull:
 		releaser = releaser.WithErase()
@@ -138,10 +226,10 @@ func (s *Service) ReleaseMachine(systemID string, eraseMode infrav1beta1.EraseMo
 	case infrav1beta1.EraseModeSecure:
 		releaser = releaser.WithErase().WithSecureErase()
 	default:
-		return errors.Errorf("unsupported erase mode %q", eraseMode)
+		return errors.Errorf("unsupported erase mode %q", opts.EraseMode)
 	}
-	s.scope.Info("Releasing MAAS machine", "systemID", systemID, "eraseMode", eraseMode)
-	_, err := releaser.Release(ctx)
+	s.scope.Info("Releasing MAAS machine", "systemID", systemID, "eraseMode", opts.EraseMode)
+	_, err := releaser.Release(cctx)
 	if err != nil {
 		return errors.Wrapf(err, "Unable to release machine")
 	}

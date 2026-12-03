@@ -75,3 +75,27 @@ func DefaultVECConfig() VECConfig {
 		CheckAPIPath: "/readyz",
 	}
 }
+
+// ReleaseConfig configures VM release retries, call timeouts and orphan handling.
+type ReleaseConfig struct {
+	APITimeout             time.Duration
+	RetryBudget            time.Duration
+	InitialBackoff         time.Duration
+	MaxBackoff             time.Duration
+	Jitter                 float64
+	OrphanOnDeadHost       bool
+	DeadParentReleaseGrace time.Duration
+}
+
+// DefaultReleaseConfig returns the release policy defaults.
+func DefaultReleaseConfig() ReleaseConfig {
+	return ReleaseConfig{
+		APITimeout:             2 * time.Minute,
+		RetryBudget:            30 * time.Minute,
+		InitialBackoff:         time.Minute,
+		MaxBackoff:             10 * time.Minute,
+		Jitter:                 0.2,
+		OrphanOnDeadHost:       true,
+		DeadParentReleaseGrace: 30 * time.Minute,
+	}
+}

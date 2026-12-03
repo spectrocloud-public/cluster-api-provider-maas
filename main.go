@@ -61,6 +61,11 @@ var (
 	webhookPort          int
 	watchNamespace       string
 	clusterRole          string
+
+	releaseAPITimeout      time.Duration
+	releaseRetryBudget     time.Duration
+	orphanOnDeadHost       bool
+	deadParentReleaseGrace time.Duration
 )
 
 const (
@@ -179,6 +184,11 @@ func main() {
 			Log:      ctrl.Log.WithName("controllers").WithName("MaasMachine"),
 			Recorder: mgr.GetEventRecorderFor("maasmachine-controller"),
 			Tracker:  clusterCache,
+
+			ReleaseAPITimeout:      releaseAPITimeout,
+			ReleaseRetryBudget:     releaseRetryBudget,
+			OrphanOnDeadHost:       orphanOnDeadHost,
+			DeadParentReleaseGrace: deadParentReleaseGrace,
 		}).SetupWithManager(ctx, mgr, concurrency(machineConcurrency)); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "MaasMachine")
 			os.Exit(1)
@@ -266,6 +276,14 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&clusterRole, "cluster-role", "",
 		"Role of this cluster: 'hcp' (Host Control Plane) or 'wlc' (Workload Cluster). When set to 'wlc', enables VM evacuation controller.",
 	)
+	fs.DurationVar(&releaseAPITimeout, "maas-api-timeout", 2*time.Minute,
+		"Per-call MAAS API timeout for release, reads, lists and deletes.")
+	fs.DurationVar(&releaseRetryBudget, "release-retry-budget", 30*time.Minute,
+		"After this, release moves to severity Error and emits ReleaseStuck once.")
+	fs.BoolVar(&orphanOnDeadHost, "lxd-orphan-on-dead-host", true,
+		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on a dead parent.")
+	fs.DurationVar(&deadParentReleaseGrace, "dead-parent-release-grace", 30*time.Minute,
+		"How long a release must keep failing on a dead parent before it is orphaned.")
 
 	feature.MutableGates.AddFlag(fs)
 }

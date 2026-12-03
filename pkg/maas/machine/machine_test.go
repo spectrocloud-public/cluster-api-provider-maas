@@ -59,7 +59,7 @@ func TestMachine(t *testing.T) {
 
 		mockClientSetInterface.EXPECT().Machines().Return(mockMachines)
 		mockMachines.EXPECT().Machine("abc123").Return(mockMachine)
-		mockMachine.EXPECT().Get(context.Background()).Return(mockMachine, nil)
+		mockMachine.EXPECT().Get(gomock.Any()).Return(mockMachine, nil)
 
 		mockMachine.EXPECT().SystemID().Return("abc123")
 		mockMachine.EXPECT().Hostname().Return("abc.hostanme")
@@ -139,7 +139,7 @@ func TestMachine(t *testing.T) {
 					mockMachineReleaser.EXPECT().Release(gomock.Any()).Return(mockMachine, nil)
 				}
 
-				err := s.ReleaseMachine("abc123", tt.mode)
+				err := s.ReleaseMachine(context.Background(), "abc123", ReleaseOptions{EraseMode: tt.mode})
 				if tt.expectError {
 					g.Expect(err).To(HaveOccurred())
 					g.Expect(err.Error()).To(ContainSubstring("unsupported erase mode"))
