@@ -604,10 +604,11 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			return ctrl.Result{}, err
 		}
 
-		// HMC will not know when machine is Deployed.
-		// So MAAS Machine controller only will remove the stale tags.
-		// Clean up stale maintenance tags after successful deployment
-		// This ensures new machines start with a clean tag state
+	}
+
+	// Level-triggered cleanup: a Deployed host must have no stale maintenance,
+	// dead or op tags. Retry on every reconcile until they are absent.
+	if m != nil && m.State == infrav1beta1.MachineStateDeployed {
 		if err := r.cleanupStaleTagsAfterDeployment(machineScope, clusterScope, m.ID); err != nil {
 			machineScope.Error(err, "failed to cleanup stale tags after deployment", "systemID", m.ID)
 			return ctrl.Result{RequeueAfter: time.Minute}, err
