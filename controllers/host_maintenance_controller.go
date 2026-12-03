@@ -190,6 +190,15 @@ func (r *HMCMaintenanceReconciler) reconcileConfigMap(ctx context.Context, reque
 		return ctrl.Result{}, nil
 	}
 
+	hmcService, err := NewHostMaintenanceService(r.Client, r.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := hmcService.CaptureSnapshotForHost(ctx, st.CurrentHost, r.Log); err != nil {
+		r.Log.Error(err, "capture replacement snapshot from ConfigMap resync", "host", st.CurrentHost)
+		return ctrl.Result{}, err
+	}
+
 	// Tag host with maintenance markers using real MAAS client
 	maasClient, err := maint.NewMAASClient(r.Client, r.Namespace)
 	if err != nil {
