@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
@@ -211,9 +212,17 @@ func GetAvailableLXDHostsWithMaasClient(apiKey, apiEndpoint string) ([]maasclien
 
 // UnregisterLXDHostByNameWithMaasClient removes a VM host registration from MAAS by matching the exact host name
 func UnregisterLXDHostByNameWithMaasClient(apiKey, apiEndpoint, hostName string) error {
-	client := maasclient.NewAuthenticatedClientSet(apiEndpoint, apiKey)
+	return UnregisterLXDHostByNameWithContext(context.Background(), apiKey, apiEndpoint, hostName, 2*time.Minute)
+}
 
-	ctx := context.Background()
+// UnregisterLXDHostByNameWithContext unregisters a VM host with a bounded context.
+func UnregisterLXDHostByNameWithContext(ctx context.Context, apiKey, apiEndpoint, hostName string, timeout time.Duration) error {
+	client := maasclient.NewAuthenticatedClientSet(apiEndpoint, apiKey)
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	vmHosts, err := client.VMHosts().List(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to get VM hosts: %w", err)

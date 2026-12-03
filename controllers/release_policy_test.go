@@ -107,6 +107,13 @@ func deletingVM(name string, age time.Duration) *infrav1beta1.MaasMachine {
 	}
 }
 
+func markEligibleSince(mm *infrav1beta1.MaasMachine, age time.Duration) {
+	if mm.Annotations == nil {
+		mm.Annotations = map[string]string{}
+	}
+	mm.Annotations[ReleaseAttemptsAnnotation] = fmt.Sprintf(`{"eligibleSince":%q}`, time.Now().Add(-age).UTC().Format(time.RFC3339))
+}
+
 func runRelease(t *testing.T, r *MaasMachineReconciler, mm *infrav1beta1.MaasMachine, svc releaseService) (ctrlResult, bool, error) {
 	t.Helper()
 	res, orphaned, err := r.releaseMachineWithPolicy(context.Background(), newReleaseMachineScope(mm), nil, svc,
@@ -203,19 +210,26 @@ func TestReleaseServerErrorRetries(t *testing.T) {
 
 func TestReleaseOrphanOnDeadParent(t *testing.T) {
 	mm := deletingVM("orphan", 31*time.Minute)
+	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
-	res, orphaned, err := runRelease(t, r, mm, svc)
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
+	}
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	got := allowReleaseNow(t, r, "orphan")
+	res, orphaned, err := runRelease(t, r, got, svc)
 	if err != nil || !orphaned || !res.IsZero() {
 		t.Fatalf("res=%+v orphaned=%v err=%v", res, orphaned, err)
 	}
-	if controllerutil.ContainsFinalizer(mm, infrav1beta1.MachineFinalizer) {
+	if controllerutil.ContainsFinalizer(got, infrav1beta1.MachineFinalizer) {
 		t.Fatal("finalizer was not removed")
 	}
-	cond := conditions.Get(mm, infrav1beta1.ReleaseReadyCondition)
+	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
 	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnDeadParentReason {
 		t.Fatalf("condition=%+v", cond)
 	}
@@ -229,12 +243,18 @@ func TestReleaseOrphanOnDeadParent(t *testing.T) {
 
 func TestReleaseNoOrphanWithoutSecondSignal(t *testing.T) {
 	mm := deletingVM("live", 31*time.Minute)
+	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
 		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
-	_, orphaned, err := runRelease(t, r, mm, svc)
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	_, orphaned, err := runRelease(t, r, allowReleaseNow(t, r, "live"), svc)
 	if err != nil || orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
 	}
@@ -242,12 +262,18 @@ func TestReleaseNoOrphanWithoutSecondSignal(t *testing.T) {
 
 func TestReleaseNoOrphanBeforeGrace(t *testing.T) {
 	mm := deletingVM("early", 29*time.Minute)
+	markEligibleSince(mm, 29*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
-	_, orphaned, err := runRelease(t, r, mm, svc)
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	_, orphaned, err := runRelease(t, r, allowReleaseNow(t, r, "early"), svc)
 	if err != nil || orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
 	}
@@ -255,12 +281,18 @@ func TestReleaseNoOrphanBeforeGrace(t *testing.T) {
 
 func TestReleaseOrphanOnPowerOff(t *testing.T) {
 	mm := deletingVM("poweroff", 31*time.Minute)
+	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "off"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "off"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
-	_, orphaned, err := runRelease(t, r, mm, svc)
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	_, orphaned, err := runRelease(t, r, allowReleaseNow(t, r, "poweroff"), svc)
 	if err != nil || !orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
 	}
@@ -321,7 +353,12 @@ func TestReleaseAnnotationWakeHonoursDeadline(t *testing.T) {
 	if err != nil || res.IsZero() || svc.releaseCalls != 1 {
 		t.Fatalf("deferred release calls=%d res=%+v err=%v", svc.releaseCalls, res, err)
 	}
-	// After the requeue interval, the next attempt is allowed.
+	// A 500 is ambiguous: poll the state, then allow the next submit.
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	if _, _, err := runRelease(t, r, allowReleaseNow(t, r, "deadline"), svc); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := runRelease(t, r, allowReleaseNow(t, r, "deadline"), svc); err != nil {
 		t.Fatal(err)
 	}
@@ -332,19 +369,26 @@ func TestReleaseAnnotationWakeHonoursDeadline(t *testing.T) {
 
 func TestReleaseTimeoutOrphansOnDeadParent(t *testing.T) {
 	mm := deletingVM("timeout-orphan", 31*time.Minute)
+	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
-	_, orphaned, err := runRelease(t, r, mm, svc)
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
+	}
+	svc.state = infrav1beta1.MachineStateDeployed
+	svc.releaseErr = nil
+	got := allowReleaseNow(t, r, "timeout-orphan")
+	_, orphaned, err := runRelease(t, r, got, svc)
 	if err != nil || !orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
 	}
-	if controllerutil.ContainsFinalizer(mm, infrav1beta1.MachineFinalizer) {
+	if controllerutil.ContainsFinalizer(got, infrav1beta1.MachineFinalizer) {
 		t.Fatal("finalizer was not removed")
 	}
-	cond := conditions.Get(mm, infrav1beta1.ReleaseReadyCondition)
+	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
 	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnDeadParentReason ||
 		!strings.Contains(cond.Message, "timeout") ||
 		!strings.Contains(cond.Message, maint.TagVMOrphaned) {
@@ -357,7 +401,7 @@ func TestReleaseBareMetalIsNeverOrphaned(t *testing.T) {
 	mm.Spec.LXD = nil
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)
@@ -532,10 +576,10 @@ func TestReleaseSubmittedPollOrphansOnDeadParent(t *testing.T) {
 	first := time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
 	mm := deletingVM("poll-orphan", 31*time.Minute)
 	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
-		`{"class":"timeout","count":1,"firstFailure":%q,"submitted":true,"submitTime":%q}`, first, first)}
+		`{"class":"timeout","count":1,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`, first, first, first)}
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostDead}, PowerState: "on"},
 		state:  infrav1beta1.MachineStateDeployed,
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)
@@ -544,21 +588,20 @@ func TestReleaseSubmittedPollOrphansOnDeadParent(t *testing.T) {
 	}
 }
 
-func TestReleaseParentTagTimeoutIsRetriedAndRecorded(t *testing.T) {
-	mm := deletingVM("parent-timeout", time.Minute)
+func TestReleaseStateReadTimeoutIsRetriedAndRecorded(t *testing.T) {
+	mm := deletingVM("state-timeout", time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, false)
-	svc := &fakeReleaseService{parentErr: errors.New("context deadline exceeded")}
+	svc := &fakeReleaseService{stateErr: errors.New("context deadline exceeded")}
 	res, orphaned, err := runRelease(t, r, mm, svc)
 	if err != nil || orphaned || res.IsZero() {
 		t.Fatalf("res=%+v orphaned=%v err=%v", res, orphaned, err)
 	}
+	if svc.releaseCalls != 0 {
+		t.Fatalf("release calls=%d, want none when the state read fails", svc.releaseCalls)
+	}
 	state := r.loadReleaseAttempts(mm)
 	if state.Count != 1 || state.NextAttempt == "" {
-		t.Fatalf("state=%+v, want the parent read recorded with a retry deadline", state)
-	}
-	cond := conditions.Get(mm, infrav1beta1.ReleaseReadyCondition)
-	if cond == nil || cond.Reason != infrav1beta1.ReleaseFailedReason {
-		t.Fatalf("condition=%+v", cond)
+		t.Fatalf("state=%+v, want the state read recorded with a retry deadline", state)
 	}
 }
 

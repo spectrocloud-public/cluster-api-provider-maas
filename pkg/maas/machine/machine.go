@@ -100,12 +100,22 @@ func logVMHostDiagnostics(s *Service, err error) {
 }
 
 func (s *Service) GetMachine(systemID string) (*infrav1beta1.Machine, error) {
+	return s.GetMachineContext(context.Background(), systemID, 2*time.Minute)
+}
+
+// GetMachineContext reads a machine with the caller's context and timeout.
+func (s *Service) GetMachineContext(ctx context.Context, systemID string, timeout time.Duration) (*infrav1beta1.Machine, error) {
 
 	if systemID == "" {
 		return nil, nil
 	}
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	m, err := s.maasClient.Machines().Machine(systemID).Get(context.Background())
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
 	if err != nil {
 		// Treat MAAS 404 as not found (already deleted)
 		msg := err.Error()
