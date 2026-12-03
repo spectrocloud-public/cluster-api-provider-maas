@@ -232,6 +232,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			clusterv1.ConditionSeverityWarning, "%s", msg)
 		if err := r.Status().Patch(ctx, maasMachine, statusPatch); err != nil {
 			machineScope.Error(err, "failed to set ReleaseReady HostLeftAllocated")
+			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 		if r.Recorder != nil {
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostDead", "%s", msg)
@@ -643,7 +644,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		// This ensures new machines start with a clean tag state
 		if err := r.cleanupStaleTagsAfterDeployment(machineScope, clusterScope, m.ID); err != nil {
 			machineScope.Error(err, "failed to cleanup stale tags after deployment", "systemID", m.ID)
-			// Don't fail the deployment for tag cleanup errors
+			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 	}
 
