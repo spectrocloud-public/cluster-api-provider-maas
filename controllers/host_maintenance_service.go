@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/go-logr/logr"
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -112,7 +111,7 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	if len(remaining) > 0 {
 		log.V(1).Info("Host not empty, evacuation blocked",
 			"host", hostSystemID, "vmCount", len(remaining), "deadHost", deadHost)
-		return false, vms, "empty", nil
+		return false, remaining, "empty", nil
 	}
 
 	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "deadHost", deadHost)
@@ -200,6 +199,64 @@ func (s *HostMaintenanceService) isHostEmpty(ctx context.Context, hostSystemID s
 	return false, nil
 }
 
+// CaptureSnapshot records the replacement obligations once per session, before
+// maintenance tags are published. It is CAS against the loaded ConfigMap.
+func (s *HostMaintenanceService) CaptureSnapshot(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	log logr.Logger,
+) error {
+	if maasMachine.Spec.SystemID == nil {
+		return fmt.Errorf("maasMachine has no systemID")
+	}
+	session, cm, err := maint.LoadSession(ctx, s.client, s.namespace)
+	if err != nil {
+		return fmt.Errorf("load session for snapshot: %w", err)
+	}
+	if cm == nil || session.Status != maint.StatusActive {
+		return fmt.Errorf("no active session to snapshot")
+	}
+	if session.SnapshotInitialized {
+		return nil
+	}
+	vms, err := s.inventoryService.ListHostVMs(*maasMachine.Spec.SystemID)
+	if err != nil {
+		return fmt.Errorf("list host VMs for snapshot: %w", err)
+	}
+	affected := map[string]bool{}
+	pending := make([]string, 0)
+	for _, vm := range vms {
+		if classifyMaintenanceVM(vm) != vmClassControlPlane {
+			continue
+		}
+		clusterTag := ""
+		for _, tag := range vm.Tags {
+			if maint.IsVMClusterTag(tag) {
+				clusterTag = tag
+				break
+			}
+		}
+		if clusterTag == "" {
+			continue
+		}
+		affected[clusterTag] = true
+		pending = append(pending, vm.SystemID)
+	}
+	session.AffectedWLCClusters = make([]string, 0, len(affected))
+	for cluster := range affected {
+		session.AffectedWLCClusters = append(session.AffectedWLCClusters, cluster)
+	}
+	session.PendingReadyVMReplacements = pending
+	session.SnapshotInitialized = true
+	if err := maint.SaveSessionAt(ctx, s.client, cm, session); err != nil {
+		return fmt.Errorf("persist evacuation snapshot: %w", err)
+	}
+	log.Info("Captured evacuation snapshot",
+		"host", *maasMachine.Spec.SystemID, "opID", session.OpID,
+		"affectedClusters", session.AffectedWLCClusters, "pendingVMs", pending)
+	return nil
+}
+
 // checkWLCReadyTags checks if WLC evacuation is ready by looking for replacement VMs
 // Logic: Replacement VMs will be created on different hosts in the same resource pool and zone.
 // We need to check all VMs in the inventory with the same resource pool and zone, filtering for
@@ -211,11 +268,14 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 	hostDetails maint.Machine,
 	log logr.Logger,
 ) (bool, error) {
-	// Load session to get opID and track affected clusters
+	// Load session to get the persisted snapshot. A read or parse failure must
+	// block, never look like an empty replacement requirement.
 	session, cm, err := maint.LoadSession(ctx, s.client, s.namespace)
 	if err != nil {
-		log.Error(err, "failed to load session, continuing without session data")
-		// Continue without session data - not critical
+		return false, fmt.Errorf("load session for replacement gate: %w", err)
+	}
+	if !session.SnapshotInitialized {
+		return false, fmt.Errorf("replacement snapshot is not initialized for session %s", session.OpID)
 	}
 
 	log.Info("Loaded session state",
@@ -234,44 +294,6 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 		"zone", hostDetails.Zone,
 		"sessionOpID", session.OpID,
 		"sessionActiveSince", session.StartedAt)
-
-	// Snapshot at session start: the affected WLCs are derived from the CP VMs
-	// on the host once and kept in the session. Deleting those VMs must not
-	// clear the replacement requirement.
-	if len(session.AffectedWLCClusters) == 0 && len(session.PendingReadyVMReplacements) == 0 {
-		affected := map[string]bool{}
-		pending := make([]string, 0)
-		for _, vm := range vmsOnCurrentHost {
-			if classifyMaintenanceVM(vm) != vmClassControlPlane {
-				continue
-			}
-			clusterTag := ""
-			for _, tag := range vm.Tags {
-				if maint.IsVMClusterTag(tag) {
-					clusterTag = tag
-					break
-				}
-			}
-			if clusterTag == "" {
-				continue
-			}
-			affected[clusterTag] = true
-			pending = append(pending, vm.SystemID)
-		}
-		session.AffectedWLCClusters = make([]string, 0, len(affected))
-		for cluster := range affected {
-			session.AffectedWLCClusters = append(session.AffectedWLCClusters, cluster)
-		}
-		session.PendingReadyVMReplacements = pending
-		if session.OpID != "" {
-			if err := maint.SaveSession(ctx, s.client, s.namespace, session); err != nil {
-				log.Error(err, "failed to save evacuation snapshot")
-			}
-		}
-		log.Info("Captured evacuation snapshot",
-			"host", hostSystemID, "opID", session.OpID,
-			"affectedClusters", session.AffectedWLCClusters, "pendingVMs", pending)
-	}
 
 	requiredClusters := session.AffectedWLCClusters
 	if len(requiredClusters) == 0 {

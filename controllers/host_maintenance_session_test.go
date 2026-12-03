@@ -291,6 +291,7 @@ func activeGateSession(t *testing.T, c client.Client, affected, pending []string
 	}
 	st.AffectedWLCClusters = affected
 	st.PendingReadyVMReplacements = pending
+	st.SnapshotInitialized = true
 	if err := maint.SaveSession(context.Background(), c, "default", st); err != nil {
 		t.Fatalf("SaveSession: %v", err)
 	}
@@ -346,7 +347,9 @@ func TestReplacementGateSnapshotPersists(t *testing.T) {
 	ctx := context.Background()
 	clusterTag := "maas-lxd-wlc-abc"
 	c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
-	activeGateSession(t, c, nil, nil)
+	if _, err := maint.StartSession(ctx, c, "default", "host-1"); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
 	inventory := &gateInventory{
 		host: maint.Machine{SystemID: "host-1", ResourcePool: "pool", Zone: "zone"},
 		vms: []maint.Machine{{
@@ -356,6 +359,9 @@ func TestReplacementGateSnapshotPersists(t *testing.T) {
 	}
 	svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
 	mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+	if err := svc.CaptureSnapshot(ctx, mm, logr.Discard()); err != nil {
+		t.Fatalf("CaptureSnapshot: %v", err)
+	}
 	ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
 	if err != nil {
 		t.Fatalf("CheckEvacuationGates: %v", err)
