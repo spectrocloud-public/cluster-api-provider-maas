@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,9 +28,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8suuid "k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/tools/record"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
+	capiConditions "sigs.k8s.io/cluster-api/util/conditions"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -43,6 +46,8 @@ import (
 	maint "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
 )
 
+// +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=get;list;watch
+
 // HMCMaintenanceReconciler handles host maintenance operations via ConfigMap triggers
 type HMCMaintenanceReconciler struct {
 	client.Client
@@ -55,11 +60,19 @@ type HMCMaintenanceReconciler struct {
 	GenericEventChannel chan event.GenericEvent
 
 	// Evacuation lifecycle. Zero values fall back to DefaultHMCConfig.
-	EvacuationTimeout time.Duration
+	EvacuationTimeout        time.Duration
+	UnhealthyNoScheduleAfter time.Duration
+	DeadHostGracePeriod      time.Duration
 
 	// evacuationState deduplicates the requeue log and EvacuationBlocked event:
 	// one line/event per distinct VM set, not one every 10s.
 	evacuationState evacuationStateTracker
+
+	rackMu      sync.Mutex
+	rackHost    string
+	rackChecked time.Time
+	rackOK      bool
+	rackErr     error
 }
 
 // EvacuationCompletedAnnotation marks a MaasMachine that has already completed
@@ -72,6 +85,20 @@ const (
 	StaleSessionClosedEvent      = "StaleSessionClosed"
 	EvacuationTimedOutEvent      = "EvacuationTimedOut"
 	SkipEvacuationRequestedEvent = "SkipEvacuationRequested"
+	HostDeadEvent                = "HostDead"
+	HostUnhealthyNoScheduleEvent = "HostUnhealthyNoSchedule"
+)
+
+const (
+	// HostDeadAnnotation records the dead-host opID on the host MaasMachine.
+	HostDeadAnnotation = "maas.lxd.io/host-dead"
+	// HostDeadSinceAnnotation starts the dead-host grace period.
+	HostDeadSinceAnnotation = "maas.lxd.io/host-dead-since"
+	// NoScheduleUnhealthyAnnotation records that HMC added noschedule because
+	// the node was unhealthy.
+	NoScheduleUnhealthyAnnotation = "maas.lxd.io/noschedule-unhealthy"
+	// NoScheduleUnhealthyOwnedAnnotation records that HMC actually added the tag.
+	NoScheduleUnhealthyOwnedAnnotation = "maas.lxd.io/noschedule-unhealthy-owned"
 )
 
 // Reconcile handles both MaasMachine evacuation finalizers and ConfigMap triggers
@@ -250,7 +277,11 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if capiMachine.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		noscheduleResult, noscheduleErr := r.reconcileUnhealthyNoSchedule(ctx, maasMachine, &capiMachine, log)
+		if noscheduleErr != nil {
+			return ctrl.Result{RequeueAfter: interval}, noscheduleErr
+		}
+		return noscheduleResult, nil
 	}
 
 	hostSystemID := ""
@@ -311,6 +342,25 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		log.Error(err, "failed to create host maintenance service")
 		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
 		return ctrl.Result{RequeueAfter: interval}, err
+	}
+
+	// Dead-host verdict. A dead host gets its own opID and never takes or
+	// completes the shared maintenance session.
+	dead, pendingVerdict, deadOpID, deadSince, err := r.evaluateDeadHost(ctx, maasMachine, &capiMachine, hmcService, hostSystemID, log)
+	if err != nil {
+		log.Error(err, "failed to evaluate dead-host verdict")
+		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
+		return ctrl.Result{RequeueAfter: interval}, err
+	}
+	if pendingVerdict {
+		log.Info("Dead-host verdict pending; not acquiring a session", "host", hostSystemID)
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
+	if dead {
+		if err := r.releaseSessionForDeadVerdict(ctx, maasMachine.Namespace, hostSystemID, log); err != nil {
+			return ctrl.Result{RequeueAfter: interval}, err
+		}
+		return r.reconcileDeadHost(ctx, maasMachine, hmcService, hostSystemID, deadOpID, deadSince, log)
 	}
 
 	// Session ownership. Only one host may own the session. A stale owner is
@@ -388,7 +438,7 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, SkipEvacuationRequestedEvent,
 				"Skip-evacuation requested for host %s (opID %s)", hostSystemID, st.OpID)
 		}
-		if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, st.OpID, true, log); err != nil {
+		if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, st.OpID, true, false, log); err != nil {
 			log.Error(err, "failed to complete skip-evacuation", "opID", st.OpID)
 			return ctrl.Result{RequeueAfter: interval}, err
 		}
@@ -445,11 +495,402 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 
-	if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, st.OpID, false, log); err != nil {
+	if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, st.OpID, false, false, log); err != nil {
 		log.Error(err, "failed to complete evacuation")
 		return ctrl.Result{RequeueAfter: interval}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *HMCMaintenanceReconciler) evaluateDeadHost(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	machine *clusterv1.Machine,
+	hmcService *HostMaintenanceService,
+	hostSystemID string,
+	log logr.Logger,
+) (dead bool, pending bool, opID string, since time.Time, err error) {
+	nodeDead, nodeReason := nodeDeadSignal(machine)
+	if !nodeDead {
+		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "node healthy"); cerr != nil {
+			return false, true, "", time.Time{}, cerr
+		}
+		return false, false, "", time.Time{}, nil
+	}
+
+	vms, err := hmcService.ListHostVMs(hostSystemID)
+	if err != nil {
+		return false, true, "", time.Time{}, err
+	}
+	guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID)
+	if guardErr != nil {
+		// A read failure is unknown: keep the grace clock and retry.
+		return false, true, "", time.Time{}, guardErr
+	}
+	if !lxdDeadSignal(vms) || !guardOK {
+		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal or rack guard not met"); cerr != nil {
+			return false, true, "", time.Time{}, cerr
+		}
+		return false, false, "", time.Time{}, nil
+	}
+
+	rawSince := ""
+	if maasMachine.Annotations != nil {
+		rawSince = maasMachine.Annotations[HostDeadSinceAnnotation]
+		opID = maasMachine.Annotations[HostDeadAnnotation]
+	}
+	now := time.Now().UTC()
+	since = now
+	if rawSince != "" {
+		if t, err := time.Parse(time.RFC3339, rawSince); err == nil {
+			since = t
+		}
+	} else {
+		if err := r.setAnnotation(ctx, maasMachine, HostDeadSinceAnnotation, now.Format(time.RFC3339)); err != nil {
+			return false, true, "", time.Time{}, err
+		}
+	}
+	if time.Since(since) < r.deadHostGracePeriod() {
+		log.Info("Dead-host signals present; waiting for grace period",
+			"host", hostSystemID, "nodeReason", nodeReason, "since", since)
+		return false, true, "", since, nil
+	}
+
+	if opID == "" {
+		opID = string(k8suuid.NewUUID())
+		if err := r.setAnnotation(ctx, maasMachine, HostDeadAnnotation, opID); err != nil {
+			return false, true, "", since, err
+		}
+	}
+
+	maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+	if err != nil {
+		return false, true, opID, since, err
+	}
+	tags := maint.NewTagService(maasClient)
+	if err := maint.EnsureHostMaintenanceTags(tags, hostSystemID, opID); err != nil {
+		return false, true, opID, since, err
+	}
+	if err := tags.EnsureTagInInventory(maint.TagHostDead); err != nil {
+		return false, true, opID, since, err
+	}
+	if err := tags.AddTagToHost(hostSystemID, maint.TagHostDead); err != nil {
+		return false, true, opID, since, err
+	}
+
+	if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
+		infrav1beta1.HostEvacuationHostDeadReason, clusterv1.ConditionSeverityWarning,
+		fmt.Sprintf("opID=%s; host %s is dead (node reason=%s, LXD power_state=error, rack guard ok)",
+			opID, hostSystemID, nodeReason)); err != nil {
+		log.Error(err, "failed to set HostEvacuationReady condition")
+	}
+	if r.evacuationState.changed(evacuationStateKey(maasMachine)+"|hostdead", opID) {
+		log.Info("Dead-host verdict published", "host", hostSystemID, "opID", opID, "nodeReason", nodeReason)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostDeadEvent,
+				"Host %s is dead (opID %s); left allocated", hostSystemID, opID)
+		}
+	}
+	return true, false, opID, since, nil
+}
+
+// rackGuard caches the other-host power sample for two minutes so the monitor
+// does not list every other HCP host on every check.
+func (r *HMCMaintenanceReconciler) rackGuard(ctx context.Context, hmcService *HostMaintenanceService, currentHost string) (bool, error) {
+	r.rackMu.Lock()
+	defer r.rackMu.Unlock()
+	if r.rackHost == currentHost && !r.rackChecked.IsZero() && time.Since(r.rackChecked) < 2*time.Minute {
+		return r.rackOK, r.rackErr
+	}
+	r.rackOK, r.rackErr = hmcService.RackGuardOK(ctx, currentHost)
+	r.rackHost = currentHost
+	r.rackChecked = time.Now()
+	return r.rackOK, r.rackErr
+}
+
+// releaseSessionForDeadVerdict removes this host from the shared session when
+// it acquired one before the dead verdict matured.
+func (r *HMCMaintenanceReconciler) releaseSessionForDeadVerdict(ctx context.Context, namespace, hostSystemID string, log logr.Logger) error {
+	st, _, err := maint.LoadSession(ctx, r.Client, namespace)
+	if err != nil {
+		return err
+	}
+	if st.Status != maint.StatusActive || st.CurrentHost != hostSystemID || st.OpID == "" {
+		return nil
+	}
+	if err := r.cleanupStaleSessionTags(ctx, namespace, hostSystemID, st.OpID, true, log); err != nil {
+		return err
+	}
+	if _, err := maint.CompleteSession(ctx, r.Client, namespace, hostSystemID, st.OpID); err != nil {
+		return err
+	}
+	log.Info("Released shared session for dead-host verdict", "host", hostSystemID, "opID", st.OpID)
+	return nil
+}
+
+func (r *HMCMaintenanceReconciler) clearDeadVerdict(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	hostSystemID string,
+	log logr.Logger,
+	reason string,
+) error {
+	if maasMachine.Annotations == nil {
+		return nil
+	}
+	opID := maasMachine.Annotations[HostDeadAnnotation]
+	if opID == "" && maasMachine.Annotations[HostDeadSinceAnnotation] == "" {
+		return nil
+	}
+	if hostSystemID != "" {
+		maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+		if err != nil {
+			return err
+		}
+		tags := maint.NewTagService(maasClient)
+		tagsToRemove := []string{maint.TagHostDead}
+		if opID != "" {
+			tagsToRemove = append(tagsToRemove, maint.BuildOpTag(opID), maint.TagHostMaintenance)
+		}
+		for _, tag := range tagsToRemove {
+			if err := tags.RemoveTagFromHost(hostSystemID, tag); err != nil {
+				log.Error(err, "failed to remove dead-host tag; keeping verdict for retry", "host", hostSystemID, "tag", tag)
+				return err
+			}
+		}
+	}
+	if err := r.setAnnotation(ctx, maasMachine, HostDeadAnnotation, ""); err != nil {
+		return err
+	}
+	if err := r.setAnnotation(ctx, maasMachine, HostDeadSinceAnnotation, ""); err != nil {
+		return err
+	}
+	if opID != "" {
+		log.Info("Dead-host verdict cleared", "host", hostSystemID, "opID", opID, "reason", reason)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeNormal, HostDeadEvent,
+				"Dead-host verdict cleared for %s (opID %s): %s", hostSystemID, opID, reason)
+		}
+	}
+	return nil
+}
+
+func (r *HMCMaintenanceReconciler) reconcileDeadHost(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	hmcService *HostMaintenanceService,
+	hostSystemID, opID string,
+	deadSince time.Time,
+	log logr.Logger,
+) (ctrl.Result, error) {
+	interval := r.checkInterval()
+	if hasMaasMachineAnnotation(maasMachine, maint.SkipEvacuationAnnotation) {
+		if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
+			infrav1beta1.HostEvacuationSkipRequestedReason, clusterv1.ConditionSeverityWarning,
+			fmt.Sprintf("opID=%s; skip-evacuation requested on dead host %s", opID, hostSystemID)); err != nil {
+			log.Error(err, "failed to set HostEvacuationReady condition")
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, SkipEvacuationRequestedEvent,
+				"Skip-evacuation requested for dead host %s (opID %s)", hostSystemID, opID)
+		}
+		if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, opID, true, true, log); err != nil {
+			log.Error(err, "failed to complete dead-host skip-evacuation", "opID", opID)
+			return ctrl.Result{RequeueAfter: interval}, err
+		}
+		return ctrl.Result{}, nil
+	}
+	ready, vms, blockedGate, err := hmcService.CheckEvacuationGates(ctx, maasMachine, log)
+	if err != nil {
+		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
+		return ctrl.Result{RequeueAfter: interval}, err
+	}
+	if ready {
+		if err := r.completeEvacuation(ctx, maasMachine, hmcService, hostSystemID, opID, false, true, log); err != nil {
+			log.Error(err, "failed to complete dead-host evacuation", "opID", opID)
+			return ctrl.Result{RequeueAfter: interval}, err
+		}
+		return ctrl.Result{}, nil
+	}
+	if !deadSince.IsZero() && time.Since(deadSince) >= r.evacuationTimeout() {
+		msg := fmt.Sprintf("opID=%s; dead host %s evacuation timed out after %s; %d VM(s) remain",
+			opID, hostSystemID, r.evacuationTimeout(), len(vms))
+		if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
+			infrav1beta1.HostEvacuationTimedOutReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
+			log.Error(err, "failed to set HostEvacuationReady condition")
+		}
+		if r.evacuationState.changed(evacuationStateKey(maasMachine)+"|dead-timeout", opID) && r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent,
+				"Dead host %s evacuation timed out (opID %s)", hostSystemID, opID)
+		}
+		return ctrl.Result{RequeueAfter: interval}, nil
+	}
+	r.reportEvacuationSnapshot(ctx, maasMachine, log, hostSystemID, opID, deadSince, blockedGate, vms)
+	// Keep HostDead as the reason while the host is dead; the snapshot message
+	// still carries the remaining VMs and classes.
+	snap := buildHostEvacuationSnapshot(vms)
+	msg := "host is dead; " + buildHostEvacuationMessage(opID, snap)
+	if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
+		infrav1beta1.HostEvacuationHostDeadReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
+		log.Error(err, "failed to keep HostEvacuationReady at HostDead")
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
+}
+
+// nodeHealthySignal reports whether the node is healthy for early noschedule.
+// A missing condition, True, or NodeConnectionDown does not add the tag.
+func nodeHealthySignal(machine *clusterv1.Machine) (healthy bool, reason string) {
+	cond := capiConditions.Get(machine, clusterv1.MachineNodeHealthyCondition)
+	if cond == nil {
+		return true, "missing"
+	}
+	if cond.Status == metav1.ConditionTrue {
+		return true, cond.Reason
+	}
+	if cond.Reason == clusterv1.MachineNodeConnectionDownReason {
+		return true, cond.Reason
+	}
+	return false, cond.Reason
+}
+
+// nodeDeadSignal is the node half of the dead-host verdict: NodeHealthy is not
+// True and the reason is not NodeConnectionDown.
+func nodeDeadSignal(machine *clusterv1.Machine) (bool, string) {
+	cond := capiConditions.Get(machine, clusterv1.MachineNodeHealthyCondition)
+	if cond == nil {
+		return true, "missing"
+	}
+	if cond.Status == metav1.ConditionTrue || cond.Reason == clusterv1.MachineNodeConnectionDownReason {
+		return false, cond.Reason
+	}
+	return true, cond.Reason
+}
+
+func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	machine *clusterv1.Machine,
+	log logr.Logger,
+) (ctrl.Result, error) {
+	if maasMachine.Spec.SystemID == nil || *maasMachine.Spec.SystemID == "" {
+		return ctrl.Result{}, nil
+	}
+	healthy, reason := nodeHealthySignal(machine)
+	observed := ""
+	owned := ""
+	if maasMachine.Annotations != nil {
+		observed = maasMachine.Annotations[NoScheduleUnhealthyAnnotation]
+		owned = maasMachine.Annotations[NoScheduleUnhealthyOwnedAnnotation]
+	}
+
+	if healthy {
+		if observed == "" && owned == "" {
+			return ctrl.Result{}, nil
+		}
+		// A missing condition or NodeConnectionDown does not prove recovery.
+		if !nodeHealthyTrue(machine) {
+			return ctrl.Result{}, nil
+		}
+		if owned == "" {
+			// The tag was not added by HMC; only clear the observation clock.
+			return ctrl.Result{}, r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, "")
+		}
+		maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		host, err := maint.NewInventoryService(maasClient).GetHost(*maasMachine.Spec.SystemID)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+		}
+		if containsTag(host.Tags, maint.TagHostMaintenance) || hasOpTag(host.Tags) {
+			return ctrl.Result{}, nil
+		}
+		if err := maint.NewTagService(maasClient).RemoveTagFromHost(*maasMachine.Spec.SystemID, maint.TagHostNoSchedule); err != nil {
+			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+		}
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, ""); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, ""); err != nil {
+			return ctrl.Result{}, err
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeNormal, HostUnhealthyNoScheduleEvent,
+				"NodeHealthy is True (%s); removed noschedule", reason)
+		}
+		return ctrl.Result{}, nil
+	}
+
+	firstSeen := time.Now()
+	if observed != "" {
+		if t, err := time.Parse(time.RFC3339, observed); err == nil {
+			firstSeen = t
+		}
+	} else {
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if wait := r.unhealthyNoScheduleAfter() - time.Since(firstSeen); wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+
+	maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	host, err := maint.NewInventoryService(maasClient).GetHost(*maasMachine.Spec.SystemID)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+	}
+	tags := maint.NewTagService(maasClient)
+	if !containsTag(host.Tags, maint.TagHostNoSchedule) {
+		if err := tags.EnsureTagInInventory(maint.TagHostNoSchedule); err != nil {
+			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+		}
+		if err := tags.AddTagToHost(*maasMachine.Spec.SystemID, maint.TagHostNoSchedule); err != nil {
+			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+		}
+		// Record ownership only after HMC actually added a previously absent tag.
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, "true"); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if r.evacuationState.changed(evacuationStateKey(maasMachine)+"|unhealthy-noschedule", reason) {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostUnhealthyNoScheduleEvent,
+				"NodeHealthy is %s (%s) for %s; added noschedule", "not-True", reason, r.unhealthyNoScheduleAfter())
+		}
+	}
+	return ctrl.Result{}, nil
+}
+
+func nodeHealthyTrue(machine *clusterv1.Machine) bool {
+	cond := capiConditions.Get(machine, clusterv1.MachineNodeHealthyCondition)
+	return cond != nil && cond.Status == metav1.ConditionTrue
+}
+
+func hasOpTag(tags []string) bool {
+	for _, tag := range tags {
+		if strings.HasPrefix(tag, maint.TagHostOpPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *HMCMaintenanceReconciler) setAnnotation(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, key, value string) error {
+	patch := client.MergeFrom(maasMachine.DeepCopy())
+	if maasMachine.Annotations == nil {
+		maasMachine.Annotations = map[string]string{}
+	}
+	if value == "" {
+		delete(maasMachine.Annotations, key)
+	} else {
+		maasMachine.Annotations[key] = value
+	}
+	return r.Patch(ctx, maasMachine, patch)
 }
 
 func (r *HMCMaintenanceReconciler) checkInterval() time.Duration {
@@ -461,6 +902,20 @@ func (r *HMCMaintenanceReconciler) evacuationTimeout() time.Duration {
 		return r.EvacuationTimeout
 	}
 	return maint.DefaultHMCConfig().EvacuationTimeout
+}
+
+func (r *HMCMaintenanceReconciler) unhealthyNoScheduleAfter() time.Duration {
+	if r.UnhealthyNoScheduleAfter > 0 {
+		return r.UnhealthyNoScheduleAfter
+	}
+	return maint.DefaultHMCConfig().UnhealthyNoScheduleAfter
+}
+
+func (r *HMCMaintenanceReconciler) deadHostGracePeriod() time.Duration {
+	if r.DeadHostGracePeriod > 0 {
+		return r.DeadHostGracePeriod
+	}
+	return maint.DefaultHMCConfig().DeadHostGracePeriod
 }
 
 func (r *HMCMaintenanceReconciler) evacuationTimedOut(st maint.State) bool {
@@ -583,6 +1038,7 @@ func (r *HMCMaintenanceReconciler) completeEvacuation(
 	hmcService *HostMaintenanceService,
 	hostSystemID, opID string,
 	skipRequested bool,
+	skipSession bool,
 	log logr.Logger,
 ) error {
 	if opID == "" {
@@ -602,14 +1058,16 @@ func (r *HMCMaintenanceReconciler) completeEvacuation(
 		}
 	}
 
-	// 2. Compare-and-swap session completion. A session owned by another host
-	// must not be cleared from here.
-	completed, err := maint.CompleteSession(ctx, r.Client, maasMachine.Namespace, hostSystemID, opID)
-	if err != nil {
-		return err
-	}
-	if !completed {
-		return fmt.Errorf("session is owned by another host or opID; refusing to complete host %s", hostSystemID)
+	// 2. Compare-and-swap session completion. A dead host has its own opID in
+	// tags and annotations and never touches the shared session.
+	if !skipSession {
+		completed, err := maint.CompleteSession(ctx, r.Client, maasMachine.Namespace, hostSystemID, opID)
+		if err != nil {
+			return err
+		}
+		if !completed {
+			return fmt.Errorf("session is owned by another host or opID; refusing to complete host %s", hostSystemID)
+		}
 	}
 
 	// 3. Clear maintenance and op tags; noschedule stays for the release path.
@@ -752,6 +1210,33 @@ func (r *HMCMaintenanceReconciler) setEvacuationCheckFailed(
 	}
 }
 
+// mapMachineToMaasMachines enqueues host MaasMachines owned by a changed CAPI
+// Machine so HMC can add or remove the early unhealthy noschedule tag.
+func (r *HMCMaintenanceReconciler) mapMachineToMaasMachines(ctx context.Context, obj client.Object) []reconcile.Request {
+	machine, ok := obj.(*clusterv1.Machine)
+	if !ok {
+		return nil
+	}
+	list := &infrav1beta1.MaasMachineList{}
+	if err := r.List(ctx, list, client.InNamespace(machine.Namespace)); err != nil {
+		r.Log.Error(err, "list MaasMachines for Machine watch", "machine", machine.Name)
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		mm := &list.Items[i]
+		for _, ref := range mm.OwnerReferences {
+			if ref.Kind == "Machine" && ref.APIVersion == clusterv1.GroupVersion.String() && ref.Name == machine.Name {
+				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+					Namespace: mm.Namespace, Name: mm.Name,
+				}})
+				break
+			}
+		}
+	}
+	return requests
+}
+
 func (r *HMCMaintenanceReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controller.Options) error {
 	recover := true
 	options.RecoverPanic = &recover
@@ -767,6 +1252,10 @@ func (r *HMCMaintenanceReconciler) SetupWithManager(ctx context.Context, mgr ctr
 	c, err := ctrl.NewControllerManagedBy(mgr).
 		Named("hmc").
 		For(&infrav1beta1.MaasMachine{}).
+		Watches(
+			&clusterv1.Machine{},
+			handler.EnqueueRequestsFromMapFunc(r.mapMachineToMaasMachines),
+		).
 		Watches(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
