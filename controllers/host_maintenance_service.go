@@ -408,39 +408,15 @@ func (s *HostMaintenanceService) checkWLCReadyTags(ctx context.Context, hostSyst
 
 // clearMaintenanceTags clears maintenance-related tags from the host
 func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID, opID string, log logr.Logger) error {
-	// Get current machine details to check existing tags
-	hostDetails, err := s.inventoryService.GetHost(hostSystemID)
-	if err != nil {
-		log.Error(err, "failed to get host details for tag cleanup", "host", hostSystemID)
-		return err
-	}
-
-	// Clear the maintenance and current op tags but keep noschedule; the
-	// MaasMachine controller owns it until the host release succeeds.
-	maintenanceTags := []string{
-		maint.TagHostMaintenance,
-		maint.BuildOpTag(opID),
-	}
-
-	for _, tag := range maintenanceTags {
+	// Clear only the proven current operation. Other op tags may belong to a
+	// parallel dead-host operation and must not be erased here.
+	for _, tag := range []string{maint.TagHostMaintenance, maint.BuildOpTag(opID)} {
 		if err := s.tagService.RemoveTagFromHost(hostSystemID, tag); err != nil {
 			log.Error(err, "failed to remove maintenance tag", "tag", tag, "host", hostSystemID)
 			return err
 		}
 		log.Info("Cleared maintenance tag", "tag", tag, "host", hostSystemID)
 	}
-
-	// Clear dynamic operation ID tags (maas.lxd-hcp-op-*)
-	for _, tag := range hostDetails.Tags {
-		if strings.HasPrefix(tag, maint.TagHostOpPrefix) {
-			if err := s.tagService.RemoveTagFromHost(hostSystemID, tag); err != nil {
-				log.Error(err, "failed to remove operation ID tag", "tag", tag, "host", hostSystemID)
-				return err
-			}
-			log.Info("Cleared operation ID tag", "tag", tag, "host", hostSystemID)
-		}
-	}
-
 	return nil
 }
 

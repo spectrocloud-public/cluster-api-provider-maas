@@ -16,6 +16,8 @@ package controllers
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -151,6 +153,13 @@ func TestHMCTimeoutDefaults(t *testing.T) {
 
 func TestReconcileConfigMapClosesStaleSession(t *testing.T) {
 	ctx := context.Background()
+	maas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer maas.Close()
+	t.Setenv("MAAS_ENDPOINT", maas.URL)
+	t.Setenv("MAAS_API_KEY", "consumer:token:secret")
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: maint.SessionCMName, Namespace: "default"},
 		Data: map[string]string{

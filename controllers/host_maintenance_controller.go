@@ -126,10 +126,12 @@ func (r *HMCMaintenanceReconciler) reconcileConfigMap(ctx context.Context, reque
 					"owner", st.CurrentHost, "ownerMachine", owner, "opID", st.OpID)
 				return ctrl.Result{}, nil
 			}
+			if err := r.cleanupStaleSessionTags(ctx, r.Namespace, st.CurrentHost, st.OpID, oldMM != nil, r.Log); err != nil {
+				return ctrl.Result{}, err
+			}
 			if _, err := maint.CompleteSession(ctx, r.Client, r.Namespace, st.CurrentHost, st.OpID); err != nil {
 				return ctrl.Result{}, err
 			}
-			r.cleanupStaleSessionTags(ctx, r.Namespace, st.CurrentHost, st.OpID, oldMM != nil, r.Log)
 		}
 		st, err = maint.StartSession(ctx, r.Client, r.Namespace, host)
 		if err != nil {
@@ -137,6 +139,9 @@ func (r *HMCMaintenanceReconciler) reconcileConfigMap(ctx context.Context, reque
 			return ctrl.Result{}, err
 		}
 		r.Log.Info("HMC session started from external trigger", "opId", st.OpID, "host", host)
+		if err := r.consumeStartTrigger(ctx, r.Namespace); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// Active session with no owner is stale.
@@ -171,10 +176,12 @@ func (r *HMCMaintenanceReconciler) reconcileConfigMap(ctx context.Context, reque
 	if !live {
 		r.Log.Info("Closing stale session during ConfigMap resync",
 			"host", st.CurrentHost, "ownerMachine", owner, "opID", st.OpID)
+		if err := r.cleanupStaleSessionTags(ctx, r.Namespace, st.CurrentHost, st.OpID, oldMM != nil, r.Log); err != nil {
+			return ctrl.Result{}, err
+		}
 		if _, err := maint.CompleteSession(ctx, r.Client, r.Namespace, st.CurrentHost, st.OpID); err != nil {
 			return ctrl.Result{}, err
 		}
-		r.cleanupStaleSessionTags(ctx, r.Namespace, st.CurrentHost, st.OpID, oldMM != nil, r.Log)
 		if r.Recorder != nil && oldMM != nil {
 			r.Recorder.Eventf(oldMM, corev1.EventTypeNormal, StaleSessionClosedEvent,
 				"Closed stale maintenance session opID %s owned by host %s", st.OpID, st.CurrentHost)
@@ -247,10 +254,8 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 	// idempotent and best effort.
 	if evacuationCompleted(maasMachine) {
 		opID := maasMachine.Annotations[EvacuationCompletedAnnotation]
-		if _, err := maint.CompleteSession(ctx, r.Client, maasMachine.Namespace, hostSystemID, opID); err != nil {
-			log.Error(err, "failed to complete session on recovery", "opID", opID)
-		}
-		r.cleanupStaleSessionTags(ctx, maasMachine.Namespace, hostSystemID, opID, true, log)
+		// Remove the re-added finalizer first. This path must not depend on
+		// MAAS, so a hung API cannot block every host at HMC concurrency 1.
 		if controllerutil.ContainsFinalizer(maasMachine, HostEvacuationFinalizer) {
 			controllerutil.RemoveFinalizer(maasMachine, HostEvacuationFinalizer)
 			if err := r.Update(ctx, maasMachine); err != nil {
@@ -258,7 +263,20 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 				return ctrl.Result{RequeueAfter: interval}, err
 			}
 		}
-		r.markEvacuationComplete(ctx, maasMachine, log, opID)
+		if _, err := maint.CompleteSession(ctx, r.Client, maasMachine.Namespace, hostSystemID, opID); err != nil {
+			log.Error(err, "failed to complete session on recovery", "opID", opID)
+		}
+		if hasMaasMachineAnnotation(maasMachine, maint.SkipEvacuationAnnotation) {
+			// Keep the operator's skip reason instead of overwriting it with a
+			// successful completion on the next reconcile.
+			if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
+				infrav1beta1.HostEvacuationSkipRequestedReason, clusterv1.ConditionSeverityWarning,
+				fmt.Sprintf("opID=%s; skip-evacuation requested by operator", opID)); err != nil {
+				log.Error(err, "failed to set HostEvacuationReady condition")
+			}
+		} else {
+			r.markEvacuationComplete(ctx, maasMachine, log, opID)
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -312,11 +330,13 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		}
 
 		log.Info("Closing stale maintenance session", "opID", st.OpID, "oldHost", st.CurrentHost)
+		if err := r.cleanupStaleSessionTags(ctx, maasMachine.Namespace, st.CurrentHost, st.OpID, oldMM != nil, log); err != nil {
+			return ctrl.Result{RequeueAfter: interval}, err
+		}
 		if _, err := maint.CompleteSession(ctx, r.Client, maasMachine.Namespace, st.CurrentHost, st.OpID); err != nil {
 			log.Error(err, "failed to close stale session", "opID", st.OpID)
 			return ctrl.Result{RequeueAfter: interval}, err
 		}
-		r.cleanupStaleSessionTags(ctx, maasMachine.Namespace, st.CurrentHost, st.OpID, oldMM != nil, log)
 		eventObj := oldMM
 		if eventObj == nil {
 			eventObj = maasMachine
@@ -397,9 +417,8 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 				infrav1beta1.HostEvacuationTimedOutReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
 				log.Error(err, "failed to set HostEvacuationReady condition")
 			}
-			if r.evacuationState.changed(evacuationStateKey(maasMachine), "timed-out|"+st.OpID) && r.Recorder != nil {
-				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent,
-					"Evacuation for host %s timed out (opID %s)", hostSystemID, st.OpID)
+			if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|timeout-event", st.OpID, 30*time.Minute) && r.Recorder != nil {
+				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent, "%s", msg)
 			}
 			log.Info("Evacuation timed out; halting until an operator acts",
 				"host", hostSystemID, "opID", st.OpID, "remainingVMs", len(vms))
@@ -456,6 +475,9 @@ func (r *HMCMaintenanceReconciler) sessionOwner(ctx context.Context, namespace, 
 		}
 		machine, err := util.GetOwnerMachine(ctx, r.Client, mm.ObjectMeta)
 		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, mm.Name, mm, nil
+			}
 			return false, mm.Name, mm, err
 		}
 		if machine == nil {
@@ -466,6 +488,24 @@ func (r *HMCMaintenanceReconciler) sessionOwner(ctx context.Context, namespace, 
 	return false, "", nil, nil
 }
 
+// consumeStartTrigger removes the one-shot start trigger so the resulting
+// ConfigMap update cannot create and close a new session forever.
+func (r *HMCMaintenanceReconciler) consumeStartTrigger(ctx context.Context, namespace string) error {
+	_, cm, err := maint.LoadSession(ctx, r.Client, namespace)
+	if err != nil {
+		return err
+	}
+	if cm == nil || cm.Data == nil {
+		return nil
+	}
+	if cm.Data[maint.CmKeyTriggerStart] == "" && cm.Data[maint.CmKeyTriggerHost] == "" {
+		return nil
+	}
+	delete(cm.Data, maint.CmKeyTriggerStart)
+	delete(cm.Data, maint.CmKeyTriggerHost)
+	return r.Update(ctx, cm)
+}
+
 // cleanupStaleSessionTags removes the old owner's maintenance and op tags.
 // noschedule is removed only when no MaasMachine owns that host, because the
 // MaasMachine controller owns it until release.
@@ -474,26 +514,30 @@ func (r *HMCMaintenanceReconciler) cleanupStaleSessionTags(
 	namespace, hostSystemID, opID string,
 	hostOwned bool,
 	log logr.Logger,
-) {
+) error {
 	if hostSystemID == "" || opID == "" {
-		return
+		return nil
 	}
 	maasClient, err := maint.NewMAASClient(r.Client, namespace)
 	if err != nil {
-		log.Error(err, "failed to create MAAS client for stale-session tag cleanup", "host", hostSystemID)
-		return
+		return err
 	}
 	tags := maint.NewTagService(maasClient)
+	var firstErr error
 	for _, tag := range []string{maint.BuildOpTag(opID), maint.TagHostMaintenance} {
-		if err := tags.RemoveTagFromHost(hostSystemID, tag); err != nil {
-			log.Error(err, "failed to remove stale session tag", "host", hostSystemID, "tag", tag)
+		if err := tags.RemoveTagFromHost(hostSystemID, tag); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("remove tag %s from host %s: %w", tag, hostSystemID, err)
 		}
 	}
 	if !hostOwned {
-		if err := tags.RemoveTagFromHost(hostSystemID, maint.TagHostNoSchedule); err != nil {
-			log.Error(err, "failed to remove stale noschedule tag", "host", hostSystemID)
+		if err := tags.RemoveTagFromHost(hostSystemID, maint.TagHostNoSchedule); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("remove noschedule from host %s: %w", hostSystemID, err)
 		}
 	}
+	if firstErr != nil {
+		log.Error(firstErr, "stale-session tag cleanup failed; session kept for retry", "host", hostSystemID, "opID", opID)
+	}
+	return firstErr
 }
 
 func (r *HMCMaintenanceReconciler) markEvacuationComplete(

@@ -89,20 +89,29 @@ func LoadSession(ctx context.Context, c client.Client, namespace string) (State,
 		}
 	}
 
-	// Parse affected WLC clusters
+	// Parse affected WLC clusters. A malformed snapshot must fail closed, not
+	// look like an empty replacement requirement.
 	if affectedClusters := cm.Data[cmKeyAffectedWLCClusters]; affectedClusters != "" {
 		var clusters []string
-		if err := json.Unmarshal([]byte(affectedClusters), &clusters); err == nil {
-			st.AffectedWLCClusters = clusters
+		if err := json.Unmarshal([]byte(affectedClusters), &clusters); err != nil {
+			return State{}, cm, errors.Wrap(err, "failed to parse affectedWLCClusters")
 		}
+		st.AffectedWLCClusters = clusters
 	}
 
-	// Parse pending ready VM replacements
+	// Parse pending ready VM replacements.
 	if pendingVMs := cm.Data[cmKeyPendingReadyVMReplacements]; pendingVMs != "" {
 		var vms []string
-		if err := json.Unmarshal([]byte(pendingVMs), &vms); err == nil {
-			st.PendingReadyVMReplacements = vms
+		if err := json.Unmarshal([]byte(pendingVMs), &vms); err != nil {
+			return State{}, cm, errors.Wrap(err, "failed to parse pendingReadyVMReplacements")
 		}
+		st.PendingReadyVMReplacements = vms
+	}
+
+	// Repair a missing startedAt for an Active session from the ConfigMap
+	// creation time so the timeout cannot be bypassed by a zero timestamp.
+	if st.Status == StatusActive && st.StartedAt.IsZero() && !cm.CreationTimestamp.IsZero() {
+		st.StartedAt = cm.CreationTimestamp.Time
 	}
 
 	return st, cm, nil
@@ -119,48 +128,46 @@ func SaveSession(ctx context.Context, c client.Client, namespace string, st Stat
 	} else if err != nil {
 		return err
 	}
+	return SaveSessionAt(ctx, c, cm, st)
+}
+
+// SaveSessionAt writes state using the resourceVersion of the supplied object,
+// so a concurrent writer fails instead of being overwritten.
+func SaveSessionAt(ctx context.Context, c client.Client, cm *corev1.ConfigMap, st State) error {
 	if cm.Data == nil {
 		cm.Data = map[string]string{}
 	}
-
-	// Save basic fields
 	cm.Data[cmKeyOpID] = st.OpID
 	cm.Data[cmKeyStatus] = string(st.Status)
 	cm.Data[cmKeyCurrentHost] = st.CurrentHost
 	cm.Data[cmKeyStartedAt] = st.StartedAt.UTC().Format(time.RFC3339)
-
-	// Save active sessions count
 	cm.Data[cmKeyActiveSessions] = fmt.Sprintf("%d", st.ActiveSessions)
 
-	// Save affected WLC clusters as JSON
 	if len(st.AffectedWLCClusters) > 0 {
-		if clustersJSON, err := json.Marshal(st.AffectedWLCClusters); err == nil {
-			cm.Data[cmKeyAffectedWLCClusters] = string(clustersJSON)
-		} else {
+		clustersJSON, err := json.Marshal(st.AffectedWLCClusters)
+		if err != nil {
 			return errors.Wrapf(err, "failed to serialize affected wlc %s", st.AffectedWLCClusters)
 		}
+		cm.Data[cmKeyAffectedWLCClusters] = string(clustersJSON)
 	} else {
 		cm.Data[cmKeyAffectedWLCClusters] = "[]"
 	}
 
-	// Save pending ready VM replacements as JSON
 	if len(st.PendingReadyVMReplacements) > 0 {
-		if vmsJSON, err := json.Marshal(st.PendingReadyVMReplacements); err == nil {
-			cm.Data[cmKeyPendingReadyVMReplacements] = string(vmsJSON)
-		} else {
+		vmsJSON, err := json.Marshal(st.PendingReadyVMReplacements)
+		if err != nil {
 			return errors.Wrapf(err, "failed to serialize pending wlc %s", st.PendingReadyVMReplacements)
 		}
+		cm.Data[cmKeyPendingReadyVMReplacements] = string(vmsJSON)
 	} else {
 		cm.Data[cmKeyPendingReadyVMReplacements] = "[]"
 	}
 
-	// Ensure progress field exists
 	if cm.Data[cmKeyProgress] == "" {
 		cm.Data[cmKeyProgress] = "{}"
 	}
 
-	// Create or update
-	if cm.UID == "" {
+	if cm.ResourceVersion == "" {
 		return c.Create(ctx, cm)
 	}
 	return c.Update(ctx, cm)
@@ -187,7 +194,12 @@ func StartSession(ctx context.Context, c client.Client, namespace, currentHost s
 		AffectedWLCClusters:        []string{},
 		PendingReadyVMReplacements: []string{},
 	}
-	if err := SaveSession(ctx, c, namespace, st); err != nil {
+	if cm == nil {
+		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionCMName, Namespace: namespace}}
+	}
+	// Update the object we observed, not a re-read. A concurrent claimant then
+	// fails with a conflict and the next reconcile sees the winner.
+	if err := SaveSessionAt(ctx, c, cm, st); err != nil {
 		return State{}, err
 	}
 	return st, nil
@@ -201,13 +213,23 @@ func CompleteSession(ctx context.Context, c client.Client, namespace, host, opID
 	if err != nil {
 		return false, err
 	}
-	if cm == nil || st.Status != StatusActive {
-		return true, nil
+	if cm == nil {
+		return false, nil
+	}
+	if opID == "" {
+		return false, fmt.Errorf("opID is required for session completion")
+	}
+	if st.Status == StatusCompleted {
+		// A completed session only authorizes the same operation.
+		return st.OpID == opID, nil
+	}
+	if host == "" && st.CurrentHost != "" {
+		return false, fmt.Errorf("host is required for session %s", st.OpID)
 	}
 	if host != "" && st.CurrentHost != host {
 		return false, nil
 	}
-	if opID != "" && st.OpID != opID {
+	if st.Status != StatusActive || st.OpID != opID {
 		return false, nil
 	}
 	if cm.Data == nil {
