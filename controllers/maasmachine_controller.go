@@ -331,7 +331,11 @@ func (r *MaasMachineReconciler) findMachine(ctx context.Context, machineScope *s
 		return nil, nil
 	}
 
-	m, err := machineSvc.GetMachineContext(ctx, *id, 2*time.Minute)
+	timeout := r.ReleaseAPITimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	m, err := machineSvc.GetMachineContext(ctx, *id, timeout)
 	if err != nil {
 		r.Log.Error(err, "Unable to find machine")
 		return nil, errors.Wrapf(err, "Unable to find machine")
