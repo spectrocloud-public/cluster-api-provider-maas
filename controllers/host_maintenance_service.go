@@ -209,6 +209,16 @@ func (s *HostMaintenanceService) CaptureSnapshot(
 	if maasMachine.Spec.SystemID == nil {
 		return fmt.Errorf("maasMachine has no systemID")
 	}
+	return s.CaptureSnapshotForHost(ctx, *maasMachine.Spec.SystemID, log)
+}
+
+// CaptureSnapshotForHost captures the snapshot for an explicit host, validating
+// that the active session belongs to it.
+func (s *HostMaintenanceService) CaptureSnapshotForHost(
+	ctx context.Context,
+	hostSystemID string,
+	log logr.Logger,
+) error {
 	session, cm, err := maint.LoadSession(ctx, s.client, s.namespace)
 	if err != nil {
 		return fmt.Errorf("load session for snapshot: %w", err)
@@ -216,10 +226,13 @@ func (s *HostMaintenanceService) CaptureSnapshot(
 	if cm == nil || session.Status != maint.StatusActive {
 		return fmt.Errorf("no active session to snapshot")
 	}
+	if session.CurrentHost != hostSystemID || session.OpID == "" {
+		return fmt.Errorf("session %s is owned by host %s, not %s", session.OpID, session.CurrentHost, hostSystemID)
+	}
 	if session.SnapshotInitialized {
 		return nil
 	}
-	vms, err := s.inventoryService.ListHostVMs(*maasMachine.Spec.SystemID)
+	vms, err := s.inventoryService.ListHostVMs(hostSystemID)
 	if err != nil {
 		return fmt.Errorf("list host VMs for snapshot: %w", err)
 	}
@@ -252,7 +265,7 @@ func (s *HostMaintenanceService) CaptureSnapshot(
 		return fmt.Errorf("persist evacuation snapshot: %w", err)
 	}
 	log.Info("Captured evacuation snapshot",
-		"host", *maasMachine.Spec.SystemID, "opID", session.OpID,
+		"host", hostSystemID, "opID", session.OpID,
 		"affectedClusters", session.AffectedWLCClusters, "pendingVMs", pending)
 	return nil
 }
@@ -274,7 +287,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 	if err != nil {
 		return false, fmt.Errorf("load session for replacement gate: %w", err)
 	}
-	if !session.SnapshotInitialized {
+	if !session.SnapshotInitialized || session.OpID == "" || session.CurrentHost == "" {
 		return false, fmt.Errorf("replacement snapshot is not initialized for session %s", session.OpID)
 	}
 
