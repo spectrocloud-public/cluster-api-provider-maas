@@ -679,10 +679,19 @@ func (r *VMEvacuationReconciler) listMaintenanceSessions(ctx context.Context, na
 	}
 
 	sessions := make(map[string]string) // opID -> status
-	for _, cm := range cmList.Items {
+	for i := range cmList.Items {
+		cm := &cmList.Items[i]
 		if strings.HasPrefix(cm.Name, VECMaintenanceConfigMapPrefix) {
 			opID := cm.Data[maintenance.CmKeyOpID]
 			status := cm.Data[maintenance.CmKeyStatus]
+			if status == string(maintenance.StatusCompleted) {
+				// Retry a deletion that failed after the session was marked
+				// Completed; Completed ConfigMaps are otherwise undiscoverable.
+				if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+					return nil, errors.Wrap(err, "failed to delete completed maintenance session")
+				}
+				continue
+			}
 			if opID != "" && status == string(maintenance.StatusActive) {
 				sessions[opID] = status
 			}
