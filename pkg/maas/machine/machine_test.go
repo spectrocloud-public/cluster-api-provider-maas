@@ -59,7 +59,7 @@ func TestMachine(t *testing.T) {
 
 		mockClientSetInterface.EXPECT().Machines().Return(mockMachines)
 		mockMachines.EXPECT().Machine("abc123").Return(mockMachine)
-		mockMachine.EXPECT().Get(context.Background()).Return(mockMachine, nil)
+		mockMachine.EXPECT().Get(gomock.Any()).Return(mockMachine, nil)
 
 		mockMachine.EXPECT().SystemID().Return("abc123")
 		mockMachine.EXPECT().Hostname().Return("abc.hostanme")

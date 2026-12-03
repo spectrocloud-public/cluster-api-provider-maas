@@ -227,7 +227,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	machineSvc := maasmachine.NewService(machineScope)
 
 	// Find existing instance
-	m, err := r.findMachine(machineScope, machineSvc)
+	m, err := r.findMachine(ctx, machineScope, machineSvc)
 	if err != nil {
 		machineScope.Error(err, "unable to find machine")
 		return ctrl.Result{}, err
@@ -254,14 +254,6 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 
 		machineScope.Error(err, "failed to reconcile LB attachment")
 		return ctrl.Result{}, err
-	}
-
-	// If LXD host feature is enabled and this is a control-plane node, proactively
-	// attempt to unregister the VM host before releasing the machine. This avoids
-	// MAAS 400 errors requiring VM host removal.
-	// unregister the VM host before releasing the machine so upgrades/deletes pass cleanly.
-	if clusterScope.IsLXDHostEnabled() && machineScope.IsControlPlane() {
-		r.bestEffortUnregisterLXDHost(clusterScope, machineScope, m)
 	}
 
 	eraseMode := infrav1beta1.EraseModeNone
@@ -305,13 +297,13 @@ func (r *MaasMachineReconciler) shouldGateFinalizerRemoval(maasMachine *infrav1b
 }
 
 // bestEffortUnregisterLXDHost unregisters the LXD VM host if possible, logging any errors
-func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, m *infrav1beta1.Machine) {
+func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(ctx context.Context, clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, m *infrav1beta1.Machine, timeout time.Duration) {
 	hostName := canonicalLXDHostName(m.Hostname)
 	if hostName == "lxd-host-" || clusterScope == nil {
 		return
 	}
 	api := clusterScope.GetMaasClientIdentity()
-	if uerr := lxd.UnregisterLXDHostByNameWithMaasClient(api.Token, api.URL, hostName); uerr != nil {
+	if uerr := lxd.UnregisterLXDHostByNameWithContext(ctx, api.Token, api.URL, hostName, timeout); uerr != nil {
 		machineScope.Error(uerr, "best-effort unregister of LXD VM host before release failed", "hostName", hostName)
 		return
 	}
@@ -332,14 +324,14 @@ func (r *MaasMachineReconciler) finalizeMachineDeletion(machineScope *scope.Mach
 }
 
 // findInstance queries the EC2 apis and retrieves the instance if it exists, returns nil otherwise.
-func (r *MaasMachineReconciler) findMachine(machineScope *scope.MachineScope, machineSvc *maasmachine.Service) (*infrav1beta1.Machine, error) {
+func (r *MaasMachineReconciler) findMachine(ctx context.Context, machineScope *scope.MachineScope, machineSvc *maasmachine.Service) (*infrav1beta1.Machine, error) {
 
 	id := machineScope.GetInstanceID()
 	if id == nil || *id == "" {
 		return nil, nil
 	}
 
-	m, err := machineSvc.GetMachine(*id)
+	m, err := machineSvc.GetMachineContext(ctx, *id, 2*time.Minute)
 	if err != nil {
 		r.Log.Error(err, "Unable to find machine")
 		return nil, errors.Wrapf(err, "Unable to find machine")
@@ -433,7 +425,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	machineSvc := maasmachine.NewService(machineScope)
 
 	// Find existing instance
-	m, err := r.findMachine(machineScope, machineSvc)
+	m, err := r.findMachine(ctx, machineScope, machineSvc)
 	if err != nil {
 		machineScope.Error(err, "unable to find m")
 		conditions.MarkUnknown(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineNotFoundReason, "%s", err.Error())
