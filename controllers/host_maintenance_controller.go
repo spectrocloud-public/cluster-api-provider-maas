@@ -352,16 +352,14 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
 		return ctrl.Result{RequeueAfter: interval}, err
 	}
-	if pendingVerdict || dead {
-		if err := r.releaseSessionForDeadVerdict(ctx, maasMachine.Namespace, hostSystemID, log); err != nil {
-			return ctrl.Result{RequeueAfter: interval}, err
-		}
-	}
 	if pendingVerdict {
 		log.Info("Dead-host verdict pending; not acquiring a session", "host", hostSystemID)
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 	if dead {
+		if err := r.releaseSessionForDeadVerdict(ctx, maasMachine.Namespace, hostSystemID, log); err != nil {
+			return ctrl.Result{RequeueAfter: interval}, err
+		}
 		return r.reconcileDeadHost(ctx, maasMachine, hmcService, hostSystemID, deadOpID, deadSince, log)
 	}
 
