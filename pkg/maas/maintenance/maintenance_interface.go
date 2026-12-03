@@ -36,6 +36,7 @@ type State struct {
 	ActiveSessions             int      // Max 1 or 0
 	AffectedWLCClusters        []string // List of WLC cluster IDs affected by this maintenance
 	PendingReadyVMReplacements []string // List of VM system IDs pending ready-op tags
+	SnapshotInitialized        bool     // Replacement snapshot captured for this session
 }
 
 // MAAS API-facing interfaces and light types.

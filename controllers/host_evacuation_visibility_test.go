@@ -317,6 +317,7 @@ func TestCheckEvacuationGatesReturnsItsInventory(t *testing.T) {
 	hostSystemID := "host-1"
 	inventory := &stubInventory{vms: []maint.Machine{vm("vm-1")}}
 	k8sClient := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+	_ = activeGateSession(t, k8sClient, nil, nil)
 	svc := &HostMaintenanceService{client: k8sClient, namespace: "default", inventoryService: inventory}
 	mm := &infrav1beta1.MaasMachine{
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: &hostSystemID},
