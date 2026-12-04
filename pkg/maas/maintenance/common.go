@@ -18,12 +18,22 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 
 	"github.com/spectrocloud/maas-client-go/maasclient"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// ErrTagDefinitionDeleteUnsupported is returned when the client does not expose
+// tag definition deletion.
+var ErrTagDefinitionDeleteUnsupported = fmt.Errorf("tag definition deletion is not supported by this maas-client-go version")
+
+// IsTagNotFound reports whether err is a MAAS 404.
+func IsTagNotFound(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "status: 404")
+}
 
 // maasTagService implements the TagService interface using the MAAS client.
 // Underlying it uses ClientSetInterface.
@@ -76,6 +86,23 @@ func (s *maasTagService) EnsureTagInInventory(name string) error {
 
 	// Tag doesn't exist, create it
 	return s.client.Tags().Create(ctx, name)
+}
+
+// DeleteTagDefinition removes a tag definition from MAAS. It is exposed as an
+// optional method so HostMaintenanceService can use Tags.Delete once the
+// maas-client-go dependency exposes it.
+func (s *maasTagService) DeleteTagDefinition(name string) error {
+	deleter, ok := s.client.Tags().(interface {
+		Delete(context.Context, string) error
+	})
+	if !ok {
+		return ErrTagDefinitionDeleteUnsupported
+	}
+	err := deleter.Delete(context.Background(), name)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "status: 404") {
+		return nil
+	}
+	return err
 }
 
 // AddTagToHost adds a tag to a host machine identified by systemID.
