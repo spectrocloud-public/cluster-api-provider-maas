@@ -343,6 +343,21 @@ func (s *Service) newForTooLong() bool {
 	return now().Sub(at) > virshNewGrace
 }
 
+// clearNotProgressing drops a VirshVMNotProgressing condition once the VM progresses again, for
+// example after it was commissioned by hand. It sets exactly what the controller sets before a
+// deploy attempt, so the condition does not change on every reconcile.
+func (s *Service) clearNotProgressing() {
+	mm := s.scope.MaasMachine
+	if conditions.GetReason(mm, infrav1beta1.MachineDeployedCondition) != infrav1beta1.VirshVMNotProgressingReason {
+		return
+	}
+	conditions.Set(mm, metav1.Condition{
+		Type:   infrav1beta1.MachineDeployedCondition,
+		Status: metav1.ConditionFalse,
+		Reason: infrav1beta1.MachineDeployStartedReason,
+	})
+}
+
 // createVirshVM composes on the first pass and deploys once the VM exists.
 func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infrav1beta1.Machine, error) {
 	mm := s.scope.MaasMachine
@@ -364,8 +379,10 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 			if s.newForTooLong() {
 				return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}
 			}
+			s.clearNotProgressing()
 			return nil, ErrVMComposing
 		case vmStateCommissioning, vmStateTesting:
+			s.clearNotProgressing()
 			return nil, ErrVMComposing
 		case vmStateFailedCommissioning, vmStateFailedTesting:
 			return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}

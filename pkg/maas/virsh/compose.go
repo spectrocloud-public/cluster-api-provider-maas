@@ -66,7 +66,8 @@ func (e *HostNetworksError) Unwrap() error { return e.Cause }
 func isHostNetworksMismatch(err error) bool {
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "does not match the specified networks") ||
-		strings.Contains(s, "dhcp must be enabled on at least one vlan")
+		strings.Contains(s, "dhcp must be enabled on at least one vlan") ||
+		strings.Contains(s, "must be on a known host if interfaces are specified")
 }
 
 // isHostnameTaken recognises MAAS's duplicate-hostname rejection, which arrives as a 400 with

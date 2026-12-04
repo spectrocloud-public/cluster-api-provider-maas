@@ -18,6 +18,7 @@ import (
 	"k8s.io/klog/v2/textlogger"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -916,4 +917,52 @@ func TestVirshComposeWaitsWhenNoHostHasTheRequestedNetworks(t *testing.T) {
 	_, err := s.DeployMachine("userdata")
 	var noHost *virsh.NoEligibleHostError
 	g.Expect(errors.As(err, &noHost)).To(BeTrue(), "got %v", err)
+}
+
+// MAAS rejects an interfaces constraint on a pod with no known host before composing anything,
+// so the next host must still be tried.
+func TestVirshComposeMovesOnFromAPodWithoutAKnownHost(t *testing.T) {
+	g := NewWithT(t)
+
+	unknown := &fakeVMHost{
+		name: "kvm1", zone: &fakeZone{id: 3, name: "zone-a"}, cores: 64, memory: 262144,
+		composer: &fakeComposer{err: errors.New("ServerError: 400 Bad Request ({\"__all__\": [\"Pod must be on a known host if interfaces are specified.\"]})")},
+	}
+	known := &fakeVMHost{
+		name: "kvm2", zone: &fakeZone{id: 3, name: "zone-a"}, cores: 16, memory: 65536,
+		composer: &fakeComposer{result: &fakeMachine{systemID: "vm2"}},
+	}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{unknown, known}
+	s := newVirshService(t, c, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(known.composer.calls).To(Equal(1))
+	g.Expect(s.scope.MaasMachine.Spec.SystemID).To(Equal(ptr.To("vm2")))
+}
+
+// A VM given up on can still be commissioned by hand; while it is, the condition must not keep
+// saying it will not be deployed.
+func TestVirshCommissioningReplacesTheNotProgressingCondition(t *testing.T) {
+	g := NewWithT(t)
+
+	vm := &fakeMachine{systemID: "vm1", powerType: "virsh", hostname: "vm-worker-0-abcde", state: "Commissioning", zone: &fakeZone{name: "zone-a"}}
+	s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+	})
+	own(s, vm)
+	conditions.Set(s.scope.MaasMachine, metav1.Condition{
+		Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse,
+		Reason: infrav1beta1.VirshVMNotProgressingReason, Message: "stuck",
+	})
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	// The controller resets to DeployStarted before each attempt; matching it keeps the
+	// condition stable instead of rewriting it every reconcile.
+	g.Expect(conditions.GetReason(s.scope.MaasMachine, infrav1beta1.MachineDeployedCondition)).To(Equal(infrav1beta1.MachineDeployStartedReason))
 }
