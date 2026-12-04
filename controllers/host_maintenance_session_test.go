@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -268,5 +269,196 @@ func TestCompleteSessionDeletesTagDefinitions(t *testing.T) {
 		if tags.deleted[i] != want[i] {
 			t.Fatalf("deleted = %v, want %v", tags.deleted, want)
 		}
+	}
+}
+
+type gateInventory struct {
+	maint.InventoryService
+	host maint.Machine
+	vms  []maint.Machine
+	all  []maint.Machine
+}
+
+func (g *gateInventory) ListHostVMs(string) ([]maint.Machine, error) { return g.vms, nil }
+func (g *gateInventory) ListAllVMs() ([]maint.Machine, error)        { return g.all, nil }
+func (g *gateInventory) GetHost(string) (maint.Machine, error)       { return g.host, nil }
+
+func activeGateSession(t *testing.T, c client.Client, affected, pending []string) maint.State {
+	t.Helper()
+	st, err := maint.StartSession(context.Background(), c, "default", "host-1")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	st.AffectedWLCClusters = affected
+	st.PendingReadyVMReplacements = pending
+	st.SnapshotInitialized = true
+	if err := maint.SaveSession(context.Background(), c, "default", st); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	return st
+}
+
+func TestReplacementGateRequiresExactOpID(t *testing.T) {
+	ctx := context.Background()
+	clusterTag := "maas-lxd-wlc-abc"
+	replacement := func(readyTag string) maint.Machine {
+		return maint.Machine{
+			SystemID:     "replacement",
+			ResourcePool: "pool",
+			Zone:         "zone",
+			Tags:         []string{maint.TagVMControlPlane, clusterTag, readyTag},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		current bool
+		want    bool
+	}{
+		{name: "previous opID fails", current: false, want: false},
+		{name: "current opID passes", current: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+			st := activeGateSession(t, c, []string{clusterTag}, []string{"old-vm"})
+			readyTag := maint.BuildVMReadyOpTag("previous")
+			if tt.current {
+				readyTag = maint.BuildVMReadyOpTag(st.OpID)
+			}
+			inventory := &gateInventory{
+				host: maint.Machine{SystemID: "host-1", ResourcePool: "pool", Zone: "zone"},
+				all:  []maint.Machine{replacement(readyTag)},
+			}
+			svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+			mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+			ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+			if err != nil {
+				t.Fatalf("CheckEvacuationGates: %v", err)
+			}
+			if ready != tt.want {
+				t.Fatalf("ready=%v want %v (opID %s)", ready, tt.want, st.OpID)
+			}
+		})
+	}
+}
+
+func TestReplacementGateSnapshotPersists(t *testing.T) {
+	ctx := context.Background()
+	clusterTag := "maas-lxd-wlc-abc"
+	c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+	if _, err := maint.StartSession(ctx, c, "default", "host-1"); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	inventory := &gateInventory{
+		host: maint.Machine{SystemID: "host-1", ResourcePool: "pool", Zone: "zone"},
+		vms: []maint.Machine{{
+			SystemID: "cp-vm",
+			Tags:     []string{maint.TagVMControlPlane, clusterTag},
+		}},
+	}
+	svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+	mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+	if err := svc.CaptureSnapshot(ctx, mm, logr.Discard()); err != nil {
+		t.Fatalf("CaptureSnapshot: %v", err)
+	}
+	ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+	if err != nil {
+		t.Fatalf("CheckEvacuationGates: %v", err)
+	}
+	if ready {
+		t.Fatal("replacement gate must block without a replacement")
+	}
+	st, _, err := maint.LoadSession(ctx, c, "default")
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if len(st.AffectedWLCClusters) != 1 || st.AffectedWLCClusters[0] != clusterTag {
+		t.Fatalf("affected clusters = %v", st.AffectedWLCClusters)
+	}
+	if len(st.PendingReadyVMReplacements) != 1 || st.PendingReadyVMReplacements[0] != "cp-vm" {
+		t.Fatalf("pending VMs = %v", st.PendingReadyVMReplacements)
+	}
+}
+
+func TestEmptyGateOrphanExemption(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name   string
+		dead   bool
+		orphan bool
+		want   bool
+	}{
+		{name: "orphan on dead host passes", dead: true, orphan: true, want: true},
+		{name: "untagged VM on dead host blocks", dead: true, orphan: false, want: false},
+		{name: "orphan on live host blocks", dead: false, orphan: true, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+			_ = activeGateSession(t, c, nil, nil)
+			tags := []string{}
+			if tt.orphan {
+				tags = append(tags, maint.TagVMOrphaned)
+			}
+			hostTags := []string{}
+			if tt.dead {
+				hostTags = append(hostTags, maint.TagHostDead)
+			}
+			inventory := &gateInventory{
+				host: maint.Machine{SystemID: "host-1", Tags: hostTags},
+				vms:  []maint.Machine{{SystemID: "vm-1", Tags: tags}},
+			}
+			svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+			mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+			ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+			if err != nil {
+				t.Fatalf("CheckEvacuationGates: %v", err)
+			}
+			if ready != tt.want {
+				t.Fatalf("ready=%v want %v", ready, tt.want)
+			}
+		})
+	}
+}
+
+func TestReplacementGateRequiresEveryAffectedWLC(t *testing.T) {
+	ctx := context.Background()
+	abc, def := "maas-lxd-wlc-abc", "maas-lxd-wlc-def"
+	c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+	st := activeGateSession(t, c, []string{abc, def}, []string{"cp-a", "cp-b"})
+	one := maint.Machine{
+		SystemID:     "replacement-abc",
+		ResourcePool: "pool",
+		Zone:         "zone",
+		Tags:         []string{maint.TagVMControlPlane, abc, maint.BuildVMReadyOpTag(st.OpID)},
+	}
+	inventory := &gateInventory{
+		host: maint.Machine{SystemID: "host-1", ResourcePool: "pool", Zone: "zone"},
+		all:  []maint.Machine{one},
+	}
+	svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+	mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+
+	ready, _, gate, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+	if err != nil {
+		t.Fatalf("CheckEvacuationGates: %v", err)
+	}
+	if ready || gate != "replacement" {
+		t.Fatalf("ready=%v gate=%q, want replacement block while one WLC is missing", ready, gate)
+	}
+
+	inventory.all = append(inventory.all, maint.Machine{
+		SystemID:     "replacement-def",
+		ResourcePool: "pool",
+		Zone:         "zone",
+		Tags:         []string{maint.TagVMControlPlane, def, maint.BuildVMReadyOpTag(st.OpID)},
+	})
+	ready, _, gate, err = svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+	if err != nil {
+		t.Fatalf("CheckEvacuationGates: %v", err)
+	}
+	if !ready || gate != "" {
+		t.Fatalf("ready=%v gate=%q, want both WLCs accepted", ready, gate)
 	}
 }

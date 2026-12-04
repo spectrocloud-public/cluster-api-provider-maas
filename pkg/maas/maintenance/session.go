@@ -36,6 +36,7 @@ const (
 	cmKeyStartedAt                  = "startedAt"
 	cmKeyCurrentHost                = "currentHost"
 	cmKeyProgress                   = "progress"
+	cmKeySnapshotInitialized        = "snapshotInitialized"        // Replacement snapshot captured
 	cmKeyActiveSessions             = "activeSessions"             // Max 1 or 0
 	cmKeyAffectedWLCClusters        = "affectedWLCClusters"        // JSON array of cluster IDs
 	cmKeyPendingReadyVMReplacements = "pendingReadyVMReplacements" // JSON array of VM system IDs
@@ -73,6 +74,7 @@ func LoadSession(ctx context.Context, c client.Client, namespace string) (State,
 	st.OpID = cm.Data[cmKeyOpID]
 	st.Status = Status(cm.Data[cmKeyStatus])
 	st.CurrentHost = cm.Data[cmKeyCurrentHost]
+	st.SnapshotInitialized = cm.Data[cmKeySnapshotInitialized] == "true"
 
 	// Parse timestamp
 	if ts := cm.Data[cmKeyStartedAt]; ts != "" {
@@ -142,6 +144,7 @@ func SaveSessionAt(ctx context.Context, c client.Client, cm *corev1.ConfigMap, s
 	cm.Data[cmKeyCurrentHost] = st.CurrentHost
 	cm.Data[cmKeyStartedAt] = st.StartedAt.UTC().Format(time.RFC3339)
 	cm.Data[cmKeyActiveSessions] = fmt.Sprintf("%d", st.ActiveSessions)
+	cm.Data[cmKeySnapshotInitialized] = fmt.Sprintf("%t", st.SnapshotInitialized)
 
 	if len(st.AffectedWLCClusters) > 0 {
 		clustersJSON, err := json.Marshal(st.AffectedWLCClusters)
@@ -167,6 +170,8 @@ func SaveSessionAt(ctx context.Context, c client.Client, cm *corev1.ConfigMap, s
 		cm.Data[cmKeyProgress] = "{}"
 	}
 
+	// Create or update. ResourceVersion is empty only for a new object; UID is
+	// left empty by some clients even after Get.
 	if cm.ResourceVersion == "" {
 		return c.Create(ctx, cm)
 	}
@@ -193,6 +198,7 @@ func StartSession(ctx context.Context, c client.Client, namespace, currentHost s
 		ActiveSessions:             1, // Mark session as active
 		AffectedWLCClusters:        []string{},
 		PendingReadyVMReplacements: []string{},
+		SnapshotInitialized:        false,
 	}
 	if cm == nil {
 		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionCMName, Namespace: namespace}}
@@ -240,6 +246,7 @@ func CompleteSession(ctx context.Context, c client.Client, namespace, host, opID
 	cm.Data[cmKeyCurrentHost] = ""
 	cm.Data[cmKeyAffectedWLCClusters] = "[]"
 	cm.Data[cmKeyPendingReadyVMReplacements] = "[]"
+	cm.Data[cmKeySnapshotInitialized] = "false"
 	if err := c.Update(ctx, cm); err != nil {
 		return false, err
 	}

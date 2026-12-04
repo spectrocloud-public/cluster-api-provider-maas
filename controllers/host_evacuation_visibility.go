@@ -36,9 +36,10 @@ import (
 
 // Event reasons introduced or reused by PCP-7843.
 const (
-	HostEvacuationBlockedEvent   = "EvacuationBlocked"
-	WLCReplacementPendingEvent   = "WLCReplacementPending"
-	HostEvacuationCompletedEvent = "HostEvacuationCompleted"
+	HostEvacuationBlockedEvent          = "EvacuationBlocked"
+	WLCReplacementPendingEvent          = "WLCReplacementPending"
+	HostEvacuationCompletedEvent        = "HostEvacuationCompleted"
+	UnmanagedVMsBlockingEvacuationEvent = "UnmanagedVMsBlockingEvacuation"
 )
 
 // vmClass is the classification used in the HostEvacuationReady message.
@@ -204,8 +205,8 @@ func (t *evacuationStateTracker) changed(key, signature string) bool {
 	return true
 }
 
-// shouldEmit is like changed, but allows the same state to repeat after
-// interval. Used for the 30-minute halt notice.
+// shouldEmit is like changed, but allows the same state to repeat after an
+// interval. Used for the 30-minute halt notice and 10-minute unknown-VM notice.
 func (t *evacuationStateTracker) shouldEmit(key, signature string, interval time.Duration) bool {
 	if current, ok := t.states.Load(key); ok {
 		if e, _ := current.(evacuationStateEntry); e.signature == signature && time.Since(e.at) < interval {

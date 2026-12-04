@@ -18,8 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -74,37 +72,72 @@ func (s *HostMaintenanceService) AddEvacuationFinalizer(ctx context.Context, maa
 }
 
 // CheckEvacuationGates checks if evacuation criteria are met for host deletion.
-// It returns the VM inventory it listed so callers can report the same snapshot
-// without a second MAAS list.
-func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, log logr.Logger) (bool, []maint.Machine, error) {
+// The replacement gate runs first; the empty gate follows. It returns the VM
+// inventory it listed so callers can report the same snapshot without a second
+// MAAS list.
+func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, log logr.Logger) (bool, []maint.Machine, string, error) {
 	if maasMachine.Spec.SystemID == nil {
-		return false, nil, fmt.Errorf("maasMachine has no systemID")
+		return false, nil, "", fmt.Errorf("maasMachine has no systemID")
 	}
 	hostSystemID := *maasMachine.Spec.SystemID
 
-	// Gate 1: Check if host is empty (no VMs running).
 	vms, err := s.inventoryService.ListHostVMs(hostSystemID)
 	if err != nil {
-		return false, nil, fmt.Errorf("failed to list host VMs: %w", err)
+		return false, nil, "", fmt.Errorf("failed to list host VMs: %w", err)
 	}
-	if len(vms) > 0 {
-		log.V(1).Info("Host not empty, evacuation blocked", "host", hostSystemID, "vmCount", len(vms))
-		return false, vms, nil
-	}
-	log.V(1).Info("Host is empty (no VMs)", "host", hostSystemID)
-
-	// Gate 2: Check per-WLC ready-op-<uuid> tags on CP VMs.
-	wlcReady, err := s.checkWLCReadyTags(ctx, hostSystemID, log)
+	host, err := s.inventoryService.GetHost(hostSystemID)
 	if err != nil {
-		return false, vms, fmt.Errorf("failed to check WLC ready tags: %w", err)
+		return false, nil, "", fmt.Errorf("failed to get host details: %w", err)
 	}
-	if !wlcReady {
-		log.V(1).Info("WLC ready tags not met, evacuation blocked", "host", hostSystemID)
-		return false, vms, nil
+	deadHost := containsTag(host.Tags, maint.TagHostDead)
+
+	// Gate 1: replacement acknowledgement. A dead host skips this gate; its
+	// VM records are handled by the orphan exemption below.
+	if !deadHost {
+		ready, err := s.checkWLCReadyTags(ctx, hostSystemID, vms, host, log)
+		if err != nil {
+			return false, vms, "replacement", fmt.Errorf("failed to check WLC ready tags: %w", err)
+		}
+		if !ready {
+			log.V(1).Info("WLC replacements not ready, evacuation blocked", "host", hostSystemID)
+			return false, vms, "replacement", nil
+		}
 	}
 
-	log.V(1).Info("All evacuation gates met", "host", hostSystemID)
-	return true, vms, nil
+	// Gate 2: no VM records left. On a dead host, records tagged
+	// maas-lxd-orphaned do not block; an untagged record still does. On a live
+	// host the tag is not an exemption.
+	remaining := emptyGateRemaining(vms, deadHost)
+	if len(remaining) > 0 {
+		log.V(1).Info("Host not empty, evacuation blocked",
+			"host", hostSystemID, "vmCount", len(remaining), "deadHost", deadHost)
+		return false, remaining, "empty", nil
+	}
+
+	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "deadHost", deadHost)
+	return true, vms, "", nil
+}
+
+// emptyGateRemaining applies the D26 orphan exemption: only on a dead host do
+// records tagged maas-lxd-orphaned stop blocking evacuation.
+func emptyGateRemaining(vms []maint.Machine, deadHost bool) []maint.Machine {
+	remaining := make([]maint.Machine, 0, len(vms))
+	for _, vm := range vms {
+		if deadHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
+			continue
+		}
+		remaining = append(remaining, vm)
+	}
+	return remaining
+}
+
+func containsTag(tags []string, want string) bool {
+	for _, tag := range tags {
+		if tag == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ClearMaintenanceTags removes the maintenance and session op tags from the
@@ -166,16 +199,96 @@ func (s *HostMaintenanceService) isHostEmpty(ctx context.Context, hostSystemID s
 	return false, nil
 }
 
+// CaptureSnapshot records the replacement obligations once per session, before
+// maintenance tags are published. It is CAS against the loaded ConfigMap.
+func (s *HostMaintenanceService) CaptureSnapshot(
+	ctx context.Context,
+	maasMachine *infrav1beta1.MaasMachine,
+	log logr.Logger,
+) error {
+	if maasMachine.Spec.SystemID == nil {
+		return fmt.Errorf("maasMachine has no systemID")
+	}
+	return s.CaptureSnapshotForHost(ctx, *maasMachine.Spec.SystemID, log)
+}
+
+// CaptureSnapshotForHost captures the snapshot for an explicit host, validating
+// that the active session belongs to it.
+func (s *HostMaintenanceService) CaptureSnapshotForHost(
+	ctx context.Context,
+	hostSystemID string,
+	log logr.Logger,
+) error {
+	session, cm, err := maint.LoadSession(ctx, s.client, s.namespace)
+	if err != nil {
+		return fmt.Errorf("load session for snapshot: %w", err)
+	}
+	if cm == nil || session.Status != maint.StatusActive {
+		return fmt.Errorf("no active session to snapshot")
+	}
+	if session.CurrentHost != hostSystemID || session.OpID == "" {
+		return fmt.Errorf("session %s is owned by host %s, not %s", session.OpID, session.CurrentHost, hostSystemID)
+	}
+	if session.SnapshotInitialized {
+		return nil
+	}
+	vms, err := s.inventoryService.ListHostVMs(hostSystemID)
+	if err != nil {
+		return fmt.Errorf("list host VMs for snapshot: %w", err)
+	}
+	affected := map[string]bool{}
+	pending := make([]string, 0)
+	for _, vm := range vms {
+		if classifyMaintenanceVM(vm) != vmClassControlPlane {
+			continue
+		}
+		clusterTag := ""
+		for _, tag := range vm.Tags {
+			if maint.IsVMClusterTag(tag) {
+				clusterTag = tag
+				break
+			}
+		}
+		if clusterTag == "" {
+			continue
+		}
+		affected[clusterTag] = true
+		pending = append(pending, vm.SystemID)
+	}
+	session.AffectedWLCClusters = make([]string, 0, len(affected))
+	for cluster := range affected {
+		session.AffectedWLCClusters = append(session.AffectedWLCClusters, cluster)
+	}
+	session.PendingReadyVMReplacements = pending
+	session.SnapshotInitialized = true
+	if err := maint.SaveSessionAt(ctx, s.client, cm, session); err != nil {
+		return fmt.Errorf("persist evacuation snapshot: %w", err)
+	}
+	log.Info("Captured evacuation snapshot",
+		"host", hostSystemID, "opID", session.OpID,
+		"affectedClusters", session.AffectedWLCClusters, "pendingVMs", pending)
+	return nil
+}
+
 // checkWLCReadyTags checks if WLC evacuation is ready by looking for replacement VMs
 // Logic: Replacement VMs will be created on different hosts in the same resource pool and zone.
 // We need to check all VMs in the inventory with the same resource pool and zone, filtering for
 // CP VMs with cluster tags and ready-op tags.
-func (s *HostMaintenanceService) checkWLCReadyTags(ctx context.Context, hostSystemID string, log logr.Logger) (bool, error) {
-	// Load session to get opID and track affected clusters
+func (s *HostMaintenanceService) checkWLCReadyTags(
+	ctx context.Context,
+	hostSystemID string,
+	vmsOnCurrentHost []maint.Machine,
+	hostDetails maint.Machine,
+	log logr.Logger,
+) (bool, error) {
+	// Load session to get the persisted snapshot. A read or parse failure must
+	// block, never look like an empty replacement requirement.
 	session, cm, err := maint.LoadSession(ctx, s.client, s.namespace)
 	if err != nil {
-		log.Error(err, "failed to load session, continuing without session data")
-		// Continue without session data - not critical
+		return false, fmt.Errorf("load session for replacement gate: %w", err)
+	}
+	if !session.SnapshotInitialized || session.OpID == "" || session.CurrentHost == "" {
+		return false, fmt.Errorf("replacement snapshot is not initialized for session %s", session.OpID)
 	}
 
 	log.Info("Loaded session state",
@@ -188,12 +301,6 @@ func (s *HostMaintenanceService) checkWLCReadyTags(ctx context.Context, hostSyst
 		"configMapExists", cm != nil,
 		"namespace", s.namespace)
 
-	// Get the current host details to know its resource pool and zone
-	hostDetails, err := s.inventoryService.GetHost(hostSystemID)
-	if err != nil {
-		return false, fmt.Errorf("failed to get host details: %w", err)
-	}
-
 	log.Info("Checking for replacement VMs in same resource pool and zone",
 		"host", hostSystemID,
 		"resourcePool", hostDetails.ResourcePool,
@@ -201,208 +308,51 @@ func (s *HostMaintenanceService) checkWLCReadyTags(ctx context.Context, hostSyst
 		"sessionOpID", session.OpID,
 		"sessionActiveSince", session.StartedAt)
 
-	// Get all VMs currently on the host being evacuated
-	vmsOnCurrentHost, err := s.inventoryService.ListHostVMs(hostSystemID)
-	if err != nil {
-		return false, fmt.Errorf("failed to list host VMs: %w", err)
-	}
-
-	// If host is empty, evacuation can proceed
-	if len(vmsOnCurrentHost) == 0 {
-		// Update session to indicate no VMs to evacuate
-		if session.OpID != "" {
-			session.AffectedWLCClusters = []string{}
-			session.PendingReadyVMReplacements = []string{}
-			if err := maint.SaveSession(ctx, s.client, s.namespace, session); err != nil {
-				log.Error(err, "failed to update session for empty host")
-				// Continue - not critical
-			} else {
-				log.Info("Updated session: host is empty, no VMs to evacuate", "host", hostSystemID)
-			}
-		}
-		log.Info("Host is empty, evacuation can proceed", "host", hostSystemID)
+	requiredClusters := session.AffectedWLCClusters
+	if len(requiredClusters) == 0 {
+		log.Info("No CP VMs need replacement, replacement gate passes", "host", hostSystemID)
 		return true, nil
 	}
 
-	// Identify CP VMs with cluster tags on the current host
-	// These are the VMs that need replacements
-	type vmToReplace struct {
-		systemID   string
-		clusterTag string // maas-lxd-wlc-<cluster-id>
-	}
-	var vmsNeedingReplacement []vmToReplace
-
-	for _, vm := range vmsOnCurrentHost {
-		// Check if this is a CP VM
-		isCPVM := false
-		var clusterTag string
-
-		for _, tag := range vm.Tags {
-			if tag == maint.TagVMControlPlane {
-				isCPVM = true
-			}
-			// Look for cluster tag (maas-lxd-wlc-<clusterID>)
-			if maint.IsVMClusterTag(tag) {
-				clusterTag = tag
-			}
-		}
-
-		// If it's a CP VM with a cluster tag, it needs a replacement
-		if isCPVM && clusterTag != "" {
-			vmsNeedingReplacement = append(vmsNeedingReplacement, vmToReplace{
-				systemID:   vm.SystemID,
-				clusterTag: clusterTag,
-			})
-			log.Info("Found CP VM needing replacement", "vm", vm.SystemID, "clusterTag", clusterTag)
-		}
-	}
-
-	// If no CP VMs need replacement, evacuation can proceed
-	if len(vmsNeedingReplacement) == 0 {
-		// Update session to indicate no CP VMs to evacuate
-		if session.OpID != "" {
-			session.AffectedWLCClusters = []string{}
-			session.PendingReadyVMReplacements = []string{}
-			if err := maint.SaveSession(ctx, s.client, s.namespace, session); err != nil {
-				log.Error(err, "failed to update session for no CP VMs")
-				// Continue - not critical
-			} else {
-				log.Info("Updated session: no CP VMs need replacement", "host", hostSystemID, "totalVMs", len(vmsOnCurrentHost))
-			}
-		}
-		log.Info("No CP VMs need replacement, evacuation can proceed", "host", hostSystemID)
-		return true, nil
-	}
-
-	// Track affected clusters and pending VMs for session update
-	affectedClusters := make(map[string]bool)
-	pendingVMs := []string{}
-	for _, vm := range vmsNeedingReplacement {
-		affectedClusters[vm.clusterTag] = true
-		pendingVMs = append(pendingVMs, vm.systemID)
-	}
-
-	// Update session with affected clusters and pending VMs
-	if session.OpID != "" {
-		session.AffectedWLCClusters = make([]string, 0, len(affectedClusters))
-		for cluster := range affectedClusters {
-			session.AffectedWLCClusters = append(session.AffectedWLCClusters, cluster)
-		}
-		session.PendingReadyVMReplacements = pendingVMs
-
-		log.Info("Attempting to save session with evacuation data",
-			"opID", session.OpID,
-			"affectedClusters", session.AffectedWLCClusters,
-			"pendingVMs", pendingVMs,
-			"pendingVMCount", len(pendingVMs),
-			"activeSessions", session.ActiveSessions,
-			"currentHost", session.CurrentHost)
-
-		if err := maint.SaveSession(ctx, s.client, s.namespace, session); err != nil {
-			log.Error(err, "❌ FAILED to update session with affected clusters",
-				"opID", session.OpID,
-				"affectedClusters", session.AffectedWLCClusters,
-				"pendingVMCount", len(pendingVMs))
-			// Continue - not critical
-		} else {
-			log.Info("✅ Successfully updated session with evacuation tracking data",
-				"opID", session.OpID,
-				"affectedClusters", session.AffectedWLCClusters,
-				"pendingVMCount", len(pendingVMs),
-				"namespace", s.namespace)
-		}
-	} else {
-		log.Info("⚠️ Session OpID is empty, cannot save session data")
-	}
-
-	// Get all VMs in the inventory
 	allVMs, err := s.inventoryService.ListAllVMs()
 	if err != nil {
 		return false, fmt.Errorf("failed to list all VMs: %w", err)
 	}
 
-	// Track replacement progress
-	replacementsFound := 0
-	replacementDetails := []string{}
+	pending := map[string]bool{}
+	for _, id := range session.PendingReadyVMReplacements {
+		pending[id] = true
+	}
+	readyTag := maint.BuildVMReadyOpTag(session.OpID)
 
-	// For each VM needing replacement, check if there's a replacement VM in the same
-	// resource pool and zone with the same cluster tag and a ready-op tag
-	for _, vmToRepl := range vmsNeedingReplacement {
-		foundReplacement := false
-
-		for _, candidateVM := range allVMs {
-			// Skip VMs not in the same resource pool and zone
-			if candidateVM.ResourcePool != hostDetails.ResourcePool || candidateVM.Zone != hostDetails.Zone {
+	for _, clusterTag := range requiredClusters {
+		found := false
+		for _, candidate := range allVMs {
+			if candidate.ResourcePool != hostDetails.ResourcePool || candidate.Zone != hostDetails.Zone {
 				continue
 			}
-
-			// Skip the VM being replaced itself
-			if candidateVM.SystemID == vmToRepl.systemID {
+			if pending[candidate.SystemID] {
 				continue
 			}
-
-			// Check if this candidate has the CP tag and same cluster tag
-			hasCPTag := false
-			hasClusterTag := false
-			hasReadyOpTag := false
-
-			for _, tag := range candidateVM.Tags {
-				if tag == maint.TagVMControlPlane {
-					hasCPTag = true
-				}
-				if tag == vmToRepl.clusterTag {
-					hasClusterTag = true
-				}
-				// Check for ready-op-<uuid> tag
-				if strings.HasPrefix(tag, maint.TagVMReadyOpPrefix) {
-					hasReadyOpTag = true
-				}
-			}
-
-			// If this VM has all required tags, it's a valid replacement
+			hasCPTag := containsTag(candidate.Tags, maint.TagVMControlPlane)
+			hasClusterTag := containsTag(candidate.Tags, clusterTag)
+			hasReadyOpTag := containsTag(candidate.Tags, readyTag)
 			if hasCPTag && hasClusterTag && hasReadyOpTag {
-				foundReplacement = true
-				replacementsFound++
-				replacementDetails = append(replacementDetails,
-					fmt.Sprintf("%s→%s(%s)", vmToRepl.systemID, candidateVM.SystemID, vmToRepl.clusterTag))
+				found = true
 				log.Info("Found replacement VM",
-					"originalVM", vmToRepl.systemID,
-					"replacementVM", candidateVM.SystemID,
-					"clusterTag", vmToRepl.clusterTag,
-					"resourcePool", candidateVM.ResourcePool,
-					"zone", candidateVM.Zone,
-					"sessionOpID", session.OpID,
-					"progress", fmt.Sprintf("%d/%d", replacementsFound, len(vmsNeedingReplacement)))
+					"replacementVM", candidate.SystemID, "clusterTag", clusterTag, "sessionOpID", session.OpID)
 				break
 			}
 		}
-
-		if !foundReplacement {
-			// Calculate time elapsed since session start for timeout tracking
-			timeElapsed := time.Since(session.StartedAt)
-			log.Info("No replacement VM found yet - evacuation blocked",
-				"vmNeedingReplacement", vmToRepl.systemID,
-				"clusterTag", vmToRepl.clusterTag,
-				"requiredResourcePool", hostDetails.ResourcePool,
-				"requiredZone", hostDetails.Zone,
-				"sessionOpID", session.OpID,
-				"timeElapsed", timeElapsed,
-				"progress", fmt.Sprintf("%d/%d replacements found", replacementsFound, len(vmsNeedingReplacement)),
-				"affectedClusters", session.AffectedWLCClusters)
+		if !found {
+			log.Info("No replacement VM with the current ready-op tag; replacement gate blocks",
+				"clusterTag", clusterTag, "opID", session.OpID,
+				"resourcePool", hostDetails.ResourcePool, "zone", hostDetails.Zone)
 			return false, nil
 		}
 	}
 
-	// All replacements found - log comprehensive success summary
-	log.Info("✅ All CP VMs have replacement VMs ready - evacuation can proceed",
-		"host", hostSystemID,
-		"sessionOpID", session.OpID,
-		"totalReplacements", replacementsFound,
-		"replacementDetails", replacementDetails,
-		"affectedClusters", session.AffectedWLCClusters,
-		"timeElapsed", time.Since(session.StartedAt),
-		"resourcePool", hostDetails.ResourcePool,
-		"zone", hostDetails.Zone)
+	log.Info("All WLC replacement VMs carry the current ready-op tag", "host", hostSystemID, "opID", session.OpID)
 	return true, nil
 }
 
