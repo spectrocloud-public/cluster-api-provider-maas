@@ -447,6 +447,7 @@ func TestVirshOwnerTagIsDistinctPerCluster(t *testing.T) {
 		{"prefixed namespace vs hash of an unprefixed one", [2]string{"victim", "c"}, [2]string{"cluster-" + hex.EncodeToString(hashed[:])[:8], "c"}},
 		{"namespaces differing only in repeated dashes", [2]string{"cluster-a-b", "c"}, [2]string{"cluster-a--b", "c"}},
 		{"two clusters in one namespace", [2]string{"ns", "c1"}, [2]string{"ns", "c2"}},
+		{"namespace and name splitting the same string", [2]string{"a", "bc"}, [2]string{"ab", "c"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
