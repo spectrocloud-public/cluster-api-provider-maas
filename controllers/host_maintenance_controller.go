@@ -614,10 +614,12 @@ func (r *HMCMaintenanceReconciler) completeEvacuation(
 			"Host %s evacuated (opID %s)", hostSystemID, opID)
 	}
 
-	// 6. Finalizer last.
+	// 6. Finalizer last. Patch only the finalizer so the status patch above
+	// cannot make this metadata update conflict on a stale resourceVersion.
 	if controllerutil.ContainsFinalizer(maasMachine, HostEvacuationFinalizer) {
+		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
 		controllerutil.RemoveFinalizer(maasMachine, HostEvacuationFinalizer)
-		if err := r.Update(ctx, maasMachine); err != nil {
+		if err := r.Patch(ctx, maasMachine, finalizerPatch); err != nil {
 			return err
 		}
 	}
