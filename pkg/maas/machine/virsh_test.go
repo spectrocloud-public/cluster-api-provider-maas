@@ -23,6 +23,7 @@ import (
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	mockclientset "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/client/mock"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
+	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/virsh"
 )
 
 // Hand-rolled fakes: the generated mocks do not cover VM hosts or resource pools, and the
@@ -853,4 +854,66 @@ func TestVirshDeployStartsTheClockForAVMWithoutComposeTime(t *testing.T) {
 	_, err := s.DeployMachine("userdata")
 	g.Expect(err).To(MatchError(ErrVMComposing))
 	g.Expect(s.scope.MaasMachine.Annotations).To(HaveKeyWithValue(vmComposedAtAnnotation, at.Format(time.RFC3339)))
+}
+
+func TestVirshComposeForwardsTheNICFabric(t *testing.T) {
+	g := NewWithT(t)
+
+	host := newComposingHost(&fakeMachine{systemID: "vm1"})
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth1", Fabric: "fabric-a", VLAN: "809"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(host.composer.params.Values().Get("interfaces")).To(Equal("eth1:fabric=fabric-a,vlan=809"))
+}
+
+// MAAS matches the interfaces constraint only against the chosen host's own networks, so a
+// host without them must not be retried forever while another host has them.
+func TestVirshComposeMovesOnFromAHostWithoutTheRequestedNetworks(t *testing.T) {
+	g := NewWithT(t)
+
+	noNet := &fakeVMHost{
+		name: "kvm1", zone: &fakeZone{id: 3, name: "zone-a"}, cores: 64, memory: 262144,
+		composer: &fakeComposer{err: errors.New("ServerError: 400 Bad Request ({\"__all__\": [\"This pod does not match the specified networks.\"]})")},
+	}
+	withNet := &fakeVMHost{
+		name: "kvm2", zone: &fakeZone{id: 3, name: "zone-a"}, cores: 16, memory: 65536,
+		composer: &fakeComposer{result: &fakeMachine{systemID: "vm2"}},
+	}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{noNet, withNet}
+	s := newVirshService(t, c, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(noNet.composer.calls).To(Equal(1))
+	g.Expect(withNet.composer.calls).To(Equal(1))
+	g.Expect(s.scope.MaasMachine.Spec.SystemID).To(Equal(ptr.To("vm2")))
+}
+
+func TestVirshComposeWaitsWhenNoHostHasTheRequestedNetworks(t *testing.T) {
+	g := NewWithT(t)
+
+	noNet := &fakeVMHost{
+		name: "kvm1", zone: &fakeZone{id: 3, name: "zone-a"}, cores: 64, memory: 262144,
+		composer: &fakeComposer{err: errors.New("ServerError: 400 Bad Request ({\"__all__\": [\"MAAS DHCP must be enabled on at least one VLAN attached to the specified interfaces.\"]})")},
+	}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{noNet}
+	s := newVirshService(t, c, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	var noHost *virsh.NoEligibleHostError
+	g.Expect(errors.As(err, &noHost)).To(BeTrue(), "got %v", err)
 }

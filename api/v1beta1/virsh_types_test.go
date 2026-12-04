@@ -232,6 +232,7 @@ func TestMaasClusterVirshNetworkInterfacesRoundTrip(t *testing.T) {
 	nics := []VirshNetworkInterface{
 		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
 		{Name: "eth1", Fabric: "fabric-a", VLAN: "809", SubnetCIDR: "198.51.100.0/28"},
+		{Name: "eth2", SubnetCIDR: "2001:db8:10::/64"},
 	}
 	cluster := &MaasCluster{
 		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "MaasCluster"},
@@ -248,7 +249,7 @@ func TestMaasClusterVirshNetworkInterfacesRoundTrip(t *testing.T) {
 
 	got := &MaasCluster{}
 	getCreated(t, ctx, client.ObjectKeyFromObject(cluster), got)
-	if got.Spec.Virsh == nil || len(got.Spec.Virsh.NetworkInterfaces) != 2 || got.Spec.Virsh.NetworkInterfaces[1] != nics[1] {
+	if got.Spec.Virsh == nil || len(got.Spec.Virsh.NetworkInterfaces) != 3 || got.Spec.Virsh.NetworkInterfaces[1] != nics[1] || got.Spec.Virsh.NetworkInterfaces[2] != nics[2] {
 		t.Fatalf("spec.virshConfig.networkInterfaces = %+v, want %+v (order is the attach order)", got.Spec.Virsh, nics)
 	}
 }

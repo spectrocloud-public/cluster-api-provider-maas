@@ -434,7 +434,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	// if there used to be a m
 	if m == nil || !(m.State == infrav1beta1.MachineStateDeployed || m.State == infrav1beta1.MachineStateDeploying) {
 		// Avoid a flickering condition between Started and Failed if there's a persistent failure with createInstance
-		if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.MachineDeployFailedReason {
+		if !keepsDeployReason(conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition)) {
 			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployStartedReason})
 			if patchErr := machineScope.PatchObject(); patchErr != nil {
 				machineScope.Error(patchErr, "failed to patch conditions")
@@ -596,6 +596,12 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 func isWaitingForVirshHost(err error) bool {
 	var noHost *virsh.NoEligibleHostError
 	return errors.As(err, &noHost)
+}
+
+// keepsDeployReason reports a MachineDeployed reason that must not be reset to Started before
+// each deploy attempt: resetting it makes every reconcile write the condition twice.
+func keepsDeployReason(reason string) bool {
+	return reason == infrav1beta1.MachineDeployFailedReason || reason == infrav1beta1.VirshVMNotProgressingReason
 }
 
 // isVirshVMNotProgressing reports a composed virsh VM that MAAS will not commission.

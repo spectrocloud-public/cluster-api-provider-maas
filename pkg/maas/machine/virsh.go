@@ -220,17 +220,9 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 			return nil, err
 		}
 	}
-	host, err := virsh.SelectHost(hosts, opts)
+	candidates, err := virsh.SelectHosts(hosts, opts)
 	if err != nil {
-		// A condition rather than a hard failure: usually every hypervisor is momentarily
-		// full, which resolves without intervention.
-		conditions.Set(mm, metav1.Condition{
-			Type:    infrav1beta1.MachineDeployedCondition,
-			Status:  metav1.ConditionFalse,
-			Reason:  infrav1beta1.MachineDeployingReason,
-			Message: fmt.Sprintf("waiting for a virsh VM host: %v", err),
-		})
-		return nil, err
+		return nil, s.waitForVirshHost(err)
 	}
 
 	req := virsh.ComposeRequest{
@@ -242,12 +234,21 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		Interfaces:  opts.NetworkInterfaces,
 	}
 
-	s.scope.Info("Composing virsh VM",
-		"host", host.Name(), "host-id", host.SystemID(), "hostname", vmName,
-		"cores", req.Cores, "memoryMB", req.MemoryMB, "diskGB", req.DiskGB)
+	var lastNetErr error
+	for _, host := range candidates {
+		s.scope.Info("Composing virsh VM",
+			"host", host.Name(), "host-id", host.SystemID(), "hostname", vmName,
+			"cores", req.Cores, "memoryMB", req.MemoryMB, "diskGB", req.DiskGB)
 
-	composed, err := virsh.Compose(ctx, host, req)
-	if err != nil {
+		composed, err := virsh.Compose(ctx, host, req)
+		if err == nil {
+			return s.recordComposedVM(ctx, composed, zoneName(host))
+		}
+		var netErr *virsh.HostNetworksError
+		if errors.As(err, &netErr) {
+			lastNetErr = err
+			continue
+		}
 		// A racing reconcile composed it first. Adopt: the VM is real, and failing strands it.
 		var taken *virsh.HostnameTakenError
 		if errors.As(err, &taken) {
@@ -262,7 +263,22 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		return nil, err
 	}
 
-	return s.recordComposedVM(ctx, composed, zoneName(host))
+	return nil, s.waitForVirshHost(&virsh.NoEligibleHostError{
+		Considered: len(candidates),
+		Reason:     fmt.Sprintf("no eligible host has the requested networks: %v", lastNetErr),
+	})
+}
+
+// waitForVirshHost records that the machine is waiting for a suitable host. A condition rather
+// than a hard failure: usually every hypervisor is momentarily full, which resolves itself.
+func (s *Service) waitForVirshHost(err error) error {
+	conditions.Set(s.scope.MaasMachine, metav1.Condition{
+		Type:    infrav1beta1.MachineDeployedCondition,
+		Status:  metav1.ConditionFalse,
+		Reason:  infrav1beta1.MachineDeployingReason,
+		Message: fmt.Sprintf("waiting for a virsh VM host: %v", err),
+	})
+	return err
 }
 
 func zoneName(h maasclient.VMHost) string {

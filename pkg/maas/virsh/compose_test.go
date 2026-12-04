@@ -249,3 +249,20 @@ func TestComposeRejectsInterfacesMAASWouldMisparse(t *testing.T) {
 		})
 	}
 }
+
+// MAAS splits the constraint only on ; and , (and the first : and =), so IPv6 is valid.
+func TestComposeAcceptsIPv6SubnetCIDR(t *testing.T) {
+	c := &recordingComposer{}
+	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+
+	_, err := Compose(context.Background(), host, ComposeRequest{
+		Hostname: "vm-a", Cores: 1, MemoryMB: 1024,
+		Interfaces: []NetworkInterface{{Name: "eth0", SubnetCIDR: "2001:db8:10::/64"}},
+	})
+	if err != nil {
+		t.Fatalf("Compose() error = %v", err)
+	}
+	if got, want := c.gotParams.Values().Get("interfaces"), "eth0:subnet_cidr=2001:db8:10::/64"; got != want {
+		t.Fatalf("interfaces = %q, want %q", got, want)
+	}
+}

@@ -92,7 +92,7 @@ type VirshConfig struct {
 }
 
 // VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
-// interfaces. Values cannot contain , ; : or = because MAAS splits its constraint string on them.
+// interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
 // +kubebuilder:validation:XValidation:rule="has(self.subnetCIDR) || has(self.vlan)",message="one of subnetCIDR or vlan is required"
 type VirshNetworkInterface struct {
 	// Name is the NIC name inside the VM. Longer than 15 characters, MAAS hashes it.
@@ -100,17 +100,17 @@ type VirshNetworkInterface struct {
 	Name string `json:"name"`
 
 	// SubnetCIDR attaches the NIC to the host network that has an address in this subnet.
-	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
 	// +optional
 	SubnetCIDR string `json:"subnetCIDR,omitempty"`
 
 	// VLAN attaches the NIC to the host network on this VLAN.
-	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
 	// +optional
 	VLAN string `json:"vlan,omitempty"`
 
 	// Fabric narrows the match to this MAAS fabric.
-	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
 	// +optional
 	Fabric string `json:"fabric,omitempty"`
 }

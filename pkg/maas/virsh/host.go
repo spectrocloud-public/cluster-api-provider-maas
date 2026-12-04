@@ -112,6 +112,15 @@ func headroom(h maasclient.VMHost, cores, memoryMB int) float64 {
 // SelectHost picks the virsh host with the most headroom that satisfies every constraint.
 // Ties break on name: equal hosts must not make consecutive reconciles oscillate.
 func SelectHost(hosts []maasclient.VMHost, opts SelectOptions) (maasclient.VMHost, error) {
+	eligible, err := SelectHosts(hosts, opts)
+	if err != nil {
+		return nil, err
+	}
+	return eligible[0], nil
+}
+
+// SelectHosts returns every eligible host, best first, in the order SelectHost prefers them.
+func SelectHosts(hosts []maasclient.VMHost, opts SelectOptions) ([]maasclient.VMHost, error) {
 	considered := len(hosts)
 	if considered == 0 {
 		return nil, &NoEligibleHostError{Considered: 0, Reason: "MAAS returned no VM hosts at all"}
@@ -175,7 +184,7 @@ func SelectHost(hosts []maasclient.VMHost, opts SelectOptions) (maasclient.VMHos
 		return eligible[i].Name() < eligible[j].Name()
 	})
 
-	return eligible[0], nil
+	return eligible, nil
 }
 
 func zoneName(h maasclient.VMHost) string {

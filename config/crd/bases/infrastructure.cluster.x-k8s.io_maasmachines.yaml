@@ -149,11 +149,11 @@ spec:
                     items:
                       description: |-
                         VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
-                        interfaces. Values cannot contain , ; : or = because MAAS splits its constraint string on them.
+                        interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
                       properties:
                         fabric:
                           description: Fabric narrows the match to this MAAS fabric.
-                          pattern: ^[^,;:=]+$
+                          pattern: ^[^,;]+$
                           type: string
                         name:
                           description: Name is the NIC name inside the VM. Longer
@@ -163,12 +163,12 @@ spec:
                         subnetCIDR:
                           description: SubnetCIDR attaches the NIC to the host network
                             that has an address in this subnet.
-                          pattern: ^[^,;:=]+$
+                          pattern: ^[^,;]+$
                           type: string
                         vlan:
                           description: VLAN attaches the NIC to the host network on
                             this VLAN.
-                          pattern: ^[^,;:=]+$
+                          pattern: ^[^,;]+$
                           type: string
                       required:
                       - name

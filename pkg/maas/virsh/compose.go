@@ -3,6 +3,7 @@ package virsh
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/pkg/errors"
@@ -47,6 +48,26 @@ func (e *HostnameTakenError) Error() string {
 }
 
 func (e *HostnameTakenError) Unwrap() error { return e.Cause }
+
+// HostNetworksError signals that the selected host has none of the requested networks, or no
+// DHCP on them. MAAS matches the interfaces constraint only against that host, so another
+// host may still fit.
+type HostNetworksError struct {
+	Host  string
+	Cause error
+}
+
+func (e *HostNetworksError) Error() string {
+	return fmt.Sprintf("host %q lacks the requested networks: %v", e.Host, e.Cause)
+}
+
+func (e *HostNetworksError) Unwrap() error { return e.Cause }
+
+func isHostNetworksMismatch(err error) bool {
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "does not match the specified networks") ||
+		strings.Contains(s, "dhcp must be enabled on at least one vlan")
+}
 
 // isHostnameTaken recognises MAAS's duplicate-hostname rejection, which arrives as a 400 with
 // a validation message rather than a typed error. Both words must match: misreading an
@@ -111,6 +132,9 @@ func Compose(ctx context.Context, host maasclient.VMHost, req ComposeRequest) (m
 		if isHostnameTaken(err) {
 			return nil, &HostnameTakenError{Hostname: req.Hostname, Cause: err}
 		}
+		if isHostNetworksMismatch(err) {
+			return nil, &HostNetworksError{Host: host.Name(), Cause: err}
+		}
 		return nil, errors.Wrapf(err, "virsh: compose on host %q failed", host.Name())
 	}
 	return m, nil
@@ -150,14 +174,17 @@ func DefaultPoolName(ctx context.Context, client maasclient.ClientSetInterface) 
 	return "", nil
 }
 
+// interfaceLabel is MAAS's label rule for the interfaces constraint.
+var interfaceLabel = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
 // renderInterfaces builds MAAS's labeled interfaces constraint, "eth0:subnet_cidr=...;eth1:...".
-// MAAS splits it on ; : , and =, so a value containing one would silently become a different
-// constraint; those are rejected here instead.
+// MAAS splits it on ; and , (and only the first : and =), so a value containing ; or , would
+// silently become a different constraint; those are rejected here instead.
 func renderInterfaces(nics []NetworkInterface) (string, error) {
 	parts := make([]string, 0, len(nics))
 	for _, n := range nics {
-		if n.Name == "" {
-			return "", errors.New("virsh: network interface needs a name")
+		if !interfaceLabel.MatchString(n.Name) {
+			return "", errors.Errorf("virsh: network interface name %q is not a valid MAAS label", n.Name)
 		}
 		if n.SubnetCIDR == "" && n.VLAN == "" {
 			return "", errors.Errorf("virsh: network interface %q needs a subnetCIDR or vlan", n.Name)
@@ -170,8 +197,8 @@ func renderInterfaces(nics []NetworkInterface) (string, error) {
 				kv = append(kv, f.key+"="+f.val)
 			}
 		}
-		for _, v := range append([]string{n.Name}, n.Fabric, n.VLAN, n.SubnetCIDR) {
-			if strings.ContainsAny(v, ",;:=") {
+		for _, v := range []string{n.Fabric, n.VLAN, n.SubnetCIDR} {
+			if strings.ContainsAny(v, ",;") {
 				return "", errors.Errorf("virsh: network interface %q: %q cannot be used in a MAAS interfaces constraint", n.Name, v)
 			}
 		}
