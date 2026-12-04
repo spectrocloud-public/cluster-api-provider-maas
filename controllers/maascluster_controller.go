@@ -159,6 +159,10 @@ func (r *MaasClusterReconciler) reconcileDelete(ctx context.Context, clusterScop
 }
 
 func (r *MaasClusterReconciler) reconcileDNSAttachments(clusterScope *scope.ClusterScope, dnssvc *dns.Service) error {
+	if clusterScope.IsCustomEndpoint() {
+		return nil
+	}
+
 	machines, err := clusterScope.GetClusterMaasMachines()
 	if err != nil {
 		return errors.Wrapf(err, "Unable to list all maas machines")
@@ -286,7 +290,9 @@ func (r *MaasClusterReconciler) reconcileNormal(_ context.Context, clusterScope 
 	clusterScope.ReconcileMaasClusterWhenAPIServerIsOnline()
 	if k, _ := clusterScope.IsAPIServerOnline(); !k {
 		conditions.Set(maasCluster, metav1.Condition{Type: infrav1beta1.APIServerAvailableCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.APIServerNotReadyReason})
-		return ctrl.Result{}, nil
+		// Once the control plane is initialized no poller re-triggers this reconcile, and a
+		// restarted controller's cluster cache is not connected yet.
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	conditions.Set(maasCluster, metav1.Condition{Type: infrav1beta1.APIServerAvailableCondition, Status: metav1.ConditionTrue, Reason: infrav1beta1.APIServerAvailableReason})

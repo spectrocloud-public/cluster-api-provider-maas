@@ -136,6 +136,68 @@ spec:
                         items:
                           type: string
                         type: array
+                      virsh:
+                        description: |-
+                          Virsh requests that this machine be composed as a VM on a MAAS-registered virsh
+                          (libvirt/KVM) host rather than allocated from bare metal. When nil or disabled, this
+                          machine is allocated from bare metal as usual.
+                        properties:
+                          enabled:
+                            default: false
+                            description: Enabled specifies whether this machine is
+                              composed as a virsh VM.
+                            type: boolean
+                          hostTags:
+                            description: |-
+                              HostTags further restricts which virsh hosts may run this machine, on top of the
+                              cluster-level hostTags. All listed tags must be present on the host.
+                            items:
+                              type: string
+                            type: array
+                          networkInterfaces:
+                            description: |-
+                              NetworkInterfaces replaces the cluster-level networkInterfaces for this machine as a
+                              whole; the two lists are not merged.
+                            items:
+                              description: |-
+                                VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
+                                interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
+                              properties:
+                                fabric:
+                                  description: Fabric narrows the match to this MAAS
+                                    fabric.
+                                  pattern: ^[^,;]+$
+                                  type: string
+                                name:
+                                  description: Name is the NIC name inside the VM.
+                                    Longer than 15 characters, MAAS hashes it.
+                                  pattern: ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$
+                                  type: string
+                                subnetCIDR:
+                                  description: SubnetCIDR attaches the NIC to the
+                                    host network that has an address in this subnet.
+                                  pattern: ^[^,;]+$
+                                  type: string
+                                vlan:
+                                  description: VLAN attaches the NIC to the host network
+                                    on this VLAN.
+                                  pattern: ^[^,;]+$
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                              x-kubernetes-validations:
+                              - message: one of subnetCIDR or vlan is required
+                                rule: has(self.subnetCIDR) || has(self.vlan)
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          storagePool:
+                            description: StoragePool overrides the cluster-level libvirt
+                              storage pool for this machine's disk.
+                            type: string
+                        type: object
                     required:
                     - image
                     - minCPU
