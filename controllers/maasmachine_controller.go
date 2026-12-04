@@ -456,6 +456,13 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 				machineScope.Info("No eligible virsh VM host yet; requeueing", "reason", err.Error())
 				return ctrl.Result{RequeueAfter: time.Minute}, nil
 			}
+			if isVirshVMNotProgressing(err) {
+				// Terminal for this VM; a MachineHealthCheck replaces the Machine. Still re-check
+				// occasionally in case someone commissions it by hand.
+				machineScope.Error(err, "composed virsh VM is not progressing")
+				conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.VirshVMNotProgressingReason, Message: err.Error()})
+				return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+			}
 			machineScope.Error(err, "unable to create m")
 			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
 			return ctrl.Result{}, err
@@ -589,6 +596,12 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 func isWaitingForVirshHost(err error) bool {
 	var noHost *virsh.NoEligibleHostError
 	return errors.As(err, &noHost)
+}
+
+// isVirshVMNotProgressing reports a composed virsh VM that MAAS will not commission.
+func isVirshVMNotProgressing(err error) bool {
+	var stuck *maasmachine.VMNotProgressingError
+	return errors.As(err, &stuck)
 }
 
 func isConfirmedPoweredOff(powerState string) bool {

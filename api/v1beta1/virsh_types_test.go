@@ -225,3 +225,60 @@ func TestMaasClusterVirshJSONName(t *testing.T) {
 		t.Errorf("MaasCluster spec serialises virsh as %s, want key virshConfig to match lxdConfig", b)
 	}
 }
+
+func TestMaasClusterVirshNetworkInterfacesRoundTrip(t *testing.T) {
+	ctx := context.Background()
+
+	nics := []VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+		{Name: "eth1", Fabric: "fabric-a", VLAN: "809", SubnetCIDR: "198.51.100.0/28"},
+	}
+	cluster := &MaasCluster{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "MaasCluster"},
+		ObjectMeta: metav1.ObjectMeta{Name: "virsh-nics", Namespace: "default"},
+		Spec: MaasClusterSpec{
+			DNSDomain: "maas.sc",
+			Virsh:     &VirshConfig{Enabled: ptr.To(true), NetworkInterfaces: nics},
+		},
+	}
+	if err := testEnv.Create(ctx, cluster); err != nil {
+		t.Fatalf("create with spec.virshConfig.networkInterfaces rejected: %v", err)
+	}
+	t.Cleanup(func() { _ = testEnv.Delete(ctx, cluster) })
+
+	got := &MaasCluster{}
+	getCreated(t, ctx, client.ObjectKeyFromObject(cluster), got)
+	if got.Spec.Virsh == nil || len(got.Spec.Virsh.NetworkInterfaces) != 2 || got.Spec.Virsh.NetworkInterfaces[1] != nics[1] {
+		t.Fatalf("spec.virshConfig.networkInterfaces = %+v, want %+v (order is the attach order)", got.Spec.Virsh, nics)
+	}
+}
+
+func TestVirshNetworkInterfaceValidation(t *testing.T) {
+	ctx := context.Background()
+
+	for name, nic := range map[string]VirshNetworkInterface{
+		"neither subnetCIDR nor vlan": {Name: "eth0", Fabric: "fabric-a"},
+		"name MAAS would hash":        {Name: "eth0-much-too-long", SubnetCIDR: "10.0.0.0/8"},
+		"separator in a value":        {Name: "eth0", SubnetCIDR: "10.0.0.0/8;eth1:vlan=1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &MaasMachine{
+				TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "MaasMachine"},
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "virsh-nic-", Namespace: "default"},
+				Spec: MaasMachineSpec{
+					Image:  "ubuntu",
+					Virsh:  &MachineVirshConfig{Enabled: ptr.To(true), NetworkInterfaces: []VirshNetworkInterface{nic}},
+					MinCPU: ptr.To(1), MinMemoryInMB: ptr.To(1024),
+				},
+			}
+			err := testEnv.Create(ctx, m)
+			if err == nil {
+				_ = testEnv.Delete(ctx, m)
+				t.Fatalf("apiserver accepted an invalid network interface %+v", nic)
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("want an Invalid error, got %v", err)
+			}
+		})
+	}
+}

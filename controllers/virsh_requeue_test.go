@@ -22,3 +22,15 @@ func TestIsWaitingForVirshHost(t *testing.T) {
 	g.Expect(isWaitingForVirshHost(maasmachine.ErrVMComposing)).To(BeFalse())
 	g.Expect(isWaitingForVirshHost(errors.New("compose failed"))).To(BeFalse())
 }
+
+func TestIsVirshVMNotProgressing(t *testing.T) {
+	g := NewWithT(t)
+
+	stuck := errors.Wrapf(
+		&maasmachine.VMNotProgressingError{SystemID: "vm1", State: "New"},
+		"failed to deploy MaasMachine instance")
+
+	g.Expect(isVirshVMNotProgressing(stuck)).To(BeTrue())
+	g.Expect(isVirshVMNotProgressing(maasmachine.ErrVMComposing)).To(BeFalse())
+	g.Expect(isVirshVMNotProgressing(errors.New("deploy failed"))).To(BeFalse())
+}

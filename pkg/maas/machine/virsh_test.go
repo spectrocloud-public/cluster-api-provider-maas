@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/gomega"
@@ -480,7 +481,7 @@ func TestVirshDeployWaitsForCommissioning(t *testing.T) {
 	}
 }
 
-func TestVirshDeployRejectsFailedCommissioning(t *testing.T) {
+func TestVirshDeployGivesUpOnFailedCommissioning(t *testing.T) {
 	g := NewWithT(t)
 
 	vm := &fakeMachine{systemID: "vm1", powerType: "virsh", state: "Failed commissioning", zone: &fakeZone{name: "zone-a"}}
@@ -490,7 +491,8 @@ func TestVirshDeployRejectsFailedCommissioning(t *testing.T) {
 	own(s, vm)
 
 	_, err := s.DeployMachine("userdata")
-	g.Expect(err).To(MatchError(ContainSubstring("not ready to deploy")))
+	var stuck *VMNotProgressingError
+	g.Expect(errors.As(err, &stuck)).To(BeTrue(), "got %v", err)
 	g.Expect(vm.deployer).To(BeNil())
 }
 
@@ -721,4 +723,134 @@ func TestVirshTeardownWithoutAnnotationUsesTheGeneratedName(t *testing.T) {
 
 	g.Expect(s.ReleaseMachine("vm1")).To(Succeed())
 	g.Expect(vm.deleted).To(BeTrue())
+}
+
+func TestVirshDeployGivesUpOnFailedTesting(t *testing.T) {
+	g := NewWithT(t)
+
+	vm := &fakeMachine{systemID: "vm1", powerType: "virsh", state: "Failed testing", zone: &fakeZone{name: "zone-a"}}
+	s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+	})
+	own(s, vm)
+
+	_, err := s.DeployMachine("userdata")
+	var stuck *VMNotProgressingError
+	g.Expect(errors.As(err, &stuck)).To(BeTrue(), "got %v", err)
+}
+
+func stubNow(t *testing.T, at time.Time) {
+	t.Helper()
+	prev := now
+	now = func() time.Time { return at }
+	t.Cleanup(func() { now = prev })
+}
+
+func newComposingHost(result *fakeMachine) *fakeVMHost {
+	return &fakeVMHost{
+		name: "kvm1", zone: &fakeZone{id: 3, name: "zone-a"}, pool: &fakePool{id: 1, name: "pool-a"},
+		cores: 32, memory: 65536, composer: &fakeComposer{result: result},
+	}
+}
+
+func TestVirshComposeSendsClusterNetworkInterfaces(t *testing.T) {
+	g := NewWithT(t)
+
+	host := newComposingHost(&fakeMachine{systemID: "vm1"})
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+		{Name: "eth1", SubnetCIDR: "198.51.100.0/28"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(host.composer.params.Values().Get("interfaces")).To(Equal("eth0:subnet_cidr=192.0.2.0/24;eth1:subnet_cidr=198.51.100.0/28"))
+}
+
+func TestVirshMachineNetworkInterfacesReplaceTheClusterList(t *testing.T) {
+	g := NewWithT(t)
+
+	host := newComposingHost(&fakeMachine{systemID: "vm1"})
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{{Name: "eth0", VLAN: "900"}}
+	})
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(host.composer.params.Values().Get("interfaces")).To(Equal("eth0:vlan=900"))
+}
+
+func TestVirshComposeRecordsWhenTheVMWasComposed(t *testing.T) {
+	g := NewWithT(t)
+	at := time.Date(2026, 12, 4, 13, 15, 6, 0, time.UTC)
+	stubNow(t, at)
+
+	host := newComposingHost(&fakeMachine{systemID: "vm1"})
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, nil)
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(s.scope.MaasMachine.Annotations).To(HaveKeyWithValue(vmComposedAtAnnotation, at.Format(time.RFC3339)))
+}
+
+// MAAS moves a composed VM to Commissioning within seconds and never times out New, so a VM
+// still New well after compose was aborted and would otherwise be waited on forever.
+func TestVirshDeployGivesUpOnAVMStuckInNew(t *testing.T) {
+	composedAt := time.Date(2026, 12, 4, 13, 15, 6, 0, time.UTC)
+
+	for name, tc := range map[string]struct {
+		elapsed time.Duration
+		stuck   bool
+	}{
+		"within the grace period": {elapsed: virshNewGrace - time.Second, stuck: false},
+		"past the grace period":   {elapsed: virshNewGrace + time.Second, stuck: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			stubNow(t, composedAt.Add(tc.elapsed))
+
+			vm := &fakeMachine{systemID: "vm1", powerType: "virsh", hostname: "vm-worker-0-abcde", state: "New", zone: &fakeZone{name: "zone-a"}}
+			s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+				mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+				mm.Annotations = map[string]string{vmComposedAtAnnotation: composedAt.Format(time.RFC3339)}
+			})
+			own(s, vm)
+
+			_, err := s.DeployMachine("userdata")
+			var stuck *VMNotProgressingError
+			g.Expect(errors.As(err, &stuck)).To(Equal(tc.stuck), "got %v", err)
+			if !tc.stuck {
+				g.Expect(err).To(MatchError(ErrVMComposing))
+			}
+			g.Expect(vm.deployer).To(BeNil())
+		})
+	}
+}
+
+// A VM recorded by an older build has no compose time; the grace period starts now instead of
+// failing it on the spot.
+func TestVirshDeployStartsTheClockForAVMWithoutComposeTime(t *testing.T) {
+	g := NewWithT(t)
+	at := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	stubNow(t, at)
+
+	vm := &fakeMachine{systemID: "vm1", powerType: "virsh", hostname: "vm-worker-0-abcde", state: "New", zone: &fakeZone{name: "zone-a"}}
+	s := newVirshService(t, newFakeClientSet(vm), func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+	})
+	own(s, vm)
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(s.scope.MaasMachine.Annotations).To(HaveKeyWithValue(vmComposedAtAnnotation, at.Format(time.RFC3339)))
 }

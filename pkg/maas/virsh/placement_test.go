@@ -85,3 +85,15 @@ func TestStorageResolution(t *testing.T) {
 		t.Fatalf("StoragePool = %q, want the machine override %q", got.StoragePool, "fast")
 	}
 }
+
+func TestNetworkInterfacesFromClusterUnlessMachineSetsThem(t *testing.T) {
+	cluster := []NetworkInterface{{Name: "eth0", SubnetCIDR: "192.0.2.0/24"}, {Name: "eth1", SubnetCIDR: "198.51.100.0/28"}}
+	machine := []NetworkInterface{{Name: "eth0", VLAN: "900"}}
+
+	if got := MergeSelectOptions(ClusterDefaults{NetworkInterfaces: cluster}, Placement{}).NetworkInterfaces; !reflect.DeepEqual(got, cluster) {
+		t.Fatalf("NetworkInterfaces = %v, want the cluster list %v", got, cluster)
+	}
+	if got := MergeSelectOptions(ClusterDefaults{NetworkInterfaces: cluster}, Placement{NetworkInterfaces: machine}).NetworkInterfaces; !reflect.DeepEqual(got, machine) {
+		t.Fatalf("NetworkInterfaces = %v, want the machine list %v replacing the cluster one", got, machine)
+	}
+}

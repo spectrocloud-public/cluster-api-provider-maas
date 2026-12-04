@@ -194,3 +194,58 @@ func TestComposeRejectsMissingInputs(t *testing.T) {
 		t.Fatalf("invalid requests must not reach MAAS, but composer was called %d times", c.calls)
 	}
 }
+
+func TestComposeSendsNetworkInterfacesInOrder(t *testing.T) {
+	c := &recordingComposer{}
+	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+
+	_, err := Compose(context.Background(), host, ComposeRequest{
+		Hostname: "vm-poc-01-abcde", Cores: 4, MemoryMB: 16384,
+		Interfaces: []NetworkInterface{
+			{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
+			{Name: "eth1", Fabric: "fabric-a", VLAN: "809", SubnetCIDR: "198.51.100.0/28"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compose() error = %v", err)
+	}
+	want := "eth0:subnet_cidr=192.0.2.0/24;eth1:fabric=fabric-a,vlan=809,subnet_cidr=198.51.100.0/28"
+	if got := c.gotParams.Values().Get("interfaces"); got != want {
+		t.Fatalf("interfaces = %q, want %q", got, want)
+	}
+}
+
+func TestComposeOmitsInterfacesWhenNoneRequested(t *testing.T) {
+	c := &recordingComposer{}
+	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+
+	if _, err := Compose(context.Background(), host, ComposeRequest{Hostname: "vm-a", Cores: 1, MemoryMB: 1024}); err != nil {
+		t.Fatalf("Compose() error = %v", err)
+	}
+	if _, present := c.gotParams.Values()["interfaces"]; present {
+		t.Fatal("no interfaces were requested, so MAAS must be left to choose the NIC")
+	}
+}
+
+func TestComposeRejectsInterfacesMAASWouldMisparse(t *testing.T) {
+	for name, nic := range map[string]NetworkInterface{
+		"no subnet or vlan":    {Name: "eth0", Fabric: "fabric-a"},
+		"separator in a value": {Name: "eth0", SubnetCIDR: "10.0.0.0/8;eth9:vlan=1"},
+		"separator in a name":  {Name: "eth0:x", SubnetCIDR: "10.0.0.0/8"},
+		"empty name":           {SubnetCIDR: "10.0.0.0/8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &recordingComposer{}
+			host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+			_, err := Compose(context.Background(), host, ComposeRequest{
+				Hostname: "vm-a", Cores: 1, MemoryMB: 1024, Interfaces: []NetworkInterface{nic},
+			})
+			if err == nil {
+				t.Fatal("Compose() accepted an interface MAAS would misparse")
+			}
+			if c.calls != 0 {
+				t.Fatal("nothing must be composed when the request is invalid")
+			}
+		})
+	}
+}

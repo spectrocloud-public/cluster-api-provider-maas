@@ -18,6 +18,17 @@ type ComposeRequest struct {
 	DiskGB   int
 	// StoragePool is the libvirt storage pool for the disk; empty uses the host default.
 	StoragePool string
+	// Interfaces are the VM's NICs in attach order; the first is the PXE NIC. Empty lets MAAS
+	// choose a single NIC.
+	Interfaces []NetworkInterface
+}
+
+// NetworkInterface is one VM NIC, matched by MAAS against the VM host's interfaces.
+type NetworkInterface struct {
+	Name       string
+	SubnetCIDR string
+	VLAN       string
+	Fabric     string
 }
 
 // HostnameTakenError signals that MAAS already has a machine with the requested hostname.
@@ -80,6 +91,14 @@ func Compose(ctx context.Context, host maasclient.VMHost, req ComposeRequest) (m
 		}
 	}
 
+	if len(req.Interfaces) > 0 {
+		ifaces, err := renderInterfaces(req.Interfaces)
+		if err != nil {
+			return nil, err
+		}
+		params.Set("interfaces", ifaces)
+	}
+
 	if z := host.Zone(); z != nil {
 		params.Set("zone", fmt.Sprintf("%d", z.ID()))
 	}
@@ -129,4 +148,34 @@ func DefaultPoolName(ctx context.Context, client maasclient.ClientSetInterface) 
 		}
 	}
 	return "", nil
+}
+
+// renderInterfaces builds MAAS's labeled interfaces constraint, "eth0:subnet_cidr=...;eth1:...".
+// MAAS splits it on ; : , and =, so a value containing one would silently become a different
+// constraint; those are rejected here instead.
+func renderInterfaces(nics []NetworkInterface) (string, error) {
+	parts := make([]string, 0, len(nics))
+	for _, n := range nics {
+		if n.Name == "" {
+			return "", errors.New("virsh: network interface needs a name")
+		}
+		if n.SubnetCIDR == "" && n.VLAN == "" {
+			return "", errors.Errorf("virsh: network interface %q needs a subnetCIDR or vlan", n.Name)
+		}
+		var kv []string
+		for _, f := range []struct{ key, val string }{
+			{"fabric", n.Fabric}, {"vlan", n.VLAN}, {"subnet_cidr", n.SubnetCIDR},
+		} {
+			if f.val != "" {
+				kv = append(kv, f.key+"="+f.val)
+			}
+		}
+		for _, v := range append([]string{n.Name}, n.Fabric, n.VLAN, n.SubnetCIDR) {
+			if strings.ContainsAny(v, ",;:=") {
+				return "", errors.Errorf("virsh: network interface %q: %q cannot be used in a MAAS interfaces constraint", n.Name, v)
+			}
+		}
+		parts = append(parts, n.Name+":"+strings.Join(kv, ","))
+	}
+	return strings.Join(parts, ";"), nil
 }

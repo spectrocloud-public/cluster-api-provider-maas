@@ -130,6 +130,45 @@ spec:
                     items:
                       type: string
                     type: array
+                  networkInterfaces:
+                    description: |-
+                      NetworkInterfaces are the NICs to compose each VM with, in order. MAAS attaches them in
+                      list order and the first is the PXE NIC, so it must be on a network MAAS serves DHCP on.
+                      Empty lets MAAS pick a single NIC itself.
+                    items:
+                      description: |-
+                        VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
+                        interfaces. Values cannot contain , ; : or = because MAAS splits its constraint string on them.
+                      properties:
+                        fabric:
+                          description: Fabric narrows the match to this MAAS fabric.
+                          pattern: ^[^,;:=]+$
+                          type: string
+                        name:
+                          description: Name is the NIC name inside the VM. Longer
+                            than 15 characters, MAAS hashes it.
+                          pattern: ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$
+                          type: string
+                        subnetCIDR:
+                          description: SubnetCIDR attaches the NIC to the host network
+                            that has an address in this subnet.
+                          pattern: ^[^,;:=]+$
+                          type: string
+                        vlan:
+                          description: VLAN attaches the NIC to the host network on
+                            this VLAN.
+                          pattern: ^[^,;:=]+$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: one of subnetCIDR or vlan is required
+                        rule: has(self.subnetCIDR) || has(self.vlan)
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                   resourcePool:
                     description: |-
                       ResourcePool restricts host selection to virsh hosts in this MAAS resource pool.

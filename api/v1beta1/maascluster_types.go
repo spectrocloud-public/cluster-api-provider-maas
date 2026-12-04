@@ -81,6 +81,38 @@ type VirshConfig struct {
 	// pick the host's default pool.
 	// +optional
 	StoragePool string `json:"storagePool,omitempty"`
+
+	// NetworkInterfaces are the NICs to compose each VM with, in order. MAAS attaches them in
+	// list order and the first is the PXE NIC, so it must be on a network MAAS serves DHCP on.
+	// Empty lets MAAS pick a single NIC itself.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	NetworkInterfaces []VirshNetworkInterface `json:"networkInterfaces,omitempty"`
+}
+
+// VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
+// interfaces. Values cannot contain , ; : or = because MAAS splits its constraint string on them.
+// +kubebuilder:validation:XValidation:rule="has(self.subnetCIDR) || has(self.vlan)",message="one of subnetCIDR or vlan is required"
+type VirshNetworkInterface struct {
+	// Name is the NIC name inside the VM. Longer than 15 characters, MAAS hashes it.
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`
+	Name string `json:"name"`
+
+	// SubnetCIDR attaches the NIC to the host network that has an address in this subnet.
+	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +optional
+	SubnetCIDR string `json:"subnetCIDR,omitempty"`
+
+	// VLAN attaches the NIC to the host network on this VLAN.
+	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +optional
+	VLAN string `json:"vlan,omitempty"`
+
+	// Fabric narrows the match to this MAAS fabric.
+	// +kubebuilder:validation:Pattern=`^[^,;:=]+$`
+	// +optional
+	Fabric string `json:"fabric,omitempty"`
 }
 
 // LXDConfig contains the configuration for LXD hosts

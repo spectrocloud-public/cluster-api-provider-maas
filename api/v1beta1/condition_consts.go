@@ -61,6 +61,10 @@ const (
 
 	// MachineDeployStartedReason documents a MachineMachine controller started deploying
 	MachineDeployStartedReason = "MachineDeployStartedReason"
+
+	// VirshVMNotProgressingReason documents a composed virsh VM that MAAS will not commission,
+	// so it can never be deployed; a MachineHealthCheck is expected to replace the Machine.
+	VirshVMNotProgressingReason = "VirshVMNotProgressing"
 )
 
 const (

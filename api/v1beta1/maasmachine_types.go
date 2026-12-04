@@ -103,6 +103,13 @@ type MachineVirshConfig struct {
 	// cluster-level hostTags. All listed tags must be present on the host.
 	// +optional
 	HostTags []string `json:"hostTags,omitempty"`
+
+	// NetworkInterfaces replaces the cluster-level networkInterfaces for this machine as a
+	// whole; the two lists are not merged.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	NetworkInterfaces []VirshNetworkInterface `json:"networkInterfaces,omitempty"`
 }
 
 // MachineLXDConfig defines LXD VM creation options for a machine

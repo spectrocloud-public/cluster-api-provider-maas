@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,9 +28,31 @@ const vmNameAnnotation = "maas.spectrocloud.com/vm-name"
 const virshOwnerTagPrefix = "maas-virsh-wlc-"
 
 const (
-	vmStateCommissioning = infrav1beta1.MachineState("Commissioning")
-	vmStateTesting       = infrav1beta1.MachineState("Testing")
+	vmStateCommissioning       = infrav1beta1.MachineState("Commissioning")
+	vmStateTesting             = infrav1beta1.MachineState("Testing")
+	vmStateFailedCommissioning = infrav1beta1.MachineState("Failed commissioning")
+	vmStateFailedTesting       = infrav1beta1.MachineState("Failed testing")
 )
+
+// vmComposedAtAnnotation records when the VM was composed or adopted (RFC 3339).
+const vmComposedAtAnnotation = "maas.spectrocloud.com/vm-composed-at"
+
+// virshNewGrace bounds how long a composed VM may stay New. MAAS moves a composed VM to
+// Commissioning within seconds and never times out New itself; a VM still New after this was
+// aborted (for example its power-on failed) and will not progress.
+const virshNewGrace = 5 * time.Minute
+
+var now = time.Now
+
+// VMNotProgressingError reports a composed VM that MAAS will not take to Ready on its own.
+type VMNotProgressingError struct {
+	SystemID string
+	State    infrav1beta1.MachineState
+}
+
+func (e *VMNotProgressingError) Error() string {
+	return fmt.Sprintf("virsh: composed VM %s is stuck in %q; it will not be deployed", e.SystemID, e.State)
+}
 
 // virshVMName returns a stable MAAS hostname for this machine's VM, persisting it on first
 // use. It is the only handle on a VM that was composed but not yet recorded, so it is derived
@@ -110,9 +133,13 @@ func (s *Service) virshSelectOptions() virsh.SelectOptions {
 		defaults.ResourcePool = cfg.ResourcePool
 		defaults.HostTags = cfg.HostTags
 		defaults.StoragePool = cfg.StoragePool
+		defaults.NetworkInterfaces = toVirshNICs(cfg.NetworkInterfaces)
 	}
 
 	p := virsh.Placement{HostTags: s.scope.VirshHostTags(), StoragePool: s.scope.VirshStoragePool()}
+	if v := mm.Spec.Virsh; v != nil {
+		p.NetworkInterfaces = toVirshNICs(v.NetworkInterfaces)
+	}
 
 	if mm.Spec.FailureDomain != nil && *mm.Spec.FailureDomain != "" {
 		p.FailureDomain = *mm.Spec.FailureDomain
@@ -133,6 +160,14 @@ func (s *Service) virshSelectOptions() virsh.SelectOptions {
 	}
 
 	return virsh.MergeSelectOptions(defaults, p)
+}
+
+func toVirshNICs(in []infrav1beta1.VirshNetworkInterface) []virsh.NetworkInterface {
+	out := make([]virsh.NetworkInterface, 0, len(in))
+	for _, n := range in {
+		out = append(out, virsh.NetworkInterface{Name: n.Name, SubnetCIDR: n.SubnetCIDR, VLAN: n.VLAN, Fabric: n.Fabric})
+	}
+	return out
 }
 
 // PrepareVirshVM composes a VM on a virsh host and records its system ID; it does not deploy.
@@ -204,6 +239,7 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 		MemoryMB:    opts.MinMemoryMB,
 		DiskGB:      opts.MinDiskGB,
 		StoragePool: opts.StoragePool,
+		Interfaces:  opts.NetworkInterfaces,
 	}
 
 	s.scope.Info("Composing virsh VM",
@@ -252,6 +288,7 @@ func (s *Service) recordComposedVM(ctx context.Context, m maasclient.Machine, fa
 	if z := m.Zone(); z != nil && !hasNilValue(z) {
 		zone = z.Name()
 	}
+	s.markComposedNow()
 	s.scope.SetSystemID(m.SystemID())
 	s.scope.SetProviderID(m.SystemID(), zone)
 	if zone != "" {
@@ -263,6 +300,31 @@ func (s *Service) recordComposedVM(ctx context.Context, m maasclient.Machine, fa
 		return nil, errors.Wrapf(err, "virsh: composed VM %s but failed to record it", m.SystemID())
 	}
 	return fromSDKTypeToMachine(m), nil
+}
+
+// markComposedNow records the compose time unless one is already recorded.
+func (s *Service) markComposedNow() {
+	mm := s.scope.MaasMachine
+	if mm.Annotations[vmComposedAtAnnotation] != "" {
+		return
+	}
+	if mm.Annotations == nil {
+		mm.Annotations = map[string]string{}
+	}
+	mm.Annotations[vmComposedAtAnnotation] = now().UTC().Format(time.RFC3339)
+}
+
+// newForTooLong reports whether the VM has been New for longer than virshNewGrace. A VM
+// recorded without a compose time starts its grace period now.
+func (s *Service) newForTooLong() bool {
+	at, err := time.Parse(time.RFC3339, s.scope.MaasMachine.Annotations[vmComposedAtAnnotation])
+	if err != nil {
+		delete(s.scope.MaasMachine.Annotations, vmComposedAtAnnotation)
+		s.markComposedNow()
+		_ = s.scope.PatchObject()
+		return false
+	}
+	return now().Sub(at) > virshNewGrace
 }
 
 // createVirshVM composes on the first pass and deploys once the VM exists.
@@ -282,8 +344,15 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 		// request in the meantime.
 		switch st := infrav1beta1.MachineState(m.State()); st {
 		case infrav1beta1.MachineStateReady, infrav1beta1.MachineStateAllocated:
-		case infrav1beta1.MachineStateNew, vmStateCommissioning, vmStateTesting:
+		case infrav1beta1.MachineStateNew:
+			if s.newForTooLong() {
+				return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}
+			}
 			return nil, ErrVMComposing
+		case vmStateCommissioning, vmStateTesting:
+			return nil, ErrVMComposing
+		case vmStateFailedCommissioning, vmStateFailedTesting:
+			return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}
 		default:
 			return nil, errors.Errorf("virsh: composed VM %s is %q, not ready to deploy", m.SystemID(), st)
 		}
