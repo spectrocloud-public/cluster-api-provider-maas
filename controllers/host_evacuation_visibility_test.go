@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -157,7 +158,7 @@ func TestReportEvacuationSnapshotDeduplicatesEvents(t *testing.T) {
 	log := logr.Discard()
 
 	first := []maint.Machine{vm("vm-1", maint.TagVMControlPlane, "maas-lxd-wlc-abc")}
-	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", first)
+	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", time.Now(), "replacement", first)
 	select {
 	case event := <-events.Events:
 		if !strings.Contains(event, HostEvacuationBlockedEvent) || !strings.Contains(event, "1 VM(s) remaining") {
@@ -168,7 +169,7 @@ func TestReportEvacuationSnapshotDeduplicatesEvents(t *testing.T) {
 	}
 
 	// Same VM set and reason: no new event.
-	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", first)
+	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", time.Now(), "replacement", first)
 	select {
 	case event := <-events.Events:
 		t.Fatalf("unexpected duplicate event: %q", event)
@@ -177,14 +178,14 @@ func TestReportEvacuationSnapshotDeduplicatesEvents(t *testing.T) {
 
 	// Changed VM set: one new event.
 	second := []maint.Machine{vm("vm-1", maint.TagVMControlPlane, "maas-lxd-wlc-abc"), vm("vm-2")}
-	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", second)
+	r.reportEvacuationSnapshot(context.Background(), mm, log, "host-1", "op-1", time.Now(), "empty", second)
 	select {
 	case event := <-events.Events:
-		if !strings.Contains(event, "2 VM(s) remaining") {
-			t.Fatalf("unexpected changed-state event: %q", event)
+		if !strings.Contains(event, UnmanagedVMsBlockingEvacuationEvent) || !strings.Contains(event, "1 unmanaged VM") {
+			t.Fatalf("unexpected unmanaged-VM event: %q", event)
 		}
 	default:
-		t.Fatal("expected an event for the changed VM set")
+		t.Fatal("expected an unmanaged-VM event")
 	}
 }
 
@@ -308,15 +309,21 @@ func (s *stubInventory) ListHostVMs(string) ([]maint.Machine, error) {
 	return s.vms, nil
 }
 
+func (s *stubInventory) GetHost(string) (maint.Machine, error) {
+	return maint.Machine{SystemID: "host-1"}, nil
+}
+
 func TestCheckEvacuationGatesReturnsItsInventory(t *testing.T) {
 	hostSystemID := "host-1"
 	inventory := &stubInventory{vms: []maint.Machine{vm("vm-1")}}
-	svc := &HostMaintenanceService{inventoryService: inventory}
+	k8sClient := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+	_ = activeGateSession(t, k8sClient, nil, nil)
+	svc := &HostMaintenanceService{client: k8sClient, namespace: "default", inventoryService: inventory}
 	mm := &infrav1beta1.MaasMachine{
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: &hostSystemID},
 	}
 
-	ready, vms, err := svc.CheckEvacuationGates(context.Background(), mm, logr.Discard())
+	ready, vms, _, err := svc.CheckEvacuationGates(context.Background(), mm, logr.Discard())
 	if err != nil {
 		t.Fatalf("CheckEvacuationGates: %v", err)
 	}
