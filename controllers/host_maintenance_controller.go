@@ -63,6 +63,12 @@ type HMCMaintenanceReconciler struct {
 	// exercise the dead-host path without a MAAS server; nil uses the real client.
 	newTagService func(namespace string) (maint.TagService, error)
 
+	// DeadHostLXDProbe decides the dead-host LXD signal from a live MAAS vm-host
+	// refresh (which contacts the host's LXD API) instead of cached power states.
+	DeadHostLXDProbe bool
+	// lxdProbe is the test seam for the reachability probe; nil uses the real one.
+	lxdProbe func(ctx context.Context, namespace, systemID string) (bool, error)
+
 	// Evacuation lifecycle. Zero values fall back to DefaultHMCConfig.
 	EvacuationTimeout        time.Duration
 	UnhealthyNoScheduleAfter time.Duration
@@ -526,10 +532,25 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	if err != nil {
 		return false, true, "", time.Time{}, err
 	}
+	// The LXD side of the verdict. The default reads cached VM power states, which
+	// MAAS does not refresh while the host is unreachable. With the probe enabled,
+	// ask MAAS to contact the host's LXD API instead: a reachable API is positive
+	// evidence that the host is alive, and an unreachable one is the condition a
+	// dead verdict is for.
+	lxdDead := lxdDeadSignal(vms)
+	if r.DeadHostLXDProbe {
+		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID)
+		if perr != nil {
+			return false, true, "", time.Time{}, perr
+		}
+		lxdDead = !reachable
+		log.Info("Dead-host LXD reachability probe", "host", hostSystemID, "reachable", reachable)
+	}
+
 	// Local evidence first: if this host's VMs are visibly on/off again, the
 	// verdict is invalid regardless of what the other hosts report, and an
 	// unrelated rack-guard read failure must not preserve it.
-	if !lxdDeadSignal(vms) {
+	if !lxdDead {
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal not met"); cerr != nil {
 			return false, true, "", time.Time{}, cerr
 		}

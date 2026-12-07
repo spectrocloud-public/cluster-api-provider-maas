@@ -33,11 +33,11 @@ func (f *deadPathTags) record(dst *[]string, v string) error {
 	*dst = append(*dst, v)
 	return nil
 }
-func (f *deadPathTags) EnsureTagInInventory(name string) error   { return f.record(&f.ensured, name) }
-func (f *deadPathTags) AddTagToMachine(s, t string) error        { return f.record(&f.added, s+"/"+t) }
-func (f *deadPathTags) RemoveTagFromMachine(s, t string) error   { return f.record(&f.removed, s+"/"+t) }
-func (f *deadPathTags) AddTagToHost(s, t string) error           { return f.record(&f.added, s+"/"+t) }
-func (f *deadPathTags) RemoveTagFromHost(s, t string) error      { return f.record(&f.removed, s+"/"+t) }
+func (f *deadPathTags) EnsureTagInInventory(name string) error { return f.record(&f.ensured, name) }
+func (f *deadPathTags) AddTagToMachine(s, t string) error      { return f.record(&f.added, s+"/"+t) }
+func (f *deadPathTags) RemoveTagFromMachine(s, t string) error { return f.record(&f.removed, s+"/"+t) }
+func (f *deadPathTags) AddTagToHost(s, t string) error         { return f.record(&f.added, s+"/"+t) }
+func (f *deadPathTags) RemoveTagFromHost(s, t string) error    { return f.record(&f.removed, s+"/"+t) }
 
 type fakeInventory struct {
 	vms   map[string][]maintenance.Machine
@@ -52,7 +52,7 @@ func (f *fakeInventory) ListHostVMs(host string) ([]maintenance.Machine, error) 
 	}
 	return f.vms[host], nil
 }
-func (f *fakeInventory) ListAllVMs() ([]maintenance.Machine, error)     { return nil, nil }
+func (f *fakeInventory) ListAllVMs() ([]maintenance.Machine, error)       { return nil, nil }
 func (f *fakeInventory) ResolveSystemIDByHostname(string) (string, error) { return "", nil }
 func (f *fakeInventory) GetMachine(string) (maintenance.Machine, error) {
 	return maintenance.Machine{}, nil
@@ -300,5 +300,96 @@ func TestReleaseSessionForDeadVerdictIgnoresOtherOwner(t *testing.T) {
 	}
 	if len(tags.removed) != 0 {
 		t.Fatalf("another owner's tags must not be touched: %v", tags.removed)
+	}
+}
+
+// ---- LXD reachability probe ------------------------------------------------
+
+// With the probe enabled, an unreachable LXD API is the LXD signal even when the
+// cached VM power states still say "on" — which is exactly the case MAAS leaves
+// behind when a host stops answering.
+func TestEvaluateDeadHostProbeUnreachablePublishes(t *testing.T) {
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "on"}}, // stale cache
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+	r.DeadHostLXDProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("unreachable LXD should publish despite cached 'on': dead=%v opID=%q err=%v", dead, opID, err)
+	}
+}
+
+// A reachable LXD API is positive evidence the host is alive, so the verdict is
+// cleared even if the grace clock is running.
+func TestEvaluateDeadHostProbeReachableClears(t *testing.T) {
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{
+			HostDeadAnnotation:      "dead-op",
+			HostDeadSinceAnnotation: old,
+		}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host": {{SystemID: "vm1", PowerState: "error"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags, inv)
+	r.DeadHostLXDProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return true, nil }
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("reachable LXD must clear the verdict: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+}
+
+// A probe that cannot be evaluated (credentials, unexpected status) is unknown,
+// not evidence of death.
+func TestEvaluateDeadHostProbeErrorPends(t *testing.T) {
+	sys := "host"
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "error"}}}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags, inv)
+	r.DeadHostLXDProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) {
+		return false, errors.New("cannot read MAAS credentials")
+	}
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err == nil {
+		t.Fatal("a probe failure should surface")
+	}
+	if dead || !pending {
+		t.Fatalf("an unevaluable probe must keep the host pending: dead=%v pending=%v", dead, pending)
+	}
+}
+
+func TestPercentEncode(t *testing.T) {
+	cases := map[string]string{
+		"a b":        "a%20b",
+		"a:b/c":      "a%3Ab%2Fc",
+		"AZaz09-._~": "AZaz09-._~",
+		"op=refresh": "op%3Drefresh",
+	}
+	for in, want := range cases {
+		if got := percentEncode(in); got != want {
+			t.Errorf("percentEncode(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
