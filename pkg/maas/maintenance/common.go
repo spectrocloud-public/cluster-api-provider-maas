@@ -150,22 +150,35 @@ func machineFromClient(det maasclient.Machine) Machine {
 func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, error) {
 	ctx := context.Background()
 
-	// The API ignores the parent filter, and the client's list response already
-	// carries tags, state and parent. Filter that populated list instead of a
-	// GET per machine. S5 replaces this with the pod-filtered ListPopulated.
-	all, err := s.client.Machines().List(ctx, maasclient.ParamsBuilder())
+	// MAAS has no parent filter, but it does filter machines by pod server-side,
+	// so ask the vm-host for its machines and let MAAS scope the result. This
+	// returns only the instances on that host, with tags and power state already
+	// populated, instead of fetching every machine in the region and filtering.
+	machines, err := s.client.VMHosts().VMHost(hostSystemID).Machines().ListPopulated(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list machines: %w", err)
+		// A host with no vm-host record (not running LXD, or gone) has no VMs
+		// rather than a listing failure. Keep the empty-list behaviour callers
+		// already rely on for non-VM hosts.
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to list machines for vm host %s: %w", hostSystemID, err)
 	}
 
-	var out []Machine
-	for _, det := range all {
-		if det.Parent() != hostSystemID {
-			continue
-		}
+	out := make([]Machine, 0, len(machines))
+	for _, det := range machines {
 		out = append(out, machineFromClient(det))
 	}
 	return out, nil
+}
+
+// isNotFound reports whether a MAAS client error is a 404.
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "status: 404") || strings.Contains(msg, "not found")
 }
 
 // ListAllVMs lists all VMs in the MAAS inventory (machines with power_type="lxd")
