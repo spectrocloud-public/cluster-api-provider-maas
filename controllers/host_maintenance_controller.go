@@ -59,6 +59,10 @@ type HMCMaintenanceReconciler struct {
 	// GenericEventChannel allows external triggers to enqueue reconcile requests
 	GenericEventChannel chan event.GenericEvent
 
+	// newTagService builds the tag service for a namespace. Tests override it to
+	// exercise the dead-host path without a MAAS server; nil uses the real client.
+	newTagService func(namespace string) (maint.TagService, error)
+
 	// Evacuation lifecycle. Zero values fall back to DefaultHMCConfig.
 	EvacuationTimeout        time.Duration
 	UnhealthyNoScheduleAfter time.Duration
@@ -522,13 +526,22 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	if err != nil {
 		return false, true, "", time.Time{}, err
 	}
+	// Local evidence first: if this host's VMs are visibly on/off again, the
+	// verdict is invalid regardless of what the other hosts report, and an
+	// unrelated rack-guard read failure must not preserve it.
+	if !lxdDeadSignal(vms) {
+		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal not met"); cerr != nil {
+			return false, true, "", time.Time{}, cerr
+		}
+		return false, false, "", time.Time{}, nil
+	}
 	guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID)
 	if guardErr != nil {
 		// A read failure is unknown: keep the grace clock and retry.
 		return false, true, "", time.Time{}, guardErr
 	}
-	if !lxdDeadSignal(vms) || !guardOK {
-		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal or rack guard not met"); cerr != nil {
+	if !guardOK {
+		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "rack guard not met"); cerr != nil {
 			return false, true, "", time.Time{}, cerr
 		}
 		return false, false, "", time.Time{}, nil
@@ -563,11 +576,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 	}
 
-	maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+	tags, err := r.tags(maasMachine.Namespace)
 	if err != nil {
 		return false, true, opID, since, err
 	}
-	tags := maint.NewTagService(maasClient)
 	if err := maint.EnsureHostMaintenanceTags(tags, hostSystemID, opID); err != nil {
 		return false, true, opID, since, err
 	}
@@ -599,8 +611,12 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 func (r *HMCMaintenanceReconciler) rackGuard(ctx context.Context, hmcService *HostMaintenanceService, currentHost string) (bool, error) {
 	r.rackMu.Lock()
 	defer r.rackMu.Unlock()
-	if r.rackHost == currentHost && !r.rackChecked.IsZero() && time.Since(r.rackChecked) < 2*time.Minute {
-		return r.rackOK, r.rackErr
+	// Only a negative, error-free sample is worth reusing. A cached success could
+	// authorise a verdict for up to two minutes after the other hosts stopped
+	// reporting on/off, so every verdict needs a fresh positive sample.
+	if r.rackHost == currentHost && !r.rackChecked.IsZero() &&
+		time.Since(r.rackChecked) < 2*time.Minute && !r.rackOK && r.rackErr == nil {
+		return false, nil
 	}
 	r.rackOK, r.rackErr = hmcService.RackGuardOK(ctx, currentHost)
 	r.rackHost = currentHost
@@ -643,17 +659,21 @@ func (r *HMCMaintenanceReconciler) clearDeadVerdict(
 		return nil
 	}
 	if hostSystemID != "" {
-		maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+		tags, err := r.tags(maasMachine.Namespace)
 		if err != nil {
 			return err
 		}
-		tags := maint.NewTagService(maasClient)
 		tagsToRemove := []string{maint.TagHostDead}
 		if opID != "" {
 			tagsToRemove = append(tagsToRemove, maint.BuildOpTag(opID), maint.TagHostMaintenance)
 		}
 		for _, tag := range tagsToRemove {
 			if err := tags.RemoveTagFromHost(hostSystemID, tag); err != nil {
+				// A transient signal can set the clock before the tag definition has
+				// ever been created, so "absent" is success, not a retry loop.
+				if maint.IsTagNotFound(err) {
+					continue
+				}
 				log.Error(err, "failed to remove dead-host tag; keeping verdict for retry", "host", hostSystemID, "tag", tag)
 				return err
 			}
@@ -700,7 +720,7 @@ func (r *HMCMaintenanceReconciler) reconcileDeadHost(
 		}
 		return ctrl.Result{}, nil
 	}
-	ready, vms, blockedGate, err := hmcService.CheckEvacuationGates(ctx, maasMachine, log)
+	ready, vms, _, err := hmcService.CheckEvacuationGates(ctx, maasMachine, log)
 	if err != nil {
 		r.setEvacuationCheckFailed(ctx, maasMachine, log, err)
 		return ctrl.Result{RequeueAfter: interval}, err
@@ -725,14 +745,17 @@ func (r *HMCMaintenanceReconciler) reconcileDeadHost(
 		}
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
-	r.reportEvacuationSnapshot(ctx, maasMachine, log, hostSystemID, opID, deadSince, blockedGate, vms)
-	// Keep HostDead as the reason while the host is dead; the snapshot message
-	// still carries the remaining VMs and classes.
+	// Publish one stable condition per reconcile. Writing VMsRemaining here and
+	// then overwriting it with HostDead produced two status updates on every pass,
+	// each of which re-enqueued HMC and called MAAS again.
 	snap := buildHostEvacuationSnapshot(vms)
 	msg := "host is dead; " + buildHostEvacuationMessage(opID, snap)
 	if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
 		infrav1beta1.HostEvacuationHostDeadReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
 		log.Error(err, "failed to keep HostEvacuationReady at HostDead")
+	}
+	if r.Recorder != nil && r.evacuationState.changed(evacuationStateKey(maasMachine)+"|hostdead|"+snap.Signature, opID) {
+		r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostEvacuationBlockedEvent, "%s", msg)
 	}
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
@@ -784,11 +807,17 @@ func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
 	}
 
 	if healthy {
-		if observed == "" && owned == "" {
-			return ctrl.Result{}, nil
-		}
-		// A missing condition or NodeConnectionDown does not prove recovery.
+		// A missing condition or NodeConnectionDown does not prove recovery, but it
+		// does stop the unhealthy window. Drop the observation clock so a later
+		// qualifying window starts fresh; ownership of an added tag is kept until
+		// genuine recovery.
 		if !nodeHealthyTrue(machine) {
+			if observed == "" {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, "")
+		}
+		if observed == "" && owned == "" {
 			return ctrl.Result{}, nil
 		}
 		if owned == "" {
@@ -911,6 +940,18 @@ func (r *HMCMaintenanceReconciler) unhealthyNoScheduleAfter() time.Duration {
 	return maint.DefaultHMCConfig().UnhealthyNoScheduleAfter
 }
 
+// tags returns the tag service for a namespace, using the test seam when set.
+func (r *HMCMaintenanceReconciler) tags(namespace string) (maint.TagService, error) {
+	if r.newTagService != nil {
+		return r.newTagService(namespace)
+	}
+	maasClient, err := maint.NewMAASClient(r.Client, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return maint.NewTagService(maasClient), nil
+}
+
 func (r *HMCMaintenanceReconciler) deadHostGracePeriod() time.Duration {
 	if r.DeadHostGracePeriod > 0 {
 		return r.DeadHostGracePeriod
@@ -990,11 +1031,10 @@ func (r *HMCMaintenanceReconciler) cleanupStaleSessionTags(
 	if hostSystemID == "" || opID == "" {
 		return nil
 	}
-	maasClient, err := maint.NewMAASClient(r.Client, namespace)
+	tags, err := r.tags(namespace)
 	if err != nil {
 		return err
 	}
-	tags := maint.NewTagService(maasClient)
 	var firstErr error
 	for _, tag := range []string{maint.BuildOpTag(opID), maint.TagHostMaintenance} {
 		if err := tags.RemoveTagFromHost(hostSystemID, tag); err != nil && firstErr == nil {

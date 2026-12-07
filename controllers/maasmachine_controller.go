@@ -60,6 +60,31 @@ var ErrRequeueDNS = errors.New("need to requeue DNS")
 // phase after a successful release.
 const NoScheduleCleanupPendingAnnotation = "maas.lxd.io/noschedule-cleanup-pending"
 
+// setAnnotation sets key to value on the MaasMachine, or removes it when value is
+// empty, patching only the metadata it changed.
+func (r *MaasMachineReconciler) setAnnotation(ctx context.Context, mm *infrav1beta1.MaasMachine, key, value string) error {
+	if mm.Annotations == nil && value == "" {
+		return nil
+	}
+	patch := client.MergeFrom(mm.DeepCopy())
+	if value == "" {
+		delete(mm.Annotations, key)
+	} else {
+		if mm.Annotations == nil {
+			mm.Annotations = map[string]string{}
+		}
+		mm.Annotations[key] = value
+	}
+	return r.Patch(ctx, mm, patch)
+}
+
+
+// TagCleanupPendingAnnotation records that a freshly deployed host still owes the
+// one-time cleanup of tags left by a previous occupant. Scoping the cleanup to the
+// deployment transition keeps it from stripping tags an operator set later, while
+// the annotation makes the obligation survive a restart until it succeeds.
+const TagCleanupPendingAnnotation = "maas.lxd.io/tag-cleanup-pending"
+
 // MaasMachineReconciler reconciles a MaasMachine object
 type MaasMachineReconciler struct {
 	client.Client
@@ -501,6 +526,16 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
+	// A host under a dead-host verdict is left allocated for an operator. Normal
+	// reconciliation must not power it on, deploy to it or rewrite its tags; the
+	// deletion path owns finalizer removal. HMC can publish the verdict while the
+	// owner Machine is already deleting but this MaasMachine is not yet, so this
+	// cannot key off a deletionTimestamp.
+	if maasMachine.Annotations[HostDeadAnnotation] != "" {
+		machineScope.Info("Host is under a dead-host verdict; leaving it allocated")
+		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
+
 	// For host machines in HCP clusters (where LXD is enabled), proactively add the evacuation
 	// finalizer so VMs are evacuated before the host is deleted. A host machine without the
 	// finalizer returns here either way. The add is suppressed only after HMC has recorded a
@@ -575,6 +610,16 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			}
 		}
 		m, err = r.deployMachine(machineScope, machineSvc)
+		if err == nil && m != nil {
+			// The host is being (re)deployed, so whatever tags it carries now belong
+			// to a previous occupant. Record the obligation to clean them; the
+			// cleanup below runs until it succeeds and is not retried on later
+			// reconciles once it has.
+			if perr := r.setAnnotation(ctx, machineScope.MaasMachine, TagCleanupPendingAnnotation, "true"); perr != nil {
+				machineScope.Error(perr, "failed to record tag cleanup obligation")
+				return ctrl.Result{}, perr
+			}
+		}
 		if err != nil {
 			if errors.Is(err, maasmachine.ErrBrokenMachine) {
 				machineScope.Info("Broken machine; backing off and retrying")
@@ -606,11 +651,20 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 
 	}
 
-	// Level-triggered cleanup: a Deployed host must have no stale maintenance,
-	// dead or op tags. Retry on every reconcile until they are absent.
-	if m != nil && m.State == infrav1beta1.MachineStateDeployed {
+	// One-time cleanup of a previous occupant's tags, retried until it succeeds.
+	// It is deliberately not run on every Deployed reconcile: that would remove a
+	// noschedule tag an operator set on a healthy host later. It is also skipped
+	// while the owner Machine is deleting, because an in-flight evacuation keeps
+	// its operation tag until the session completes.
+	if m != nil && m.State == infrav1beta1.MachineStateDeployed &&
+		machineScope.Machine.DeletionTimestamp.IsZero() &&
+		maasMachine.Annotations[TagCleanupPendingAnnotation] != "" {
 		if err := r.cleanupStaleTagsAfterDeployment(machineScope, clusterScope, m.ID); err != nil {
 			machineScope.Error(err, "failed to cleanup stale tags after deployment", "systemID", m.ID)
+			return ctrl.Result{RequeueAfter: time.Minute}, err
+		}
+		if err := r.setAnnotation(ctx, maasMachine, TagCleanupPendingAnnotation, ""); err != nil {
+			machineScope.Error(err, "failed to clear tag cleanup obligation")
 			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 	}

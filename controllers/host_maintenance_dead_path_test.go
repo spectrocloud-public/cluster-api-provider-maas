@@ -1,0 +1,304 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
+	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
+)
+
+// ---- fakes -----------------------------------------------------------------
+
+type deadPathTags struct {
+	ensured []string
+	added   []string
+	removed []string
+	err     error
+}
+
+func (f *deadPathTags) record(dst *[]string, v string) error {
+	if f.err != nil {
+		return f.err
+	}
+	*dst = append(*dst, v)
+	return nil
+}
+func (f *deadPathTags) EnsureTagInInventory(name string) error   { return f.record(&f.ensured, name) }
+func (f *deadPathTags) AddTagToMachine(s, t string) error        { return f.record(&f.added, s+"/"+t) }
+func (f *deadPathTags) RemoveTagFromMachine(s, t string) error   { return f.record(&f.removed, s+"/"+t) }
+func (f *deadPathTags) AddTagToHost(s, t string) error           { return f.record(&f.added, s+"/"+t) }
+func (f *deadPathTags) RemoveTagFromHost(s, t string) error      { return f.record(&f.removed, s+"/"+t) }
+
+type fakeInventory struct {
+	vms   map[string][]maintenance.Machine
+	errOn map[string]error
+	calls int
+}
+
+func (f *fakeInventory) ListHostVMs(host string) ([]maintenance.Machine, error) {
+	f.calls++
+	if e, ok := f.errOn[host]; ok {
+		return nil, e
+	}
+	return f.vms[host], nil
+}
+func (f *fakeInventory) ListAllVMs() ([]maintenance.Machine, error)     { return nil, nil }
+func (f *fakeInventory) ResolveSystemIDByHostname(string) (string, error) { return "", nil }
+func (f *fakeInventory) GetMachine(string) (maintenance.Machine, error) {
+	return maintenance.Machine{}, nil
+}
+func (f *fakeInventory) GetHost(string) (maintenance.Machine, error) {
+	return maintenance.Machine{}, nil
+}
+func (f *fakeInventory) GetVM(string) (maintenance.Machine, error) {
+	return maintenance.Machine{}, nil
+}
+func (f *fakeInventory) GetVMHostForVM(string) (string, error) { return "", nil }
+
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := infrav1beta1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func healthyMachine() *clusterv1.Machine {
+	return &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{
+		{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue, Reason: clusterv1.MachineNodeHealthyReason},
+	}}}
+}
+
+func deadNodeMachine() *clusterv1.Machine {
+	return &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{
+		{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotHealthy"},
+	}}}
+}
+
+func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv maintenance.InventoryService) (*HMCMaintenanceReconciler, *HostMaintenanceService) {
+	c := client.Build()
+	r := &HMCMaintenanceReconciler{
+		Client:              c,
+		Log:                 logr.Discard(),
+		DeadHostGracePeriod: time.Minute,
+		EvacuationTimeout:   time.Hour,
+		newTagService:       func(string) (maintenance.TagService, error) { return tags, nil },
+	}
+	return r, &HostMaintenanceService{client: c, namespace: "ns", tagService: tags, inventoryService: inv}
+}
+
+// ---- evaluateDeadHost ------------------------------------------------------
+
+func TestEvaluateDeadHostHealthyNodeReturnsNoVerdict(t *testing.T) {
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"}}
+	tags := &deadPathTags{}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags,
+		&fakeInventory{vms: map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "error"}}}})
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("healthy node must not produce a verdict: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("no tags expected, got %v", tags.added)
+	}
+}
+
+// A visibly recovered local LXD signal must invalidate the verdict before the
+// rack guard is consulted, so an unrelated rack read failure cannot preserve it.
+func TestEvaluateDeadHostLocalRecoverySkipsRackGuard(t *testing.T) {
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{
+		vms:   map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "on"}}},
+		errOn: map[string]error{"otherhost": errors.New("rack read failed")},
+	}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("local recovery must clear, not pend: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+}
+
+func TestEvaluateDeadHostHoldsGracePeriod(t *testing.T) {
+	sys := "host"
+	now := time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: now}}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	mm.Spec.SystemID = &sys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "error"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || !pending {
+		t.Fatalf("inside the grace period it must pend: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing should be published during grace, got %v", tags.added)
+	}
+}
+
+func TestEvaluateDeadHostPublishesAfterGrace(t *testing.T) {
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "error"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("expected a verdict after the grace period: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+	found := false
+	for _, a := range tags.added {
+		if a == "host/"+maintenance.TagHostDead {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("host-dead tag not published, added=%v", tags.added)
+	}
+}
+
+func TestEvaluateDeadHostRackGuardErrorKeepsGrace(t *testing.T) {
+	sys := "host"
+	now := time.Now().UTC().Add(-10 * time.Second).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: now}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{
+		vms:   map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "error"}}},
+		errOn: map[string]error{"otherhost": errors.New("rack read failed")},
+	}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err == nil {
+		t.Fatal("expected the rack read failure to surface")
+	}
+	if dead || !pending {
+		t.Fatalf("a read failure is unknown, not a verdict: dead=%v pending=%v", dead, pending)
+	}
+}
+
+func TestEvaluateDeadHostClearsWhenSignalsRecover(t *testing.T) {
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{
+			HostDeadAnnotation:      "dead-op",
+			HostDeadSinceAnnotation: old,
+		}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host": {{SystemID: "vm1", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags, inv)
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("expected clear: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	removedDead := false
+	for _, x := range tags.removed {
+		if x == "host/"+maintenance.TagHostDead {
+			removedDead = true
+		}
+	}
+	if !removedDead {
+		t.Fatalf("host-dead tag should have been removed, removed=%v", tags.removed)
+	}
+}
+
+// ---- releaseSessionForDeadVerdict -----------------------------------------
+
+func TestReleaseSessionForDeadVerdict(t *testing.T) {
+	session := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: maintenance.SessionCMName, Namespace: "ns"},
+		Data: map[string]string{
+			"status":         string(maintenance.StatusActive),
+			"currentHost":    "host",
+			"opId":           "op-1",
+			"activeSessions": "1",
+			"startedAt":      time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+	tags := &deadPathTags{}
+	r, _ := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(session), tags, &fakeInventory{})
+
+	if err := r.releaseSessionForDeadVerdict(context.Background(), "ns", "host", logr.Discard()); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	st, _, err := maintenance.LoadSession(context.Background(), r.Client, "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != maintenance.StatusCompleted {
+		t.Fatalf("session should be Completed, got %q", st.Status)
+	}
+	if len(tags.removed) == 0 {
+		t.Fatal("expected session tags to be removed")
+	}
+}
+
+// A session owned by a different host must be left untouched.
+func TestReleaseSessionForDeadVerdictIgnoresOtherOwner(t *testing.T) {
+	session := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: maintenance.SessionCMName, Namespace: "ns"},
+		Data: map[string]string{
+			"status":         string(maintenance.StatusActive),
+			"currentHost":    "someone-else",
+			"opId":           "op-2",
+			"activeSessions": "1",
+			"startedAt":      time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+	tags := &deadPathTags{}
+	r, _ := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(session), tags, &fakeInventory{})
+
+	if err := r.releaseSessionForDeadVerdict(context.Background(), "ns", "host", logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+	if len(tags.removed) != 0 {
+		t.Fatalf("another owner's tags must not be touched: %v", tags.removed)
+	}
+}
