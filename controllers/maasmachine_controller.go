@@ -57,6 +57,10 @@ import (
 
 var ErrRequeueDNS = errors.New("need to requeue DNS")
 
+// NoScheduleCleanupPendingAnnotation makes noschedule cleanup a resumable
+// phase after a successful release.
+const NoScheduleCleanupPendingAnnotation = "maas.lxd.io/noschedule-cleanup-pending"
+
 // MaasMachineReconciler reconciles a MaasMachine object
 type MaasMachineReconciler struct {
 	client.Client
@@ -175,7 +179,7 @@ func (r *MaasMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return r.reconcileNormal(ctx, machineScope, clusterScope)
 }
 
-func (r *MaasMachineReconciler) reconcileDelete(_ context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope) (ctrl.Result, error) {
+func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope) (ctrl.Result, error) {
 	machineScope.Info("Reconciling MaasMachine delete")
 
 	maasMachine := machineScope.MaasMachine
@@ -237,6 +241,14 @@ func (r *MaasMachineReconciler) reconcileDelete(_ context.Context, machineScope 
 		return ctrl.Result{}, nil
 	}
 
+	if machineScope.MaasMachine.Annotations[NoScheduleCleanupPendingAnnotation] != "" {
+		if err := r.removeNoScheduleAfterRelease(ctx, clusterScope, machineScope, m.ID); err != nil {
+			return ctrl.Result{RequeueAfter: time.Minute}, err
+		}
+		r.finalizeMachineDeletion(machineScope, maasMachine, m.ID)
+		return ctrl.Result{}, nil
+	}
+
 	if err := r.reconcileDNSAttachment(machineScope, clusterScope, m); err != nil {
 		if errors.Is(err, ErrRequeueDNS) {
 			return ctrl.Result{}, nil
@@ -265,6 +277,12 @@ func (r *MaasMachineReconciler) reconcileDelete(_ context.Context, machineScope 
 
 	// If this is an LXD VM, delete it after successful release
 	r.maybeDeleteDynamicLXDVM(clusterScope, machineScope, m.ID)
+
+	// HMC keeps noschedule through completion; release owns its removal now
+	// that the host is no longer under evacuation.
+	if err := r.removeNoScheduleAfterRelease(ctx, clusterScope, machineScope, m.ID); err != nil {
+		return ctrl.Result{RequeueAfter: time.Minute}, err
+	}
 
 	// Finalize deletion: mark conditions, event, and remove finalizer
 	r.finalizeMachineDeletion(machineScope, maasMachine, m.ID)
@@ -382,6 +400,43 @@ func (r *MaasMachineReconciler) maybeDeleteDynamicLXDVM(clusterScope *scope.Clus
 		return
 	}
 	machineScope.Info("Successfully deleted LXD VM after release", "system-id", systemID)
+}
+
+// removeNoScheduleAfterRelease removes the HMC/placement tag from a released
+// host. The tag is kept during evacuation so placement cannot put a VM on a
+// host that is about to be released.
+func (r *MaasMachineReconciler) removeNoScheduleAfterRelease(ctx context.Context, clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, systemID string) error {
+	mm := machineScope.MaasMachine
+	if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
+		return nil
+	}
+	if clusterScope == nil || !clusterScope.IsLXDHostEnabled() {
+		return nil
+	}
+	maasClient, err := maintenance.NewMAASClient(r.Client, mm.Namespace)
+	if err != nil {
+		return err
+	}
+	if err := maintenance.NewTagService(maasClient).RemoveTagFromHost(systemID, maintenance.TagHostNoSchedule); err != nil {
+		patch := client.MergeFrom(mm.DeepCopy())
+		if mm.Annotations == nil {
+			mm.Annotations = map[string]string{}
+		}
+		mm.Annotations[NoScheduleCleanupPendingAnnotation] = "true"
+		if perr := r.Patch(ctx, mm, patch); perr != nil {
+			machineScope.Error(perr, "failed to persist noschedule cleanup obligation")
+		}
+		machineScope.Error(err, "failed to remove noschedule after release", "systemID", systemID)
+		return err
+	}
+	if mm.Annotations != nil && mm.Annotations[NoScheduleCleanupPendingAnnotation] != "" {
+		patch := client.MergeFrom(mm.DeepCopy())
+		delete(mm.Annotations, NoScheduleCleanupPendingAnnotation)
+		if err := r.Patch(ctx, mm, patch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // finalizeMachineDeletion marks conditions, records event, and removes the finalizer

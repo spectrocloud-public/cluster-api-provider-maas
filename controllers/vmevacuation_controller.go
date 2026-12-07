@@ -679,10 +679,19 @@ func (r *VMEvacuationReconciler) listMaintenanceSessions(ctx context.Context, na
 	}
 
 	sessions := make(map[string]string) // opID -> status
-	for _, cm := range cmList.Items {
+	for i := range cmList.Items {
+		cm := &cmList.Items[i]
 		if strings.HasPrefix(cm.Name, VECMaintenanceConfigMapPrefix) {
 			opID := cm.Data[maintenance.CmKeyOpID]
 			status := cm.Data[maintenance.CmKeyStatus]
+			if status == string(maintenance.StatusCompleted) {
+				// Retry a deletion that failed after the session was marked
+				// Completed; Completed ConfigMaps are otherwise undiscoverable.
+				if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+					return nil, errors.Wrap(err, "failed to delete completed maintenance session")
+				}
+				continue
+			}
 			if opID != "" && status == string(maintenance.StatusActive) {
 				sessions[opID] = status
 			}
@@ -776,7 +785,13 @@ func (r *VMEvacuationReconciler) tagReplacementVMAndCompleteSession(ctx context.
 		return false, errors.Wrap(err, "failed to mark session as completed")
 	}
 
-	log.Info("Marked maintenance session as completed", "opID", opID)
+	// A Completed session is terminal for VEC. Delete its ConfigMap so it does
+	// not linger and cannot be mistaken for an active session.
+	if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+		return false, errors.Wrap(err, "failed to delete completed maintenance session")
+	}
+
+	log.Info("Marked maintenance session as completed and deleted its ConfigMap", "opID", opID)
 	return true, nil
 }
 

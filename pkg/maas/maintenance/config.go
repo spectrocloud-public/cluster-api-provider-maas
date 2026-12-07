@@ -29,25 +29,12 @@ package maintenance
 
 import "time"
 
-// ForcePolicy determines how HMC proceeds when evacuation gates are not
-// satisfied within configured timeouts.
-type ForcePolicy string
-
-const (
-	// ForceHalt stops the maintenance session and requires operator action.
-	ForceHalt ForcePolicy = "halt"
-	// ForceAllow proceeds to decommission despite missing acks (unsafe).
-	ForceAllow ForcePolicy = "force"
-	// ForceRelax allows relaxing placement constraints and retrying.
-	ForceRelax ForcePolicy = "relax"
-)
-
 // HMCConfig configures Host Maintenance Controller timeouts and policy.
 type HMCConfig struct {
 	PerWLCMoveTimeout       time.Duration
 	PerHostWaveTimeout      time.Duration
+	EvacuationTimeout       time.Duration
 	EvacuationCheckInterval time.Duration
-	Policy                  ForcePolicy
 }
 
 // VECConfig configures VM Evacuation Controller timeouts and checks.
@@ -62,8 +49,8 @@ func DefaultHMCConfig() HMCConfig {
 	return HMCConfig{
 		PerWLCMoveTimeout:       20 * time.Minute,
 		PerHostWaveTimeout:      60 * time.Minute,
+		EvacuationTimeout:       120 * time.Minute,
 		EvacuationCheckInterval: 30 * time.Second,
-		Policy:                  ForceHalt,
 	}
 }
 
