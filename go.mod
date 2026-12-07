@@ -9,7 +9,7 @@ require (
 	github.com/onsi/ginkgo v1.16.5
 	github.com/onsi/gomega v1.39.1
 	github.com/pkg/errors v0.9.1
-	github.com/spectrocloud/maas-client-go v0.1.7-beta1
+	github.com/spectrocloud/maas-client-go v0.1.10-beta1
 	github.com/spf13/pflag v1.0.10
 	k8s.io/api v0.35.4
 	k8s.io/apiextensions-apiserver v0.35.4
@@ -79,6 +79,6 @@ require (
 
 replace (
 	github.com/prometheus/common v0.32.1 => github.com/prometheus/common v0.26.0
-	github.com/spectrocloud/maas-client-go => github.com/spectrocloud-public/maas-client-go v0.1.9-beta1
+	github.com/spectrocloud/maas-client-go => github.com/spectrocloud-public/maas-client-go v0.1.10-beta1
 	sigs.k8s.io/cluster-api => github.com/spectrocloud/cluster-api v1.13.3-beta1
 )
