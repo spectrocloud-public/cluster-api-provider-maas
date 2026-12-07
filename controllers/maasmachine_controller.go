@@ -961,8 +961,22 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 		maintenance.TagVMControlPlane, // VM control plane tag
 	}
 
+	// A Deployed host is not automatically a clean one. HMC deliberately holds
+	// tags on hosts that stay Deployed: an unhealthy host carries noschedule,
+	// and a dead host left allocated carries host-dead plus maintenance and
+	// noschedule. Removing those here would fight HMC and strip the tag within
+	// one reconcile. Only tags with no current owner are stale.
+	skip := staleTagExemptions(machineScope.MaasMachine, machine.Tags)
+
 	// Remove any existing static maintenance tags
 	for _, tag := range maintenanceTags {
+		if skip[tag] {
+			machineScope.V(1).Info("Keeping owned maintenance tag", "tag", tag, "systemID", systemID)
+			continue
+		}
+		if !containsTag(machine.Tags, tag) {
+			continue
+		}
 		if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
 			machineScope.Error(err, "failed to remove stale maintenance tag", "tag", tag, "systemID", systemID)
 			// Continue with other tags even if one fails
@@ -1001,4 +1015,42 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	}
 
 	return nil
+}
+
+// staleTagExemptions reports which static maintenance tags currently have an
+// owner and so must not be treated as stale leftovers.
+//
+// A tag is owned when:
+//   - the host is under a dead-host verdict (HostDeadAnnotation): host-dead,
+//     maintenance and noschedule all belong to that verdict;
+//   - HMC added noschedule because the node was unhealthy
+//     (NoScheduleUnhealthyAnnotation): noschedule belongs to that signal;
+//   - the host carries a maintenance session op tag: maintenance and
+//     noschedule belong to the in-flight session.
+//
+// Anything else is a leftover from a previous occupant, which is what this
+// cleanup exists to remove.
+func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine, hostTags []string) map[string]bool {
+	skip := map[string]bool{}
+	if maasMachine == nil {
+		return skip
+	}
+	ann := maasMachine.Annotations
+
+	if ann[HostDeadAnnotation] != "" {
+		skip[maintenance.TagHostDead] = true
+		skip[maintenance.TagHostMaintenance] = true
+		skip[maintenance.TagHostNoSchedule] = true
+	}
+	if ann[NoScheduleUnhealthyAnnotation] != "" {
+		skip[maintenance.TagHostNoSchedule] = true
+	}
+	for _, t := range hostTags {
+		if strings.HasPrefix(t, maintenance.TagHostOpPrefix) {
+			skip[maintenance.TagHostMaintenance] = true
+			skip[maintenance.TagHostNoSchedule] = true
+			break
+		}
+	}
+	return skip
 }
