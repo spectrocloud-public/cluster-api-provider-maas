@@ -101,6 +101,11 @@ func (m *fakeVMHostMachines) List(ctx context.Context) ([]maasclient.Machine, er
 	return m.machines, nil
 }
 
+// ListPopulated is the vm-host-scoped listing the client gained in v0.1.10-beta1.
+func (m *fakeVMHostMachines) ListPopulated(ctx context.Context) ([]maasclient.Machine, error) {
+	return m.machines, nil
+}
+
 type fakeMachine struct {
 	systemID   string
 	powerState string
@@ -110,6 +115,9 @@ type fakeMachine struct {
 
 func (m *fakeMachine) Get(ctx context.Context) (maasclient.Machine, error) { return m, nil }
 func (m *fakeMachine) Delete(context.Context) error                        { return nil }
+func (m *fakeMachine) MarkBroken(context.Context, string) (maasclient.Machine, error) {
+	return m, nil
+}
 func (m *fakeMachine) Releaser() maasclient.MachineReleaser                { return nil }
 func (m *fakeMachine) Modifier() maasclient.MachineModifier                { return nil }
 func (m *fakeMachine) Deployer() maasclient.MachineDeployer                { return nil }
