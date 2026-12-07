@@ -685,3 +685,61 @@ func TestGuestNames(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A pre-submit state read that fails never reached the release API, so it must
+// not start the orphan-eligible window.
+func TestReleasePreSubmitReadFailureDoesNotStartWindow(t *testing.T) {
+	mm := deletingVM("presubmit-read", time.Minute)
+	r, _ := newReleaseTestReconciler(t, mm, false)
+	svc := &fakeReleaseService{stateErr: errors.New("unexpected status: 500")}
+
+	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	state := r.loadReleaseAttempts(mm)
+	if state.EligibleSince != "" {
+		t.Fatalf("a read failure must not open the window: %+v", state)
+	}
+	if state.Class != releaseClassStateRead || state.Count != 1 {
+		t.Fatalf("state=%+v, want one state-read observation", state)
+	}
+}
+
+// A polling read that fails with a 5xx or a refused connection is an observation
+// too: it must preserve a window that confirmed release failures already opened.
+func TestReleasePollReadErrorKeepsFailureWindow(t *testing.T) {
+	first := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("poll-read-err", 10*time.Minute)
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"timeout","count":1,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`,
+		first, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, false)
+	svc := &fakeReleaseService{stateErr: errors.New("unexpected status: 500")}
+
+	if _, _, err := runRelease(t, r, mm, svc); err != nil {
+		t.Fatal(err)
+	}
+	state := r.loadReleaseAttempts(mm)
+	if state.EligibleSince != first {
+		t.Fatalf("window was reset by a read failure: %+v", state)
+	}
+}
+
+// An accepted submit is not a completed release, so it must keep a window that
+// is already running rather than restarting the grace period on every retry.
+func TestReleaseAcceptedSubmitKeepsFailureWindow(t *testing.T) {
+	first := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("submit-keeps-window", 10*time.Minute)
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"server_error","count":2,"firstFailure":%q,"eligibleSince":%q}`,
+		first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, false)
+
+	state := r.markReleaseSubmitted(context.Background(), mm, releaseClassSubmitted, "host-1")
+	if state.EligibleSince != first {
+		t.Fatalf("an accepted submit cleared the window: %+v", state)
+	}
+	if !state.SubmitOK || !state.Submitted {
+		t.Fatalf("submit markers not set: %+v", state)
+	}
+}

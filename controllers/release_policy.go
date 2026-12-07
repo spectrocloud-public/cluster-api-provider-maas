@@ -150,7 +150,10 @@ func (r *MaasMachineReconciler) releaseMachineWithPolicy(
 	// it must not fall through to a second release on top of a running one.
 	st, serr := machineSvc.GetMachineState(ctx, m.ID, cfg.APITimeout)
 	if serr != nil {
-		res, err := r.retryRelease(ctx, mm, classifyReleaseError(serr), serr)
+		// The read never reached the release API, so it is an observation, not a
+		// release failure: it must not start or advance the orphan window.
+		state = r.recordObservationAttempt(ctx, mm, releaseClassStateRead)
+		res, err := r.retryReleaseWithState(ctx, mm, state, serr)
 		return res, false, err
 	}
 	switch st {
@@ -386,16 +389,12 @@ func (r *MaasMachineReconciler) pollRelease(
 			r.releaseComplete(ctx, mm, "MAAS record already gone")
 			return ctrl.Result{}, false, nil
 		}
-		if classifyReleaseError(err) == releaseClassTimeout {
-			// Keep Submitted set: the state read failed, not the release. But
-			// count it so the retry budget and ReleaseStuck still fire.
-			// A state-read timeout is not proof that the release failed. Keep
-			// polling and never start or advance the orphan window from a read.
-			state = r.recordObservationAttempt(ctx, mm, releaseClassStateRead)
-			res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
-			return res, false, rerr
-		}
-		res, rerr := r.retryRelease(ctx, mm, releaseClassUnknown, err)
+		// Every state-read failure is an observation, whatever produced it: a
+		// timeout, a 5xx or a refused connection. None of them prove the release
+		// failed, so none may reset or advance the orphan window. Count it so the
+		// retry budget and ReleaseStuck still fire, and keep Submitted set.
+		state = r.recordObservationAttempt(ctx, mm, releaseClassStateRead)
+		res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
 		return res, false, rerr
 	}
 
@@ -620,11 +619,17 @@ func (r *MaasMachineReconciler) markReleaseSubmitted(ctx context.Context, mm *in
 	state.Submitted = true
 	state.SubmitOK = class == releaseClassSubmitted
 	state.SubmitTime = time.Now().UTC().Format(time.RFC3339)
-	if eligibleReleaseClass(class) {
+	switch {
+	case class == releaseClassSubmitted:
+		// An accepted submit is not a completed release. Keep any window already
+		// running so repeated accept-then-fail does not restart the grace period;
+		// SubmitOK already prevents orphaning while a submit is in flight, and a
+		// confirmed success clears the state.
+	case eligibleReleaseClass(class):
 		if state.EligibleSince == "" {
 			state.EligibleSince = time.Now().UTC().Format(time.RFC3339)
 		}
-	} else {
+	default:
 		state.EligibleSince = ""
 	}
 	state.ParentHost = parentID

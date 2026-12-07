@@ -144,11 +144,17 @@ func (s *Service) updateResourceIPs(dnsResource maasclient.DNSResource, IPs []st
 
 // InstanceIsRegisteredWithAPIServerELB returns true if the instance is already registered with the APIServer ELB.
 func (s *Service) MachineIsRegisteredWithAPIServerDNS(i *infrainfrav1beta1.Machine) (bool, error) {
+	return s.MachineIsRegisteredWithAPIServerDNSContext(context.Background(), i)
+}
+
+// MachineIsRegisteredWithAPIServerDNSContext is the cancellable form used on the
+// deletion path, so a DNS read cannot outlive the reconcile or its API deadline.
+func (s *Service) MachineIsRegisteredWithAPIServerDNSContext(ctx context.Context, i *infrainfrav1beta1.Machine) (bool, error) {
 	if s.scope.IsCustomEndpoint() {
 		return true, nil
 	}
 
-	ips, err := s.GetAPIServerDNSRecords()
+	ips, err := s.GetAPIServerDNSRecordsContext(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -163,12 +169,17 @@ func (s *Service) MachineIsRegisteredWithAPIServerDNS(i *infrainfrav1beta1.Machi
 }
 
 func (s *Service) GetAPIServerDNSRecords() (sets.String, error) {
+	return s.GetAPIServerDNSRecordsContext(context.Background())
+}
+
+// GetAPIServerDNSRecordsContext is the cancellable form of GetAPIServerDNSRecords.
+func (s *Service) GetAPIServerDNSRecordsContext(ctx context.Context) (sets.String, error) {
 
 	if s.scope.IsCustomEndpoint() {
 		return nil, nil
 	}
 
-	dnsResource, err := s.GetDNSResource()
+	dnsResource, err := s.GetDNSResourceContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +195,11 @@ func (s *Service) GetAPIServerDNSRecords() (sets.String, error) {
 }
 
 func (s *Service) GetDNSResource() (maasclient.DNSResource, error) {
+	return s.GetDNSResourceContext(context.Background())
+}
+
+// GetDNSResourceContext is the cancellable form of GetDNSResource.
+func (s *Service) GetDNSResourceContext(ctx context.Context) (maasclient.DNSResource, error) {
 
 	if s.scope.IsCustomEndpoint() {
 		return nil, nil
@@ -195,7 +211,7 @@ func (s *Service) GetDNSResource() (maasclient.DNSResource, error) {
 	}
 
 	d, err := s.maasClient.DNSResources().
-		List(context.Background(),
+		List(ctx,
 			maasclient.ParamsBuilder().Set(maasclient.FQDNKey, dnsName))
 	if err != nil {
 		return nil, errors.Wrapf(err, "error retrieving dns resources %q", dnsName)

@@ -258,7 +258,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.reconcileDNSAttachment(machineScope, clusterScope, m); err != nil {
+	if err := r.reconcileDNSAttachment(ctx, machineScope, clusterScope, m); err != nil {
 		if errors.Is(err, ErrRequeueDNS) {
 			return ctrl.Result{}, nil
 			//return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -634,7 +634,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		// Set the address if good
 		machineScope.SetAddresses(m.Addresses)
 
-		if err := r.reconcileDNSAttachment(machineScope, clusterScope, m); err != nil {
+		if err := r.reconcileDNSAttachment(ctx, machineScope, clusterScope, m); err != nil {
 			if errors.Is(err, ErrRequeueDNS) {
 				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 			}
@@ -707,7 +707,7 @@ func (r *MaasMachineReconciler) resolveUserData(machineScope *scope.MachineScope
 	return base64.StdEncoding.EncodeToString(userData), nil
 }
 
-func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, m *infrav1beta1.Machine) error {
+func (r *MaasMachineReconciler) reconcileDNSAttachment(ctx context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, m *infrav1beta1.Machine) error {
 	if !machineScope.IsControlPlane() {
 		return nil
 	}
@@ -716,12 +716,17 @@ func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.Machi
 		return nil
 	}
 
+	// Bound the DNS reads with the same MAAS API deadline the release path uses,
+	// and honour reconcile cancellation.
+	ctx, cancel := context.WithTimeout(ctx, r.releaseConfig().APITimeout)
+	defer cancel()
+
 	dnssvc := maasdns.NewService(clusterScope)
 
 	// In order to prevent sending request to a "not-ready" control plane machines, it is required to remove the machine
 	// from the DNS as soon as the machine gets deleted or when the machine is in a not running state.
 	if !machineScope.MaasMachine.DeletionTimestamp.IsZero() || !machineScope.MachineIsRunning() {
-		registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNS(m)
+		registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNSContext(ctx, m)
 		if err != nil {
 			//r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "FailedDetachControlPlaneDNS",
 			//	"Failed to deregister control plane instance %q from DNS: failed to determine registration status: %v", m.ID, err)
@@ -741,7 +746,7 @@ func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.Machi
 		return nil
 	}
 
-	registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNS(m)
+	registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNSContext(ctx, m)
 	if err != nil {
 		//r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "FailedAttachControlPlaneELB",
 		//	"Failed to register control plane instance %q with load balancer: failed to determine registration status: %v", i.ID, err)
