@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spectrocloud/maas-client-go/maasclient"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/go-logr/logr"
@@ -72,6 +71,19 @@ type MaasMachineReconciler struct {
 	// evacuationState deduplicates the "waiting for HMC" log: one line per
 	// distinct HostEvacuationReady state, not one every 10s.
 	evacuationState evacuationStateTracker
+
+	// Release policy. Zero values fall back to maint.DefaultReleaseConfig.
+	ReleaseAPITimeout      time.Duration
+	ReleaseRetryBudget     time.Duration
+	OrphanOnDeadHost       bool
+	DeadParentReleaseGrace time.Duration
+
+	// Test seams for the out-of-band guest path; nil uses the MAAS client.
+	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
+	deleteGuestVMsFunc func(context.Context, *scope.ClusterScope, []guestVM, time.Duration) error
+
+	// Test seam for the delete-path MAAS lookup; nil uses the MAAS client.
+	machineLookup func(context.Context, *scope.MachineScope) (*infrav1beta1.Machine, error)
 }
 
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines,verbs=get;list;watch;create;update;patch;delete
@@ -184,6 +196,14 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 
 	maasMachine := machineScope.MaasMachine
 
+	// Once this controller has released its own finalizer it must stop acting on
+	// the machine, even when another finalizer keeps the object around. A later
+	// reconcile would otherwise release the VM and delete the MAAS record that
+	// orphaning (OrphanedOnDeadParent) promises to preserve.
+	if !controllerutil.ContainsFinalizer(maasMachine, infrav1beta1.MachineFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
 	// Nothing left to report once the finalizer is gone; drop the log state so
 	// a deleted host does not stay in the tracker for the process lifetime.
 	if !controllerutil.ContainsFinalizer(maasMachine, HostEvacuationFinalizer) {
@@ -219,13 +239,22 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	machineSvc := maasmachine.NewService(machineScope)
+	// Enforce the deadline the release policy persisted before touching MAAS. A
+	// lookup failure must not bypass that budget: without this, a persistent read
+	// failure would reconcile straight back into the lookup every time and
+	// ReleaseStuck would never fire.
+	if wait, deferred := releaseDeferred(r.loadReleaseAttempts(maasMachine)); deferred {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
 
-	// Find existing instance
-	m, err := r.findMachine(machineScope, machineSvc)
+	// Find existing instance. A read failure is an observation: it proves nothing
+	// about the release, so it must not orphan, but it must advance the retry
+	// budget and back off.
+	m, err := r.lookupMachine(ctx, machineScope)
 	if err != nil {
 		machineScope.Error(err, "unable to find machine")
-		return ctrl.Result{}, err
+		state := r.recordObservationAttempt(ctx, maasMachine, releaseClassStateRead)
+		return r.retryReleaseWithState(ctx, maasMachine, state, err)
 	}
 
 	if m == nil {
@@ -249,7 +278,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
-	if err := r.reconcileDNSAttachment(machineScope, clusterScope, m); err != nil {
+	if err := r.reconcileDNSAttachment(ctx, machineScope, clusterScope, m); err != nil {
 		if errors.Is(err, ErrRequeueDNS) {
 			return ctrl.Result{}, nil
 			//return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -259,24 +288,24 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{}, err
 	}
 
-	// If LXD host feature is enabled and this is a control-plane node, proactively
-	// attempt to unregister the VM host before releasing the machine. This avoids
-	// MAAS 400 errors requiring VM host removal.
-	// unregister the VM host before releasing the machine so upgrades/deletes pass cleanly.
-	if clusterScope.IsLXDHostEnabled() && machineScope.IsControlPlane() {
-		r.bestEffortUnregisterLXDHost(clusterScope, machineScope, m)
-	}
-
 	eraseMode := infrav1beta1.EraseModeNone
 	if clusterScope != nil && clusterScope.MaasCluster != nil {
 		eraseMode = clusterScope.MaasCluster.Spec.EraseDisksOnRelease
 	}
-	if err := r.tryReleaseWithVMHostHandling(context.Background(), machineScope, clusterScope, machineSvc, m, eraseMode); err != nil {
-		return ctrl.Result{}, err
+	machineSvc := maasmachine.NewService(machineScope)
+	res, orphaned, err := r.releaseMachineWithPolicy(ctx, machineScope, clusterScope, machineSvc, m, eraseMode)
+	if orphaned {
+		return ctrl.Result{}, nil
+	}
+	if err != nil || !res.IsZero() {
+		return res, err
 	}
 
-	// If this is an LXD VM, delete it after successful release
-	r.maybeDeleteDynamicLXDVM(clusterScope, machineScope, m.ID)
+	// If this is an LXD VM, delete its MAAS record after release. A failed
+	// record delete keeps the finalizer and retries.
+	if res, err := r.maybeDeleteDynamicLXDVM(ctx, machineSvc, machineScope, m.ID); err != nil || !res.IsZero() {
+		return res, err
+	}
 
 	// HMC keeps noschedule through completion; release owns its removal now
 	// that the host is no longer under evacuation.
@@ -307,13 +336,13 @@ func (r *MaasMachineReconciler) shouldGateFinalizerRemoval(maasMachine *infrav1b
 }
 
 // bestEffortUnregisterLXDHost unregisters the LXD VM host if possible, logging any errors
-func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, m *infrav1beta1.Machine) {
-	api := clusterScope.GetMaasClientIdentity()
+func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(ctx context.Context, clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, m *infrav1beta1.Machine, timeout time.Duration) {
 	hostName := canonicalLXDHostName(m.Hostname)
-	if hostName == "lxd-host-" {
+	if hostName == "lxd-host-" || clusterScope == nil {
 		return
 	}
-	if uerr := lxd.UnregisterLXDHostByNameWithMaasClient(api.Token, api.URL, hostName); uerr != nil {
+	api := clusterScope.GetMaasClientIdentity()
+	if uerr := lxd.UnregisterLXDHostByNameWithContext(ctx, api.Token, api.URL, hostName, timeout); uerr != nil {
 		machineScope.Error(uerr, "best-effort unregister of LXD VM host before release failed", "hostName", hostName)
 		return
 	}
@@ -324,82 +353,6 @@ func (r *MaasMachineReconciler) bestEffortUnregisterLXDHost(clusterScope *scope.
 func canonicalLXDHostName(hostname string) string {
 	name := strings.ToLower(strings.TrimSpace(hostname))
 	return fmt.Sprintf("lxd-host-%s", name)
-}
-
-// tryReleaseWithVMHostHandling releases the machine, handling VM host dependencies when required
-func (r *MaasMachineReconciler) tryReleaseWithVMHostHandling(ctx context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, machineSvc *maasmachine.Service, m *infrav1beta1.Machine, eraseMode infrav1beta1.EraseMode) error {
-	if err := machineSvc.ReleaseMachine(m.ID, eraseMode); err != nil {
-		// If MAAS requires VM host removal first, attempt best-effort unregister and retry once
-		if isVMHostRemovalRequiredError(err) {
-			api := clusterScope.GetMaasClientIdentity()
-
-			// For control-plane BM that backs an LXD VM host, force-delete guest VMs to unblock release
-			if clusterScope.IsLXDHostEnabled() && machineScope.IsControlPlane() {
-				r.forceDeleteGuestVMsIfControlPlane(ctx, clusterScope, machineScope, m.ID)
-			}
-
-			// Unregister by canonical name lxd-host-<hostname>
-			hostName := canonicalLXDHostName(m.Hostname)
-			if hostName == "lxd-host-" {
-				return err
-			}
-			if uerr := lxd.UnregisterLXDHostByNameWithMaasClient(api.Token, api.URL, hostName); uerr != nil {
-				machineScope.Error(uerr, "failed to unregister LXD VM host prior to release")
-				return err
-			}
-			machineScope.Info("Unregistered LXD VM host prior to release", "hostName", hostName)
-			// retry release
-			if rerr := machineSvc.ReleaseMachine(m.ID, eraseMode); rerr != nil {
-				machineScope.Error(rerr, "failed to release machine after unregistering VM host")
-				return rerr
-			}
-			return nil
-		}
-		machineScope.Error(err, "failed to release machine")
-		return err
-	}
-	return nil
-}
-
-// forceDeleteGuestVMsIfControlPlane removes guest VMs from a VM host backed by this control-plane machine
-func (r *MaasMachineReconciler) forceDeleteGuestVMsIfControlPlane(ctx context.Context, clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, hostSystemID string) {
-	api := clusterScope.GetMaasClientIdentity()
-	client := maasclient.NewAuthenticatedClientSet(api.URL, api.Token)
-	if hosts, herr := client.VMHosts().List(ctx, nil); herr == nil {
-		for _, h := range hosts {
-			if h.HostSystemID() == hostSystemID {
-				if guests, gerr := h.Machines().List(ctx); gerr == nil {
-					for _, g := range guests {
-						gid := g.SystemID()
-						if gid == "" {
-							continue
-						}
-						// Fetch details to confirm and delete
-						if gm, ge := client.Machines().Machine(gid).Get(ctx); ge == nil {
-							if derr := client.Machines().Machine(gm.SystemID()).Delete(ctx); derr != nil {
-								machineScope.Error(derr, "failed to delete guest VM during host release cleanup", "guestSystemID", gm.SystemID())
-							}
-						}
-					}
-				}
-				break
-			}
-		}
-	}
-}
-
-// maybeDeleteDynamicLXDVM deletes the LXD VM if the MaasMachine was dynamically created
-func (r *MaasMachineReconciler) maybeDeleteDynamicLXDVM(clusterScope *scope.ClusterScope, machineScope *scope.MachineScope, systemID string) {
-	if !machineScope.GetDynamicLXD() {
-		return
-	}
-	machineScope.Info("Deleting LXD VM after release", "system-id", systemID)
-	api := clusterScope.GetMaasClientIdentity()
-	if uerr := lxd.DeleteLXDVMWithMaasClient(api.Token, api.URL, systemID); uerr != nil {
-		machineScope.Error(uerr, "failed to delete LXD VM after release", "system-id", systemID)
-		return
-	}
-	machineScope.Info("Successfully deleted LXD VM after release", "system-id", systemID)
 }
 
 // removeNoScheduleAfterRelease removes the HMC/placement tag from a released
@@ -446,15 +399,28 @@ func (r *MaasMachineReconciler) finalizeMachineDeletion(machineScope *scope.Mach
 	controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
 }
 
+// lookupMachine returns the MAAS machine backing this scope, or nil when the
+// record is gone. Tests override machineLookup.
+func (r *MaasMachineReconciler) lookupMachine(ctx context.Context, machineScope *scope.MachineScope) (*infrav1beta1.Machine, error) {
+	if r.machineLookup != nil {
+		return r.machineLookup(ctx, machineScope)
+	}
+	return r.findMachine(ctx, machineScope, maasmachine.NewService(machineScope))
+}
+
 // findInstance queries the EC2 apis and retrieves the instance if it exists, returns nil otherwise.
-func (r *MaasMachineReconciler) findMachine(machineScope *scope.MachineScope, machineSvc *maasmachine.Service) (*infrav1beta1.Machine, error) {
+func (r *MaasMachineReconciler) findMachine(ctx context.Context, machineScope *scope.MachineScope, machineSvc *maasmachine.Service) (*infrav1beta1.Machine, error) {
 
 	id := machineScope.GetInstanceID()
 	if id == nil || *id == "" {
 		return nil, nil
 	}
 
-	m, err := machineSvc.GetMachine(*id)
+	timeout := r.ReleaseAPITimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	m, err := machineSvc.GetMachineContext(ctx, *id, timeout)
 	if err != nil {
 		r.Log.Error(err, "Unable to find machine")
 		return nil, errors.Wrapf(err, "Unable to find machine")
@@ -548,7 +514,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	machineSvc := maasmachine.NewService(machineScope)
 
 	// Find existing instance
-	m, err := r.findMachine(machineScope, machineSvc)
+	m, err := r.findMachine(ctx, machineScope, machineSvc)
 	if err != nil {
 		machineScope.Error(err, "unable to find m")
 		conditions.MarkUnknown(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineNotFoundReason, "%s", err.Error())
@@ -698,7 +664,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		// Set the address if good
 		machineScope.SetAddresses(m.Addresses)
 
-		if err := r.reconcileDNSAttachment(machineScope, clusterScope, m); err != nil {
+		if err := r.reconcileDNSAttachment(ctx, machineScope, clusterScope, m); err != nil {
 			if errors.Is(err, ErrRequeueDNS) {
 				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 			}
@@ -771,7 +737,7 @@ func (r *MaasMachineReconciler) resolveUserData(machineScope *scope.MachineScope
 	return base64.StdEncoding.EncodeToString(userData), nil
 }
 
-func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, m *infrav1beta1.Machine) error {
+func (r *MaasMachineReconciler) reconcileDNSAttachment(ctx context.Context, machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, m *infrav1beta1.Machine) error {
 	if !machineScope.IsControlPlane() {
 		return nil
 	}
@@ -780,12 +746,17 @@ func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.Machi
 		return nil
 	}
 
+	// Bound the DNS reads with the same MAAS API deadline the release path uses,
+	// and honour reconcile cancellation.
+	ctx, cancel := context.WithTimeout(ctx, r.releaseConfig().APITimeout)
+	defer cancel()
+
 	dnssvc := maasdns.NewService(clusterScope)
 
 	// In order to prevent sending request to a "not-ready" control plane machines, it is required to remove the machine
 	// from the DNS as soon as the machine gets deleted or when the machine is in a not running state.
 	if !machineScope.MaasMachine.DeletionTimestamp.IsZero() || !machineScope.MachineIsRunning() {
-		registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNS(m)
+		registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNSContext(ctx, m)
 		if err != nil {
 			//r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "FailedDetachControlPlaneDNS",
 			//	"Failed to deregister control plane instance %q from DNS: failed to determine registration status: %v", m.ID, err)
@@ -805,7 +776,7 @@ func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.Machi
 		return nil
 	}
 
-	registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNS(m)
+	registered, err := dnssvc.MachineIsRegisteredWithAPIServerDNSContext(ctx, m)
 	if err != nil {
 		//r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "FailedAttachControlPlaneELB",
 		//	"Failed to register control plane instance %q with load balancer: failed to determine registration status: %v", i.ID, err)
