@@ -150,15 +150,31 @@ func machineFromClient(det maasclient.Machine) Machine {
 func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, error) {
 	ctx := context.Background()
 
-	// MAAS has no parent filter, but it does filter machines by pod server-side,
-	// so ask the vm-host for its machines and let MAAS scope the result. This
-	// returns only the instances on that host, with tags and power state already
-	// populated, instead of fetching every machine in the region and filtering.
-	machines, err := s.client.VMHosts().VMHost(hostSystemID).Machines().ListPopulated(ctx)
+	// MAAS has no parent filter, and the vm-host API path is keyed by the pod's
+	// numeric id, not by the host machine's system id. Resolve the pod that backs
+	// this host first. A host that is not a VM host (bare metal without LXD) has
+	// no VMs, which callers already rely on.
+	hosts, err := s.client.VMHosts().List(ctx, maasclient.ParamsBuilder())
 	if err != nil {
-		// A host with no vm-host record (not running LXD, or gone) has no VMs
-		// rather than a listing failure. Keep the empty-list behaviour callers
-		// already rely on for non-VM hosts.
+		return nil, fmt.Errorf("failed to list vm hosts: %w", err)
+	}
+	var pod maasclient.VMHost
+	for _, h := range hosts {
+		if h.HostSystemID() == hostSystemID {
+			pod = h
+			break
+		}
+	}
+	if pod == nil {
+		return nil, nil
+	}
+
+	// The vm-host endpoint filters machines by pod server-side, so ask it for its
+	// machines; tags, state and parent come back populated and MAAS never returns
+	// machines from another host.
+	machines, err := s.client.VMHosts().VMHost(pod.SystemID()).Machines().ListPopulated(ctx)
+	if err != nil {
+		// A pod that disappeared between the two calls has no VMs left.
 		if isNotFound(err) {
 			return nil, nil
 		}

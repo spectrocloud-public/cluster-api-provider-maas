@@ -10,9 +10,9 @@ import (
 	mock_clientset "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/client/mock"
 )
 
-// ListHostVMs must ask the vm-host for its machines rather than listing every
-// machine in the region and filtering client-side.
-func TestListHostVMsUsesVMHostPopulatedList(t *testing.T) {
+// ListHostVMs must resolve the vm-host backing the host machine and use its
+// numeric pod id: the vm-host API path is not keyed by the machine system id.
+func TestListHostVMsResolvesPodByHostMachine(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -22,8 +22,11 @@ func TestListHostVMsUsesVMHostPopulatedList(t *testing.T) {
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 	m := mock_clientset.NewMockMachine(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts)
-	hosts.EXPECT().VMHost("dmeten").Return(host)
+	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
+	host.EXPECT().HostSystemID().Return("dmeten")
+	host.EXPECT().SystemID().Return("1042")
+	hosts.EXPECT().VMHost("1042").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).Return([]maasclient.Machine{m}, nil)
 
@@ -50,8 +53,47 @@ func TestListHostVMsUsesVMHostPopulatedList(t *testing.T) {
 	}
 }
 
-// A host with no vm-host record (not running LXD, or already gone) has no VMs.
-// Callers rely on an empty list here, not an error.
+// A host that is not a VM host (bare metal without LXD) has no VMs; callers
+// rely on an empty list and must not see the vm-host lookup at all.
+func TestListHostVMsReturnsEmptyWhenHostIsNotAVMHost(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	cs := mock_clientset.NewMockClientSetInterface(ctrl)
+	hosts := mock_clientset.NewMockVMHosts(ctrl)
+	other := mock_clientset.NewMockVMHost(ctrl)
+
+	cs.EXPECT().VMHosts().Return(hosts)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{other}, nil)
+	other.EXPECT().HostSystemID().Return("someoneelse")
+
+	got, err := NewInventoryService(cs).ListHostVMs("6hybb6")
+	if err != nil {
+		t.Fatalf("a non-VM host should not be an error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected no VMs, got %d", len(got))
+	}
+}
+
+// Failing to read the vm-host list is a real error, not an empty host.
+func TestListHostVMsPropagatesHostListError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	cs := mock_clientset.NewMockClientSetInterface(ctrl)
+	hosts := mock_clientset.NewMockVMHosts(ctrl)
+
+	cs.EXPECT().VMHosts().Return(hosts)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).
+		Return(nil, errors.New("unexpected status: 500 (Internal Server Error)"))
+
+	if _, err := NewInventoryService(cs).ListHostVMs("dmeten"); err == nil {
+		t.Fatal("expected the vm-host list error to be propagated")
+	}
+}
+
+// A pod that disappeared between the two calls has no VMs left.
 func TestListHostVMsTreatsNotFoundAsNoVMs(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -61,8 +103,11 @@ func TestListHostVMsTreatsNotFoundAsNoVMs(t *testing.T) {
 	host := mock_clientset.NewMockVMHost(ctrl)
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts)
-	hosts.EXPECT().VMHost("ynarpk").Return(host)
+	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
+	host.EXPECT().HostSystemID().Return("ynarpk")
+	host.EXPECT().SystemID().Return("1035")
+	hosts.EXPECT().VMHost("1035").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).
 		Return(nil, errors.New("unexpected status: 404 (Not Found)"))
@@ -87,8 +132,11 @@ func TestListHostVMsPropagatesOtherErrors(t *testing.T) {
 	host := mock_clientset.NewMockVMHost(ctrl)
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts)
-	hosts.EXPECT().VMHost("dmeten").Return(host)
+	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
+	host.EXPECT().HostSystemID().Return("dmeten")
+	host.EXPECT().SystemID().Return("1042")
+	hosts.EXPECT().VMHost("1042").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).
 		Return(nil, errors.New("unexpected status: 500 (Internal Server Error)"))
