@@ -81,6 +81,9 @@ type MaasMachineReconciler struct {
 	// Test seams for the out-of-band guest path; nil uses the MAAS client.
 	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
 	deleteGuestVMsFunc func(context.Context, *scope.ClusterScope, []guestVM, time.Duration) error
+
+	// Test seam for the delete-path MAAS lookup; nil uses the MAAS client.
+	machineLookup func(context.Context, *scope.MachineScope) (*infrav1beta1.Machine, error)
 }
 
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines,verbs=get;list;watch;create;update;patch;delete
@@ -193,6 +196,14 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 
 	maasMachine := machineScope.MaasMachine
 
+	// Once this controller has released its own finalizer it must stop acting on
+	// the machine, even when another finalizer keeps the object around. A later
+	// reconcile would otherwise release the VM and delete the MAAS record that
+	// orphaning (OrphanedOnDeadParent) promises to preserve.
+	if !controllerutil.ContainsFinalizer(maasMachine, infrav1beta1.MachineFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
 	// Nothing left to report once the finalizer is gone; drop the log state so
 	// a deleted host does not stay in the tracker for the process lifetime.
 	if !controllerutil.ContainsFinalizer(maasMachine, HostEvacuationFinalizer) {
@@ -228,13 +239,22 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	machineSvc := maasmachine.NewService(machineScope)
+	// Enforce the deadline the release policy persisted before touching MAAS. A
+	// lookup failure must not bypass that budget: without this, a persistent read
+	// failure would reconcile straight back into the lookup every time and
+	// ReleaseStuck would never fire.
+	if wait, deferred := releaseDeferred(r.loadReleaseAttempts(maasMachine)); deferred {
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
 
-	// Find existing instance
-	m, err := r.findMachine(ctx, machineScope, machineSvc)
+	// Find existing instance. A read failure is an observation: it proves nothing
+	// about the release, so it must not orphan, but it must advance the retry
+	// budget and back off.
+	m, err := r.lookupMachine(ctx, machineScope)
 	if err != nil {
 		machineScope.Error(err, "unable to find machine")
-		return ctrl.Result{}, err
+		state := r.recordObservationAttempt(ctx, maasMachine, releaseClassStateRead)
+		return r.retryReleaseWithState(ctx, maasMachine, state, err)
 	}
 
 	if m == nil {
@@ -272,6 +292,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	if clusterScope != nil && clusterScope.MaasCluster != nil {
 		eraseMode = clusterScope.MaasCluster.Spec.EraseDisksOnRelease
 	}
+	machineSvc := maasmachine.NewService(machineScope)
 	res, orphaned, err := r.releaseMachineWithPolicy(ctx, machineScope, clusterScope, machineSvc, m, eraseMode)
 	if orphaned {
 		return ctrl.Result{}, nil
@@ -376,6 +397,15 @@ func (r *MaasMachineReconciler) finalizeMachineDeletion(machineScope *scope.Mach
 	conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, "Deleted", clusterv1.ConditionSeverityInfo, "")
 	r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeNormal, "SuccessfulRelease", "Released instance %q", systemID)
 	controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
+}
+
+// lookupMachine returns the MAAS machine backing this scope, or nil when the
+// record is gone. Tests override machineLookup.
+func (r *MaasMachineReconciler) lookupMachine(ctx context.Context, machineScope *scope.MachineScope) (*infrav1beta1.Machine, error) {
+	if r.machineLookup != nil {
+		return r.machineLookup(ctx, machineScope)
+	}
+	return r.findMachine(ctx, machineScope, maasmachine.NewService(machineScope))
 }
 
 // findInstance queries the EC2 apis and retrieves the instance if it exists, returns nil otherwise.
