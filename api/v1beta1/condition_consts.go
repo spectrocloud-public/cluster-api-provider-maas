@@ -164,4 +164,8 @@ const (
 	// OrphanedOnDeadParentReason means the finalizer was released and the MAAS
 	// record was left behind because release kept failing on a dead parent.
 	OrphanedOnDeadParentReason = "OrphanedOnDeadParent"
+
+	// HostLeftAllocatedReason means a dead HCP host was left Deployed and owned
+	// instead of being released or marked Broken.
+	HostLeftAllocatedReason = "HostLeftAllocated"
 )
