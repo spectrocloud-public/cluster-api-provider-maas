@@ -68,16 +68,6 @@ const (
 	DNSAttachPending = "DNSAttachPending"
 )
 
-// Release conditions and reasons for WLC VM release.
-const (
-	// ReleaseReadyCondition reports whether a VM's MAAS record has been released.
-	ReleaseReadyCondition clusterv1.ConditionType = "ReleaseReady"
-
-	// HostLeftAllocatedReason means a dead HCP host was left Deployed and owned
-	// instead of being released or marked Broken.
-	HostLeftAllocatedReason = "HostLeftAllocated"
-)
-
 // Cluster Conditions
 
 const (
@@ -174,4 +164,8 @@ const (
 	// OrphanedOnDeadParentReason means the finalizer was released and the MAAS
 	// record was left behind because release kept failing on a dead parent.
 	OrphanedOnDeadParentReason = "OrphanedOnDeadParent"
+
+	// HostLeftAllocatedReason means a dead HCP host was left Deployed and owned
+	// instead of being released or marked Broken.
+	HostLeftAllocatedReason = "HostLeftAllocated"
 )

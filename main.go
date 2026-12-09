@@ -66,7 +66,7 @@ var (
 	hmcUnhealthyNoScheduleAfter time.Duration
 	hmcDeadHostGracePeriod      time.Duration
 
-	hmcDeadHostLXDProbe         bool
+	hmcDeadHostLXDProbe bool
 
 	releaseAPITimeout      time.Duration
 	releaseRetryBudget     time.Duration
