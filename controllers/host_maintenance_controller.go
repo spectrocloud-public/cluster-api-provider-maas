@@ -585,7 +585,9 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		case bmcOn:
 			// The hardware answers and says it is powered on, so the host is alive;
 			// its OS or LXD is what is broken. Repairing that is operator work, not
-			// orphaning VMs.
+			// orphaning VMs. Log it: the withheld verdict is otherwise only visible
+			// as an absence.
+			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld")
 			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on"); cerr != nil {
 				return false, true, "", time.Time{}, cerr
 			}
