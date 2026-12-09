@@ -75,7 +75,7 @@ type HMCMaintenanceReconciler struct {
 	// adds required conditions, so enabling it can only withhold verdicts.
 	DeadHostBMCProbe bool
 	// bmcProbe is the test seam for the power query; nil uses the real one.
-	bmcProbe func(ctx context.Context, namespace, systemID string) (bool, error)
+	bmcProbe func(ctx context.Context, namespace, systemID string) (bmcState, error)
 
 	// Evacuation lifecycle. Zero values fall back to DefaultHMCConfig.
 	EvacuationTimeout        time.Duration
@@ -574,32 +574,47 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		return false, false, "", time.Time{}, nil
 	}
 
+	bmcEvidence := ""
 	if r.DeadHostBMCProbe {
-		reachable, perr := r.bmcReachable(ctx, maasMachine.Namespace, hostSystemID)
+		state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID)
 		if perr != nil {
 			// Unknown: nothing proven about the host, keep it pending.
 			return false, true, "", time.Time{}, perr
 		}
-		if reachable {
-			// The host answers out of band, so it is alive; its OS or LXD is what
-			// is broken. Repairing that is operator work, not orphaning VMs.
-			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reachable"); cerr != nil {
+		switch state {
+		case bmcOn:
+			// The hardware answers and says it is powered on, so the host is alive;
+			// its OS or LXD is what is broken. Repairing that is operator work, not
+			// orphaning VMs.
+			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on"); cerr != nil {
 				return false, true, "", time.Time{}, cerr
 			}
 			return false, false, "", time.Time{}, nil
-		}
-		guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID)
-		if guardErr != nil {
-			// A management-network read failure is unknown: keep the grace clock.
-			return false, true, "", time.Time{}, guardErr
-		}
-		if !guardOK {
-			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC guard not met"); cerr != nil {
-				return false, true, "", time.Time{}, cerr
+		case bmcOff:
+			// The power controller answered "off": the host is not running. That is
+			// dead-host evidence, and because it answered, the management path is
+			// healthy, so no separate BMC guard is needed.
+			bmcEvidence = "BMC reports off"
+			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String())
+		case bmcUnreachable:
+			// The power controller did not answer. A management-network outage would
+			// look the same, so require another host's BMC to answer.
+			guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID)
+			if guardErr != nil {
+				// A management-network read failure is unknown: keep the grace clock.
+				return false, true, "", time.Time{}, guardErr
 			}
-			return false, false, "", time.Time{}, nil
+			if !guardOK {
+				if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC guard not met"); cerr != nil {
+					return false, true, "", time.Time{}, cerr
+				}
+				return false, false, "", time.Time{}, nil
+			}
+			bmcEvidence = "BMC unreachable"
+			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
+		default:
+			return false, true, "", time.Time{}, fmt.Errorf("unexpected BMC state %s", state)
 		}
-		log.Info("Dead-host BMC probe", "host", hostSystemID, "reachable", false, "guard", true)
 	}
 
 	guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID)
@@ -662,7 +677,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		evidence = "LXD unreachable, rack guard ok"
 	}
 	if r.DeadHostBMCProbe {
-		evidence = "LXD unreachable, BMC unreachable, LXD and BMC guards ok"
+		evidence = fmt.Sprintf("LXD unreachable, %s, guards ok", bmcEvidence)
 	}
 	if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
 		infrav1beta1.HostEvacuationHostDeadReason, clusterv1.ConditionSeverityWarning,
@@ -704,14 +719,15 @@ func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *in
 		if other.Spec.Parent != nil && *other.Spec.Parent != "" {
 			continue
 		}
-		reachable, err := r.bmcReachable(ctx, maasMachine.Namespace, *other.Spec.SystemID)
+		state, err := r.bmcState(ctx, maasMachine.Namespace, *other.Spec.SystemID)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		if reachable {
+		// Any answer means the management path works, whether the host is on or off.
+		if state == bmcOn || state == bmcOff {
 			r.bmcGuardHost, r.bmcGuardChecked, r.bmcGuardOK, r.bmcGuardErr = currentHost, time.Now(), true, nil
 			return true, nil
 		}

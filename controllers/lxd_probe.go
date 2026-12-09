@@ -137,20 +137,49 @@ func resolveVMHostPodID(ctx context.Context, endpoint, apiKey, hostSystemID stri
 	return "", false, nil
 }
 
-// bmcReachable asks MAAS for the host's live power state, which requires it to
-// reach the host's power controller (IPMI/Redfish). This is an out-of-band path:
-// it stays answerable while the host's OS and LXD are down, so a reachable BMC
-// is positive evidence that the host is alive.
+// bmcState is the outcome of asking a host's power controller for its state.
+type bmcState int
+
+const (
+	// bmcUnknown means nothing was proven: timeout, MAAS unreachable, bad reply.
+	bmcUnknown bmcState = iota
+	// bmcOn means the power controller answered "on": the hardware is alive.
+	bmcOn
+	// bmcOff means the power controller answered "off": the host is not running.
+	// That is dead-host evidence, and because the power controller answered, the
+	// management path itself is healthy.
+	bmcOff
+	// bmcUnreachable means MAAS reported that the power query failed.
+	bmcUnreachable
+)
+
+func (s bmcState) String() string {
+	switch s {
+	case bmcOn:
+		return "on"
+	case bmcOff:
+		return "off"
+	case bmcUnreachable:
+		return "unreachable"
+	default:
+		return "unknown"
+	}
+}
+
+// bmcState asks MAAS for the host's live power state, which requires it to reach
+// the host's power controller (IPMI/Redfish). This is an out-of-band path: it
+// stays answerable, on standby power, while the host's OS and LXD are down.
 //
-// A 5xx is MAAS reporting the power query failed. A transport failure to MAAS is
-// unknown: it says nothing about the host.
-func (r *HMCMaintenanceReconciler) bmcReachable(ctx context.Context, namespace, systemID string) (bool, error) {
+// The reply state decides what it proves: "on" means the hardware is alive,
+// "off" means the host is not running, a 5xx means the power query failed, and a
+// transport failure to MAAS proves nothing about the host.
+func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, systemID string) (bmcState, error) {
 	if r.bmcProbe != nil {
 		return r.bmcProbe(ctx, namespace, systemID)
 	}
 	endpoint, apiKey, err := maintenance.GetMAASCredentials(r.Client, namespace)
 	if err != nil {
-		return false, fmt.Errorf("read MAAS credentials: %w", err)
+		return bmcUnknown, fmt.Errorf("read MAAS credentials: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, bmcProbeTimeout)
@@ -161,18 +190,18 @@ func (r *HMCMaintenanceReconciler) bmcReachable(ctx context.Context, namespace, 
 	u := strings.TrimRight(endpoint, "/") + "/api/2.0/machines/" + url.PathEscape(systemID) + "/op-query_power_state"
 	header, err := oauth1Header(http.MethodGet, u, nil, apiKey)
 	if err != nil {
-		return false, err
+		return bmcUnknown, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, err
+		return bmcUnknown, err
 	}
 	req.Header.Set("Authorization", header)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("MAAS unreachable while querying power state: %w", err)
+		return bmcUnknown, fmt.Errorf("MAAS unreachable while querying power state: %w", err)
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
@@ -182,19 +211,25 @@ func (r *HMCMaintenanceReconciler) bmcReachable(ctx context.Context, namespace, 
 			State string `json:"state"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&state); err != nil {
-			return false, fmt.Errorf("decode power state: %w", err)
+			return bmcUnknown, fmt.Errorf("decode power state: %w", err)
 		}
-		if state.State == "" {
-			return false, fmt.Errorf("power state reply has no state")
+		switch strings.ToLower(state.State) {
+		case "on":
+			return bmcOn, nil
+		case "off":
+			return bmcOff, nil
+		case "":
+			return bmcUnknown, fmt.Errorf("power state reply has no state")
+		default:
+			return bmcUnknown, fmt.Errorf("unexpected power state %q", state.State)
 		}
-		return true, nil
 	case resp.StatusCode >= 500:
 		// MAAS asked the power controller and it did not answer.
-		return false, nil
+		return bmcUnreachable, nil
 	case resp.StatusCode == http.StatusNotFound:
-		return false, fmt.Errorf("machine %s not found in MAAS", systemID)
+		return bmcUnknown, fmt.Errorf("machine %s not found in MAAS", systemID)
 	default:
-		return false, fmt.Errorf("power query returned %s", resp.Status)
+		return bmcUnknown, fmt.Errorf("power query returned %s", resp.Status)
 	}
 }
 

@@ -100,12 +100,24 @@ func TestBMCProbeReachable(t *testing.T) {
 		gotPath, gotMethod = req.URL.Path, req.Method
 		_, _ = w.Write([]byte(`{"state":"on"}`))
 	})
-	reachable, err := r.bmcReachable(context.Background(), "ns", "dmeten")
-	if err != nil || !reachable {
-		t.Fatalf("expected reachable: reachable=%v err=%v", reachable, err)
+	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	if err != nil || state != bmcOn {
+		t.Fatalf("expected bmcOn: state=%v err=%v", state, err)
 	}
 	if gotMethod != http.MethodGet || gotPath != "/api/2.0/machines/dmeten/op-query_power_state" {
 		t.Fatalf("unexpected request: %s %s", gotMethod, gotPath)
+	}
+}
+
+// A host that lost power still has a BMC answering "off" on standby: that is
+// dead-host evidence, not "host alive".
+func TestBMCProbePoweredOff(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte(`{"state":"off"}`))
+	})
+	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	if err != nil || state != bmcOff {
+		t.Fatalf("expected bmcOff: state=%v err=%v", state, err)
 	}
 }
 
@@ -115,9 +127,9 @@ func TestBMCProbeServerErrorIsUnreachable(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`ExitError: exit status 1`))
 	})
-	reachable, err := r.bmcReachable(context.Background(), "ns", "dmeten")
-	if err != nil || reachable {
-		t.Fatalf("a 5xx must read as unreachable: reachable=%v err=%v", reachable, err)
+	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	if err != nil || state != bmcUnreachable {
+		t.Fatalf("a 5xx must read as unreachable: state=%v err=%v", state, err)
 	}
 }
 
@@ -129,7 +141,7 @@ func TestBMCProbeUnexpectedRepliesAreUnknown(t *testing.T) {
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
 			r, _ := probeReconcilerWithServer(t, h)
-			if _, err := r.bmcReachable(context.Background(), "ns", "dmeten"); err == nil {
+			if _, err := r.bmcState(context.Background(), "ns", "dmeten"); err == nil {
 				t.Fatal("expected unknown (error)")
 			}
 		})
@@ -139,7 +151,7 @@ func TestBMCProbeUnexpectedRepliesAreUnknown(t *testing.T) {
 func TestBMCProbeMAASUnreachableIsUnknown(t *testing.T) {
 	r, srv := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {})
 	srv.Close()
-	if _, err := r.bmcReachable(context.Background(), "ns", "dmeten"); err == nil {
+	if _, err := r.bmcState(context.Background(), "ns", "dmeten"); err == nil {
 		t.Fatal("a transport failure to MAAS must not read as an unreachable BMC")
 	}
 }
