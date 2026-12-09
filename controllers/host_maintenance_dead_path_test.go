@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -391,5 +393,139 @@ func TestPercentEncode(t *testing.T) {
 		if got := percentEncode(in); got != want {
 			t.Errorf("percentEncode(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// ---- BMC probe -------------------------------------------------------------
+
+// bmcVerdictFixture is a host whose node is dead, whose grace period has passed
+// and whose LXD probe says unreachable, plus one other HCP host.
+func bmcVerdictFixture(t *testing.T) (*HMCMaintenanceReconciler, *HostMaintenanceService, *infrav1beta1.MaasMachine, *deadPathTags) {
+	t.Helper()
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	otherSys := "otherhost"
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &otherSys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "on"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+	r.DeadHostBMCProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
+	return r, svc, mm, tags
+}
+
+func addedTag(added []string, want string) bool {
+	for _, a := range added {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A BMC that answers proves the host is alive: its OS or LXD is broken, which is
+// operator repair, never an orphaning verdict.
+func TestEvaluateDeadHostBMCReachableWithholdsVerdict(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(_ context.Context, _, sys string) (bool, error) { return true, nil }
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("a reachable BMC must withhold the verdict: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if addedTag(tags.added, "host/"+maintenance.TagHostDead) {
+		t.Fatalf("host-dead must not be published: %v", tags.added)
+	}
+}
+
+// Every independent path down and the BMC guard met: publish.
+func TestEvaluateDeadHostBMCUnreachableWithGuardPublishes(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(_ context.Context, _, sys string) (bool, error) { return sys == "otherhost", nil }
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("expected a verdict: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+	if !addedTag(tags.added, "host/"+maintenance.TagHostDead) {
+		t.Fatalf("host-dead not published: %v", tags.added)
+	}
+	cond := conditions.Get(mm, infrav1beta1.HostEvacuationReadyCondition)
+	if cond == nil || !strings.Contains(cond.Message, "BMC unreachable") {
+		t.Fatalf("the condition must name the BMC evidence: %+v", cond)
+	}
+}
+
+// No other BMC answers either: the management network is the likelier fault, so
+// a single-host verdict must not be published.
+func TestEvaluateDeadHostBMCGuardNotMetWithholdsVerdict(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(context.Context, string, string) (bool, error) { return false, nil }
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("a failed BMC guard must withhold the verdict: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if addedTag(tags.added, "host/"+maintenance.TagHostDead) {
+		t.Fatalf("host-dead must not be published: %v", tags.added)
+	}
+}
+
+// A power query that cannot be evaluated proves nothing: stay pending.
+func TestEvaluateDeadHostBMCUnknownPends(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(context.Context, string, string) (bool, error) {
+		return false, errors.New("MAAS unreachable while querying power state")
+	}
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err == nil || dead || !pending {
+		t.Fatalf("an unknown BMC result must pend with an error: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing may be published while unknown: %v", tags.added)
+	}
+}
+
+// The guard's own read failure is unknown too, not a passed or failed guard.
+func TestEvaluateDeadHostBMCGuardErrorPends(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(_ context.Context, _, sys string) (bool, error) {
+		if sys == "otherhost" {
+			return false, errors.New("timeout")
+		}
+		return false, nil
+	}
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err == nil || dead || !pending {
+		t.Fatalf("a guard read failure must pend: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing may be published while unknown: %v", tags.added)
+	}
+}
+
+// Enabling the BMC method turns the live LXD probe on: a reachable LXD API
+// clears the verdict before the BMC is even asked.
+func TestEvaluateDeadHostBMCModeUsesLiveLXDProbe(t *testing.T) {
+	r, svc, mm, _ := bmcVerdictFixture(t)
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return true, nil }
+	bmcCalls := 0
+	r.bmcProbe = func(context.Context, string, string) (bool, error) { bmcCalls++; return false, nil }
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("a reachable LXD API must clear: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if bmcCalls != 0 {
+		t.Fatalf("BMC must not be queried once LXD answers, got %d calls", bmcCalls)
 	}
 }

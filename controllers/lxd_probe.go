@@ -7,11 +7,13 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +23,10 @@ import (
 // probeTimeout bounds a single reachability probe. MAAS answers in a couple of
 // seconds when LXD is up and fails fast when the port is unreachable.
 const probeTimeout = 10 * time.Second
+
+// bmcProbeTimeout bounds a power query. MAAS answers in 2-3s on the healthy
+// path but documents a wait of up to 30s while the power controller replies.
+const bmcProbeTimeout = 30 * time.Second
 
 // lxdReachable asks MAAS to refresh the vm-host, which requires it to talk to
 // that host's LXD REST API. A 2xx proves the API is reachable; a 5xx, timeout or
@@ -41,7 +47,18 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	u := strings.TrimRight(endpoint, "/") + "/api/2.0/vm-hosts/" + url.PathEscape(systemID) + "/"
+	// The vm-host API is keyed by the pod's numeric id, not by the host machine's
+	// system id. Resolve it first; a host without a vm-host record has no LXD API
+	// to be unreachable, which must not produce a dead verdict.
+	podID, isVMHost, err := resolveVMHostPodID(ctx, endpoint, apiKey, systemID)
+	if err != nil {
+		return false, err
+	}
+	if !isVMHost {
+		return true, nil
+	}
+
+	u := strings.TrimRight(endpoint, "/") + "/api/2.0/vm-hosts/" + url.PathEscape(podID) + "/"
 	query := url.Values{"op": {"refresh"}}
 	header, err := oauth1Header(http.MethodPost, u, query, apiKey)
 	if err != nil {
@@ -56,8 +73,9 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		// Timeout or connection failure: MAAS could not reach the LXD API.
-		return false, nil
+		// MAAS itself did not answer: that says nothing about the host, so this is
+		// unknown rather than evidence that LXD is unreachable.
+		return false, fmt.Errorf("MAAS unreachable while refreshing vm-host: %w", err)
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 
@@ -72,6 +90,111 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 		return false, nil
 	default:
 		return false, fmt.Errorf("vm-host refresh returned %s", resp.Status)
+	}
+}
+
+// resolveVMHostPodID returns the numeric pod id MAAS keys /vm-hosts/{id}/ by,
+// looked up from the backing host machine's system id.
+func resolveVMHostPodID(ctx context.Context, endpoint, apiKey, hostSystemID string) (string, bool, error) {
+	u := strings.TrimRight(endpoint, "/") + "/api/2.0/vm-hosts/"
+	header, err := oauth1Header(http.MethodGet, u, nil, apiKey)
+	if err != nil {
+		return "", false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("Authorization", header)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", false, fmt.Errorf("MAAS unreachable while listing vm-hosts: %w", err)
+	}
+	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", false, fmt.Errorf("listing vm-hosts returned %s", resp.Status)
+	}
+
+	var hosts []struct {
+		ID   int `json:"id"`
+		Host struct {
+			SystemID string `json:"system_id"`
+		} `json:"host"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&hosts); err != nil {
+		return "", false, fmt.Errorf("decode vm-hosts: %w", err)
+	}
+	for _, h := range hosts {
+		if h.Host.SystemID == hostSystemID {
+			return strconv.Itoa(h.ID), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// bmcReachable asks MAAS for the host's live power state, which requires it to
+// reach the host's power controller (IPMI/Redfish). This is an out-of-band path:
+// it stays answerable while the host's OS and LXD are down, so a reachable BMC
+// is positive evidence that the host is alive.
+//
+// A 5xx is MAAS reporting the power query failed. A transport failure to MAAS is
+// unknown: it says nothing about the host.
+func (r *HMCMaintenanceReconciler) bmcReachable(ctx context.Context, namespace, systemID string) (bool, error) {
+	if r.bmcProbe != nil {
+		return r.bmcProbe(ctx, namespace, systemID)
+	}
+	endpoint, apiKey, err := maintenance.GetMAASCredentials(r.Client, namespace)
+	if err != nil {
+		return false, fmt.Errorf("read MAAS credentials: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, bmcProbeTimeout)
+	defer cancel()
+
+	// GET .../op-query_power_state is the read-only form verified against MAAS
+	// 3.6: 200 {"state":"on"} in 2-3s, 5xx when the power controller fails.
+	u := strings.TrimRight(endpoint, "/") + "/api/2.0/machines/" + url.PathEscape(systemID) + "/op-query_power_state"
+	header, err := oauth1Header(http.MethodGet, u, nil, apiKey)
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", header)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("MAAS unreachable while querying power state: %w", err)
+	}
+	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
+
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		var state struct {
+			State string `json:"state"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&state); err != nil {
+			return false, fmt.Errorf("decode power state: %w", err)
+		}
+		if state.State == "" {
+			return false, fmt.Errorf("power state reply has no state")
+		}
+		return true, nil
+	case resp.StatusCode >= 500:
+		// MAAS asked the power controller and it did not answer.
+		return false, nil
+	case resp.StatusCode == http.StatusNotFound:
+		return false, fmt.Errorf("machine %s not found in MAAS", systemID)
+	default:
+		return false, fmt.Errorf("power query returned %s", resp.Status)
 	}
 }
 
@@ -117,7 +240,9 @@ func oauth1Header(method, rawURL string, query url.Values, apiKey string) (strin
 		baseURL = baseURL[:i]
 	}
 	base := strings.ToUpper(method) + "&" + percentEncode(baseURL) + "&" + percentEncode(strings.Join(pairs, "&"))
-	key := percentEncode(secret) + "&"
+	// The signing key is consumer_secret&token_secret. MAAS API keys carry no
+	// consumer secret, so the key is "&" followed by the token secret.
+	key := "&" + percentEncode(secret)
 	mac := hmac.New(sha1.New, []byte(key))
 	mac.Write([]byte(base))
 	params["oauth_signature"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))

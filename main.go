@@ -67,6 +67,7 @@ var (
 	hmcDeadHostGracePeriod      time.Duration
 
 	hmcDeadHostLXDProbe bool
+	hmcDeadHostBMCProbe bool
 
 	releaseAPITimeout      time.Duration
 	releaseRetryBudget     time.Duration
@@ -233,6 +234,7 @@ func main() {
 				UnhealthyNoScheduleAfter: hmcUnhealthyNoScheduleAfter,
 				DeadHostGracePeriod:      hmcDeadHostGracePeriod,
 				DeadHostLXDProbe:         hmcDeadHostLXDProbe,
+				DeadHostBMCProbe:         hmcDeadHostBMCProbe,
 			}).SetupWithManager(ctx, mgr, concurrency(1)); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "HMC")
 				os.Exit(1)
@@ -292,8 +294,10 @@ func initFlags(fs *pflag.FlagSet) {
 		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
 	fs.BoolVar(&hmcDeadHostLXDProbe, "hmc-dead-host-lxd-probe", false,
 		"Decide the dead-host LXD signal from a live MAAS vm-host refresh (which contacts the host's LXD API) instead of cached VM power states.")
+	fs.BoolVar(&hmcDeadHostBMCProbe, "hmc-dead-host-bmc-probe", false,
+		"Also require the host's BMC to fail a live MAAS power query, and another host's BMC to answer one, before publishing a dead-host verdict. Implies the live LXD probe.")
 	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,
-		"How long both dead-host signals must hold before HMC publishes the verdict.")
+		"How long the dead-host signals must hold before HMC publishes the verdict.")
 
 	fs.DurationVar(&releaseAPITimeout, "maas-api-timeout", 2*time.Minute,
 		"Per-call MAAS API timeout for release, reads, lists and deletes.")
