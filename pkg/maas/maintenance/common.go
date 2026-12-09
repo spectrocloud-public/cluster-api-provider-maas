@@ -150,22 +150,53 @@ func machineFromClient(det maasclient.Machine) Machine {
 func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, error) {
 	ctx := context.Background()
 
-	// The API ignores the parent filter, and the client's list response already
-	// carries tags, state and parent. Filter that populated list instead of a
-	// GET per machine. S5 replaces this with the pod-filtered ListPopulated.
-	all, err := s.client.Machines().List(ctx, maasclient.ParamsBuilder())
+	// MAAS has no parent filter, and the vm-host API path is keyed by the pod's
+	// numeric id, not by the host machine's system id. Resolve the pod that backs
+	// this host first. A host that is not a VM host (bare metal without LXD) has
+	// no VMs, which callers already rely on.
+	hosts, err := s.client.VMHosts().List(ctx, maasclient.ParamsBuilder())
 	if err != nil {
-		return nil, fmt.Errorf("failed to list machines: %w", err)
+		return nil, fmt.Errorf("failed to list vm hosts: %w", err)
+	}
+	var pod maasclient.VMHost
+	for _, h := range hosts {
+		if h.HostSystemID() == hostSystemID {
+			pod = h
+			break
+		}
+	}
+	if pod == nil {
+		return nil, nil
 	}
 
-	var out []Machine
-	for _, det := range all {
-		if det.Parent() != hostSystemID {
-			continue
+	// The vm-host endpoint filters machines by pod server-side, so ask it for its
+	// machines; tags, state and parent come back populated and MAAS never returns
+	// machines from another host. Use the host returned by List directly: it
+	// carries the pod name, so ListPopulated does not have to fetch the host again.
+	machines, err := pod.Machines().ListPopulated(ctx)
+	if err != nil {
+		// A pod that disappeared between the two calls has no VMs left.
+		if isNotFound(err) {
+			return nil, nil
 		}
+		return nil, fmt.Errorf("failed to list machines for vm host %s: %w", hostSystemID, err)
+	}
+
+	out := make([]Machine, 0, len(machines))
+	for _, det := range machines {
 		out = append(out, machineFromClient(det))
 	}
 	return out, nil
+}
+
+// isNotFound reports whether a MAAS client error is a 404. The client includes
+// the response body in the error, so match the status only: a 500 whose body
+// happens to contain "not found" must stay an error.
+func isNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "status: 404")
 }
 
 // ListAllVMs lists all VMs in the MAAS inventory (machines with power_type="lxd")
