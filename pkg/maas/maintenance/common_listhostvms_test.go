@@ -22,11 +22,9 @@ func TestListHostVMsResolvesPodByHostMachine(t *testing.T) {
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 	m := mock_clientset.NewMockMachine(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	cs.EXPECT().VMHosts().Return(hosts)
 	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
 	host.EXPECT().HostSystemID().Return("dmeten")
-	host.EXPECT().SystemID().Return("1042")
-	hosts.EXPECT().VMHost("1042").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).Return([]maasclient.Machine{m}, nil)
 
@@ -103,11 +101,9 @@ func TestListHostVMsTreatsNotFoundAsNoVMs(t *testing.T) {
 	host := mock_clientset.NewMockVMHost(ctrl)
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	cs.EXPECT().VMHosts().Return(hosts)
 	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
 	host.EXPECT().HostSystemID().Return("ynarpk")
-	host.EXPECT().SystemID().Return("1035")
-	hosts.EXPECT().VMHost("1035").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).
 		Return(nil, errors.New("unexpected status: 404 (Not Found)"))
@@ -118,6 +114,29 @@ func TestListHostVMsTreatsNotFoundAsNoVMs(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("expected no VMs, got %d", len(got))
+	}
+}
+
+// The client includes the response body in errors, so a 500 whose body contains
+// "not found" must not be mistaken for a 404 and reported as an empty host.
+func TestListHostVMsTreats500WithNotFoundBodyAsError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	cs := mock_clientset.NewMockClientSetInterface(ctrl)
+	hosts := mock_clientset.NewMockVMHosts(ctrl)
+	host := mock_clientset.NewMockVMHost(ctrl)
+	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
+
+	cs.EXPECT().VMHosts().Return(hosts)
+	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
+	host.EXPECT().HostSystemID().Return("dmeten")
+	host.EXPECT().Machines().Return(hostMachines)
+	hostMachines.EXPECT().ListPopulated(gomock.Any()).
+		Return(nil, errors.New("status: 500, message: required resource not found"))
+
+	if _, err := NewInventoryService(cs).ListHostVMs("dmeten"); err == nil {
+		t.Fatal("a 500 containing 'not found' must be propagated as an error")
 	}
 }
 
@@ -132,11 +151,9 @@ func TestListHostVMsPropagatesOtherErrors(t *testing.T) {
 	host := mock_clientset.NewMockVMHost(ctrl)
 	hostMachines := mock_clientset.NewMockVMHostMachines(ctrl)
 
-	cs.EXPECT().VMHosts().Return(hosts).Times(2)
+	cs.EXPECT().VMHosts().Return(hosts)
 	hosts.EXPECT().List(gomock.Any(), gomock.Any()).Return([]maasclient.VMHost{host}, nil)
 	host.EXPECT().HostSystemID().Return("dmeten")
-	host.EXPECT().SystemID().Return("1042")
-	hosts.EXPECT().VMHost("1042").Return(host)
 	host.EXPECT().Machines().Return(hostMachines)
 	hostMachines.EXPECT().ListPopulated(gomock.Any()).
 		Return(nil, errors.New("unexpected status: 500 (Internal Server Error)"))

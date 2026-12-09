@@ -171,8 +171,9 @@ func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, erro
 
 	// The vm-host endpoint filters machines by pod server-side, so ask it for its
 	// machines; tags, state and parent come back populated and MAAS never returns
-	// machines from another host.
-	machines, err := s.client.VMHosts().VMHost(pod.SystemID()).Machines().ListPopulated(ctx)
+	// machines from another host. Use the host returned by List directly: it
+	// carries the pod name, so ListPopulated does not have to fetch the host again.
+	machines, err := pod.Machines().ListPopulated(ctx)
 	if err != nil {
 		// A pod that disappeared between the two calls has no VMs left.
 		if isNotFound(err) {
@@ -188,13 +189,14 @@ func (s *maasInventoryService) ListHostVMs(hostSystemID string) ([]Machine, erro
 	return out, nil
 }
 
-// isNotFound reports whether a MAAS client error is a 404.
+// isNotFound reports whether a MAAS client error is a 404. The client includes
+// the response body in the error, so match the status only: a 500 whose body
+// happens to contain "not found" must stay an error.
 func isNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "status: 404") || strings.Contains(msg, "not found")
+	return strings.Contains(strings.ToLower(err.Error()), "status: 404")
 }
 
 // ListAllVMs lists all VMs in the MAAS inventory (machines with power_type="lxd")
