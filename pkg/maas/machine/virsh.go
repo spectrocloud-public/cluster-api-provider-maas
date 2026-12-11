@@ -35,6 +35,18 @@ const (
 	vmStateFailedTesting       = infrav1beta1.MachineState("Failed testing")
 )
 
+// vmOrphanDomainAnnotation records the host holding a libvirt domain named after this
+// machine's VM that MAAS does not know; while set, the VM is not composed again.
+const vmOrphanDomainAnnotation = "maas.spectrocloud.com/vm-orphan-domain-host"
+
+// ComposeError is a compose that failed for a reason not handled elsewhere. MAAS can leak a
+// volume on each failed compose, so the controller retries it slowly rather than backing off
+// from milliseconds.
+type ComposeError struct{ Cause error }
+
+func (e *ComposeError) Error() string { return e.Cause.Error() }
+func (e *ComposeError) Unwrap() error { return e.Cause }
+
 // vmComposedAtAnnotation records when the VM was composed or adopted (RFC 3339).
 const vmComposedAtAnnotation = "maas.spectrocloud.com/vm-composed-at"
 
@@ -216,7 +228,11 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 			return nil, err
 		}
 		s.scope.Info("Adopting a previously composed virsh VM", "hostname", vmName, "system-id", existing.SystemID())
+		delete(mm.Annotations, vmOrphanDomainAnnotation)
 		return s.recordComposedVM(ctx, existing, "")
+	}
+	if host := mm.Annotations[vmOrphanDomainAnnotation]; host != "" {
+		return nil, &virsh.OrphanDomainError{Host: host, Hostname: vmName}
 	}
 
 	hosts, err := s.maasClient.VMHosts().List(ctx, nil)
@@ -270,7 +286,18 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 				return s.recordComposedVM(ctx, existing, zoneName(host))
 			}
 		}
-		return nil, err
+		var orphan *virsh.OrphanDomainError
+		if errors.As(err, &orphan) {
+			if mm.Annotations == nil {
+				mm.Annotations = map[string]string{}
+			}
+			mm.Annotations[vmOrphanDomainAnnotation] = orphan.Host
+			if perr := s.scope.PatchObject(); perr != nil {
+				return nil, errors.Wrapf(perr, "virsh: failed to record orphan domain %q", vmName)
+			}
+			return nil, err
+		}
+		return nil, &ComposeError{Cause: err}
 	}
 
 	return nil, s.waitForVirshHost(&virsh.NoEligibleHostError{

@@ -465,6 +465,9 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			}
 			machineScope.Error(err, "unable to create m")
 			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
+			if isVirshComposeError(err) {
+				return ctrl.Result{RequeueAfter: time.Minute}, nil
+			}
 			return ctrl.Result{}, err
 		}
 
@@ -604,10 +607,17 @@ func keepsDeployReason(reason string) bool {
 	return reason == infrav1beta1.MachineDeployFailedReason || reason == infrav1beta1.VirshVMNotProgressingReason
 }
 
+// isVirshComposeError reports a failed virsh compose that is retried on a fixed interval.
+func isVirshComposeError(err error) bool {
+	var failed *maasmachine.ComposeError
+	return errors.As(err, &failed)
+}
+
 // isVirshVMNotProgressing reports a composed virsh VM that MAAS will not commission.
 func isVirshVMNotProgressing(err error) bool {
 	var stuck *maasmachine.VMNotProgressingError
-	return errors.As(err, &stuck)
+	var orphan *virsh.OrphanDomainError
+	return errors.As(err, &stuck) || errors.As(err, &orphan)
 }
 
 func isConfirmedPoweredOff(powerState string) bool {

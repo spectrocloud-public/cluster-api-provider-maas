@@ -1193,3 +1193,61 @@ func TestVirshUnconfiguredAllocatedVMIsNotConfiguredOrDeployed(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("release it")))
 	g.Expect(*ops).To(BeEmpty())
 }
+
+func orphanDefineError(hostname string) error {
+	return errors.New("Unable to compose machine because: Failed talking to pod: Virsh command ['define', '/tmp/tmp7c3zsxjs'] failed: Failed to define domain from /tmp/tmp7c3zsxjs\nerror: operation failed: domain '" + hostname + "' already exists with uuid 0ab29560-7b10-4e4e-9849-5de66131b524")
+}
+
+// Each compose of a name libvirt already has leaks a volume and fails, so after the first such
+// failure the VM must not be composed again.
+func TestVirshStopsComposingOverAnOrphanDomain(t *testing.T) {
+	g := NewWithT(t)
+
+	host := &fakeVMHost{name: "kvm1", cores: 32, memory: 65536, composer: &fakeComposer{}}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, nil)
+	host.composer.err = orphanDefineError(s.virshVMName())
+
+	_, err := s.DeployMachine("userdata")
+	var orphan *virsh.OrphanDomainError
+	g.Expect(errors.As(err, &orphan)).To(BeTrue(), "got %v", err)
+	g.Expect(s.scope.MaasMachine.Annotations).To(HaveKeyWithValue(vmOrphanDomainAnnotation, "kvm1"))
+
+	_, err = s.DeployMachine("userdata")
+	g.Expect(errors.As(err, &orphan)).To(BeTrue(), "got %v", err)
+	g.Expect(host.composer.calls).To(Equal(1), "a recorded orphan domain must stop further composes")
+}
+
+// Once MAAS knows the domain (someone refreshed the VM host), it is adopted as usual.
+func TestVirshAdoptsAnOrphanDomainOnceMAASHasIt(t *testing.T) {
+	g := NewWithT(t)
+
+	orphan := &fakeMachine{systemID: "vm9", powerType: "virsh", hostname: "vm-worker-0-abcde", state: "Commissioning", zone: &fakeZone{id: 3, name: "zone-a"}}
+	host := &fakeVMHost{name: "kvm1", cores: 32, memory: 65536, composer: &fakeComposer{}}
+	c := newFakeClientSet(orphan)
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, func(mm *infrav1beta1.MaasMachine) {
+		mm.Annotations = map[string]string{vmOrphanDomainAnnotation: "kvm1"}
+	})
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(host.composer.calls).To(BeZero())
+	g.Expect(s.scope.MaasMachine.Spec.ProviderID).To(Equal(ptr.To("maas:///zone-a/vm9")))
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmOrphanDomainAnnotation))
+}
+
+func TestVirshMarksOtherComposeFailures(t *testing.T) {
+	g := NewWithT(t)
+
+	host := &fakeVMHost{name: "kvm1", cores: 32, memory: 65536, composer: &fakeComposer{err: errors.New("Connection was closed cleanly.")}}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshService(t, c, nil)
+
+	_, err := s.DeployMachine("userdata")
+	var failed *ComposeError
+	g.Expect(errors.As(err, &failed)).To(BeTrue(), "got %T: %v", err, err)
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmOrphanDomainAnnotation))
+}

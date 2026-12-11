@@ -46,3 +46,28 @@ func TestKeepsDeployReason(t *testing.T) {
 	g.Expect(keepsDeployReason(infrav1beta1.MachineDeployStartedReason)).To(BeFalse())
 	g.Expect(keepsDeployReason("")).To(BeFalse())
 }
+
+func TestOrphanDomainIsNotProgressing(t *testing.T) {
+	g := NewWithT(t)
+
+	orphan := errors.Wrapf(
+		errors.Wrap(&virsh.OrphanDomainError{Host: "kvm1", Hostname: "vm-x"}, "virsh: compose failed prior to deploy"),
+		"failed to deploy MaasMachine instance")
+
+	g.Expect(isVirshVMNotProgressing(orphan)).To(BeTrue())
+	g.Expect(isVirshComposeError(orphan)).To(BeFalse())
+}
+
+// Each failed compose can leak a MAAS volume, so it must not be retried on the controller's
+// default backoff, which starts at milliseconds.
+func TestIsVirshComposeError(t *testing.T) {
+	g := NewWithT(t)
+
+	failed := errors.Wrapf(
+		errors.Wrap(&maasmachine.ComposeError{Cause: errors.New("Connection was closed cleanly.")}, "virsh: compose failed prior to deploy"),
+		"failed to deploy MaasMachine instance")
+
+	g.Expect(isVirshComposeError(failed)).To(BeTrue())
+	g.Expect(isVirshComposeError(errors.New("deploy failed"))).To(BeFalse())
+	g.Expect(isVirshComposeError(maasmachine.ErrVMComposing)).To(BeFalse())
+}

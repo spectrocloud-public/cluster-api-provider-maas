@@ -3,6 +3,7 @@ package virsh
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/spectrocloud/maas-client-go/maasclient"
@@ -264,5 +265,36 @@ func TestComposeAcceptsIPv6SubnetCIDR(t *testing.T) {
 	}
 	if got, want := c.gotParams.Values().Get("interfaces"), "eth0:subnet_cidr=2001:db8:10::/64"; got != want {
 		t.Fatalf("interfaces = %q, want %q", got, want)
+	}
+}
+
+// The define error libvirt returns through MAAS when a domain from an earlier, half-finished
+// compose is still on the host.
+const orphanDefineError = "Unable to compose machine because: Failed talking to pod: Virsh command ['define', '/tmp/tmp7c3zsxjs'] failed: Failed to define domain from /tmp/tmp7c3zsxjs\nerror: operation failed: domain 'vm-x' already exists with uuid 0ab29560-7b10-4e4e-9849-5de66131b524"
+
+func TestComposeSurfacesOrphanDomainAsTypedError(t *testing.T) {
+	c := &recordingComposer{returnErr: errors.New(orphanDefineError)}
+	host := newComposableHost("kvm1", "zone-a", "pool-a", c)
+
+	_, err := Compose(context.Background(), host, ComposeRequest{Hostname: "vm-x", Cores: 2, MemoryMB: 4096})
+
+	var orphan *OrphanDomainError
+	if !errors.As(err, &orphan) {
+		t.Fatalf("expected *OrphanDomainError so the caller stops composing, got %T: %v", err, err)
+	}
+	if orphan.Host != "kvm1" || orphan.Hostname != "vm-x" {
+		t.Fatalf("OrphanDomainError = %+v, want host kvm1 and hostname vm-x", orphan)
+	}
+}
+
+func TestComposeOnlyClaimsItsOwnOrphanDomain(t *testing.T) {
+	c := &recordingComposer{returnErr: errors.New(strings.ReplaceAll(orphanDefineError, "'vm-x'", "'vm-other'"))}
+	host := newComposableHost("kvm1", "zone-a", "pool-a", c)
+
+	_, err := Compose(context.Background(), host, ComposeRequest{Hostname: "vm-x", Cores: 2, MemoryMB: 4096})
+
+	var orphan *OrphanDomainError
+	if errors.As(err, &orphan) || err == nil {
+		t.Fatalf("another VM's domain must not be claimed as ours, got %T: %v", err, err)
 	}
 }

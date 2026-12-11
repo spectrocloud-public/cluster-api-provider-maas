@@ -74,6 +74,28 @@ func isHostNetworksMismatch(err error) bool {
 		strings.Contains(s, "must be on a known host if interfaces are specified")
 }
 
+// OrphanDomainError is libvirt refusing to define the VM because a domain with its hostname
+// already exists on the host while MAAS has no machine for it. MAAS leaves one when the region
+// loses the rack mid-compose, and every further compose of that name leaks a volume before its
+// define fails.
+type OrphanDomainError struct {
+	Host     string
+	Hostname string
+	Cause    error
+}
+
+func (e *OrphanDomainError) Error() string {
+	return fmt.Sprintf("virsh: host %q already has libvirt domain %q, which MAAS has no machine for; not composing it again. Remove it on the host with: virsh undefine %s --remove-all-storage",
+		e.Host, e.Hostname, e.Hostname)
+}
+
+func (e *OrphanDomainError) Unwrap() error { return e.Cause }
+
+// isOrphanDomain matches libvirt's define error for this exact domain name only.
+func isOrphanDomain(err error, hostname string) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "domain '"+strings.ToLower(hostname)+"' already exists")
+}
+
 // isHostnameTaken recognises MAAS's duplicate-hostname rejection, which arrives as a 400 with
 // a validation message rather than a typed error. Both words must match: misreading an
 // unrelated failure as a duplicate would make the caller adopt some other machine.
@@ -134,6 +156,9 @@ func Compose(ctx context.Context, host maasclient.VMHost, req ComposeRequest) (m
 
 	m, err := host.Composer().Compose(ctx, params)
 	if err != nil {
+		if isOrphanDomain(err, req.Hostname) {
+			return nil, &OrphanDomainError{Host: host.Name(), Hostname: req.Hostname, Cause: err}
+		}
 		if isHostnameTaken(err) {
 			return nil, &HostnameTakenError{Hostname: req.Hostname, Cause: err}
 		}
