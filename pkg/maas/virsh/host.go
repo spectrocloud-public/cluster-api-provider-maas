@@ -38,6 +38,8 @@ type SelectOptions struct {
 	MinDiskGB int
 	// NetworkInterfaces are the VM's NICs; they do not affect host selection.
 	NetworkInterfaces []NetworkInterface
+	// StorageLayout is applied to the VM before deploy; empty leaves its storage alone.
+	StorageLayout string
 }
 
 // NoEligibleHostError is returned when no registered virsh host satisfies the constraints.
@@ -218,6 +220,8 @@ type Placement struct {
 	StoragePool string
 	// NetworkInterfaces replaces the cluster list as a whole, if set.
 	NetworkInterfaces []NetworkInterface
+	// StorageLayout overrides the cluster storage layout, if set.
+	StorageLayout string
 }
 
 // ClusterDefaults carries the cluster-level virsh placement defaults.
@@ -227,6 +231,7 @@ type ClusterDefaults struct {
 	HostTags          []string
 	StoragePool       string
 	NetworkInterfaces []NetworkInterface
+	StorageLayout     string
 }
 
 // MergeSelectOptions resolves cluster defaults against machine-level placement.
@@ -254,6 +259,10 @@ func MergeSelectOptions(defaults ClusterDefaults, p Placement) SelectOptions {
 		opts.StoragePool = p.StoragePool
 	}
 	opts.HostTags = append(append([]string{}, defaults.HostTags...), p.HostTags...)
+	opts.StorageLayout = defaults.StorageLayout
+	if p.StorageLayout != "" {
+		opts.StorageLayout = p.StorageLayout
+	}
 	opts.NetworkInterfaces = append([]NetworkInterface{}, defaults.NetworkInterfaces...)
 	if len(p.NetworkInterfaces) > 0 {
 		opts.NetworkInterfaces = append([]NetworkInterface{}, p.NetworkInterfaces...)

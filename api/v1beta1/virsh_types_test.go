@@ -283,3 +283,65 @@ func TestVirshNetworkInterfaceValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestVirshPostComposeSettingsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+
+	cluster := &MaasCluster{
+		TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "MaasCluster"},
+		ObjectMeta: metav1.ObjectMeta{Name: "virsh-postcompose", Namespace: "default"},
+		Spec: MaasClusterSpec{
+			DNSDomain: "maas.sc",
+			Virsh: &VirshConfig{
+				Enabled:       ptr.To(true),
+				StorageLayout: "flat",
+				NetworkInterfaces: []VirshNetworkInterface{
+					{Name: "eth0", SubnetCIDR: "192.0.2.0/24", Mode: "auto"},
+					{Name: "eth1", SubnetCIDR: "198.51.100.0/28", Mode: "static", DefaultGateway: true},
+				},
+			},
+		},
+	}
+	if err := testEnv.Create(ctx, cluster); err != nil {
+		t.Fatalf("create with mode, defaultGateway and storageLayout rejected: %v", err)
+	}
+	t.Cleanup(func() { _ = testEnv.Delete(ctx, cluster) })
+
+	got := &MaasCluster{}
+	getCreated(t, ctx, client.ObjectKeyFromObject(cluster), got)
+	v := got.Spec.Virsh
+	if v == nil || v.StorageLayout != "flat" || len(v.NetworkInterfaces) != 2 || v.NetworkInterfaces[1].Mode != "static" || !v.NetworkInterfaces[1].DefaultGateway {
+		t.Fatalf("spec.virshConfig = %+v, want storageLayout flat and eth1 static default gateway", v)
+	}
+}
+
+func TestVirshPostComposeValidation(t *testing.T) {
+	ctx := context.Background()
+
+	for name, nics := range map[string][]VirshNetworkInterface{
+		"mode without subnetCIDR":   {{Name: "eth0", VLAN: "809", Mode: "auto"}},
+		"two default gateways":      {{Name: "eth0", SubnetCIDR: "10.0.0.0/24", Mode: "auto", DefaultGateway: true}, {Name: "eth1", SubnetCIDR: "10.0.1.0/24", Mode: "static", DefaultGateway: true}},
+		"default gateway with dhcp": {{Name: "eth0", SubnetCIDR: "10.0.0.0/24", Mode: "dhcp", DefaultGateway: true}},
+		"unknown mode":              {{Name: "eth0", SubnetCIDR: "10.0.0.0/24", Mode: "bridge"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &MaasMachine{
+				TypeMeta:   metav1.TypeMeta{APIVersion: GroupVersion.String(), Kind: "MaasMachine"},
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "virsh-postcompose-", Namespace: "default"},
+				Spec: MaasMachineSpec{
+					Image:  "ubuntu",
+					Virsh:  &MachineVirshConfig{Enabled: ptr.To(true), NetworkInterfaces: nics},
+					MinCPU: ptr.To(1), MinMemoryInMB: ptr.To(1024),
+				},
+			}
+			err := testEnv.Create(ctx, m)
+			if err == nil {
+				_ = testEnv.Delete(ctx, m)
+				t.Fatalf("apiserver accepted invalid network interfaces %+v", nics)
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("want an Invalid error, got %v", err)
+			}
+		})
+	}
+}

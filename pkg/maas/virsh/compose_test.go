@@ -197,10 +197,10 @@ func TestComposeRejectsMissingInputs(t *testing.T) {
 
 func TestComposeSendsNetworkInterfacesInOrder(t *testing.T) {
 	c := &recordingComposer{}
-	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+	host := newComposableHost("kvm1", "zone-a", "pool-a", c)
 
 	_, err := Compose(context.Background(), host, ComposeRequest{
-		Hostname: "vm-poc-01-abcde", Cores: 4, MemoryMB: 16384,
+		Hostname: "vm-cluster-a-abcde", Cores: 4, MemoryMB: 16384,
 		Interfaces: []NetworkInterface{
 			{Name: "eth0", SubnetCIDR: "192.0.2.0/24"},
 			{Name: "eth1", Fabric: "fabric-a", VLAN: "809", SubnetCIDR: "198.51.100.0/28"},
@@ -217,7 +217,7 @@ func TestComposeSendsNetworkInterfacesInOrder(t *testing.T) {
 
 func TestComposeOmitsInterfacesWhenNoneRequested(t *testing.T) {
 	c := &recordingComposer{}
-	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+	host := newComposableHost("kvm1", "zone-a", "pool-a", c)
 
 	if _, err := Compose(context.Background(), host, ComposeRequest{Hostname: "vm-a", Cores: 1, MemoryMB: 1024}); err != nil {
 		t.Fatalf("Compose() error = %v", err)
@@ -236,7 +236,7 @@ func TestComposeRejectsInterfacesMAASWouldMisparse(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := &recordingComposer{}
-			host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+			host := newComposableHost("kvm1", "zone-a", "pool-a", c)
 			_, err := Compose(context.Background(), host, ComposeRequest{
 				Hostname: "vm-a", Cores: 1, MemoryMB: 1024, Interfaces: []NetworkInterface{nic},
 			})
@@ -253,7 +253,7 @@ func TestComposeRejectsInterfacesMAASWouldMisparse(t *testing.T) {
 // MAAS splits the constraint only on ; and , (and the first : and =), so IPv6 is valid.
 func TestComposeAcceptsIPv6SubnetCIDR(t *testing.T) {
 	c := &recordingComposer{}
-	host := newComposableHost("chalet1", "zone-a", "pool-a", c)
+	host := newComposableHost("kvm1", "zone-a", "pool-a", c)
 
 	_, err := Compose(context.Background(), host, ComposeRequest{
 		Hostname: "vm-a", Cores: 1, MemoryMB: 1024,

@@ -153,3 +153,5 @@ require (
 )
 
 replace sigs.k8s.io/structured-merge-diff/v4 => sigs.k8s.io/structured-merge-diff/v4 v4.4.3
+
+replace github.com/spectrocloud/maas-client-go => github.com/drkr-sl/maas-client-go v1.0.0-beta1.0.20261210110519-f6f651381be6

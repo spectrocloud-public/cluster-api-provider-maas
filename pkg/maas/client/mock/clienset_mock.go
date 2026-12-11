@@ -107,6 +107,20 @@ func (mr *MockClientSetInterfaceMockRecorder) IPAddresses() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IPAddresses", reflect.TypeOf((*MockClientSetInterface)(nil).IPAddresses))
 }
 
+// IPRanges mocks base method.
+func (m *MockClientSetInterface) IPRanges() maasclient.IPRanges {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IPRanges")
+	ret0, _ := ret[0].(maasclient.IPRanges)
+	return ret0
+}
+
+// IPRanges indicates an expected call of IPRanges.
+func (mr *MockClientSetInterfaceMockRecorder) IPRanges() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IPRanges", reflect.TypeOf((*MockClientSetInterface)(nil).IPRanges))
+}
+
 // Machines mocks base method.
 func (m *MockClientSetInterface) Machines() maasclient.Machines {
 	m.ctrl.T.Helper()
@@ -191,6 +205,20 @@ func (mr *MockClientSetInterfaceMockRecorder) Spaces() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Spaces", reflect.TypeOf((*MockClientSetInterface)(nil).Spaces))
 }
 
+// Subnets mocks base method.
+func (m *MockClientSetInterface) Subnets() maasclient.Subnets {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Subnets")
+	ret0, _ := ret[0].(maasclient.Subnets)
+	return ret0
+}
+
+// Subnets indicates an expected call of Subnets.
+func (mr *MockClientSetInterfaceMockRecorder) Subnets() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Subnets", reflect.TypeOf((*MockClientSetInterface)(nil).Subnets))
+}
+
 // Tags mocks base method.
 func (m *MockClientSetInterface) Tags() maasclient.Tags {
 	m.ctrl.T.Helper()
@@ -245,34 +273,6 @@ func (m *MockClientSetInterface) Zones() maasclient.Zones {
 func (mr *MockClientSetInterfaceMockRecorder) Zones() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Zones", reflect.TypeOf((*MockClientSetInterface)(nil).Zones))
-}
-
-// Subnets mocks base method.
-func (m *MockClientSetInterface) Subnets() maasclient.Subnets {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Subnets")
-	ret0, _ := ret[0].(maasclient.Subnets)
-	return ret0
-}
-
-// Subnets indicates an expected call of Subnets.
-func (mr *MockClientSetInterfaceMockRecorder) Subnets() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Subnets", reflect.TypeOf((*MockClientSetInterface)(nil).Subnets))
-}
-
-// IPRanges mocks base method.
-func (m *MockClientSetInterface) IPRanges() maasclient.IPRanges {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "IPRanges")
-	ret0, _ := ret[0].(maasclient.IPRanges)
-	return ret0
-}
-
-// IPRanges indicates an expected call of IPRanges.
-func (mr *MockClientSetInterfaceMockRecorder) IPRanges() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IPRanges", reflect.TypeOf((*MockClientSetInterface)(nil).IPRanges))
 }
 
 // MockMachines is a mock of Machines interface.
@@ -629,6 +629,20 @@ func (m *MockMachine) ResourcePoolName() string {
 func (mr *MockMachineMockRecorder) ResourcePoolName() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResourcePoolName", reflect.TypeOf((*MockMachine)(nil).ResourcePoolName))
+}
+
+// SetStorageLayout mocks base method.
+func (m *MockMachine) SetStorageLayout(arg0 context.Context, arg1 string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetStorageLayout", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetStorageLayout indicates an expected call of SetStorageLayout.
+func (mr *MockMachineMockRecorder) SetStorageLayout(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetStorageLayout", reflect.TypeOf((*MockMachine)(nil).SetStorageLayout), arg0, arg1)
 }
 
 // State mocks base method.

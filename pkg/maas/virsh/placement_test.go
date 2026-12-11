@@ -97,3 +97,12 @@ func TestNetworkInterfacesFromClusterUnlessMachineSetsThem(t *testing.T) {
 		t.Fatalf("NetworkInterfaces = %v, want the machine list %v replacing the cluster one", got, machine)
 	}
 }
+
+func TestStorageLayoutFromClusterUnlessMachineSetsIt(t *testing.T) {
+	if got := MergeSelectOptions(ClusterDefaults{StorageLayout: "flat"}, Placement{}).StorageLayout; got != "flat" {
+		t.Fatalf("StorageLayout = %q, want the cluster default flat", got)
+	}
+	if got := MergeSelectOptions(ClusterDefaults{StorageLayout: "flat"}, Placement{StorageLayout: "lvm"}).StorageLayout; got != "lvm" {
+		t.Fatalf("StorageLayout = %q, want the machine's lvm", got)
+	}
+}

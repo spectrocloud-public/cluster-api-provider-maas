@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -65,6 +66,7 @@ func (d *fakeDeployer) SetEphemeralDeploy(v bool) maasclient.MachineDeployer {
 }
 func (d *fakeDeployer) Deploy(context.Context) (maasclient.Machine, error) {
 	d.deployed = true
+	d.m.record("deploy")
 	d.m.state = "Deploying"
 	return d.m, nil
 }
@@ -82,6 +84,19 @@ type fakeMachine struct {
 	deleted   bool
 	deleteErr error
 	tags      []string
+	// ops, when set, records storage, link and deploy calls in order.
+	ops *[]string
+}
+
+func (m *fakeMachine) record(op string) {
+	if m.ops != nil {
+		*m.ops = append(*m.ops, op)
+	}
+}
+
+func (m *fakeMachine) SetStorageLayout(_ context.Context, layout string) error {
+	m.record("storage:" + layout)
+	return nil
 }
 
 func (m *fakeMachine) Get(context.Context) (maasclient.Machine, error) { return m, nil }
@@ -230,6 +245,60 @@ type fakeClientSet struct {
 	vmHosts  *fakeVMHosts
 	pools    *fakeResourcePools
 	tags     *fakeTags
+	nics     *fakeNICs
+	subnets  *fakeSubnets
+}
+
+func (c *fakeClientSet) NetworkInterfaces() maasclient.NetworkInterfaces { return c.nics }
+func (c *fakeClientSet) Subnets() maasclient.Subnets                     { return c.subnets }
+
+// fakeNICs serves one machine's interfaces by name and records link_subnet calls on its ops.
+type fakeNICs struct {
+	maasclient.NetworkInterfaces
+	names map[string]string // interface name -> id
+	ops   *[]string
+}
+
+func (f *fakeNICs) Get(context.Context, string) ([]maasclient.NetworkInterface, error) {
+	out := []maasclient.NetworkInterface{}
+	for name, id := range f.names {
+		out = append(out, &fakeNIC{id: id, name: name, ops: f.ops})
+	}
+	return out, nil
+}
+
+func (f *fakeNICs) Interface(_, id string) maasclient.NetworkInterface {
+	for name, nid := range f.names {
+		if nid == id {
+			return &fakeNIC{id: id, name: name, ops: f.ops}
+		}
+	}
+	return &fakeNIC{id: id, ops: f.ops}
+}
+
+type fakeNIC struct {
+	maasclient.NetworkInterface
+	id, name string
+	ops      *[]string
+}
+
+func (n *fakeNIC) ID() string   { return n.id }
+func (n *fakeNIC) Name() string { return n.name }
+func (n *fakeNIC) LinkSubnetWithOptions(_ context.Context, o maasclient.LinkSubnetOptions) error {
+	*n.ops = append(*n.ops, fmt.Sprintf("link:%s subnet=%s mode=%s force=%t gw=%t ip=%q", n.name, o.SubnetID, o.Mode, o.Force, o.DefaultGateway, o.IPAddress))
+	return nil
+}
+
+type fakeSubnets struct {
+	maasclient.Subnets
+	ids map[string]int // cidr -> id
+}
+
+func (f *fakeSubnets) GetIDByCIDR(_ context.Context, cidr string) (int, error) {
+	if id, ok := f.ids[cidr]; ok {
+		return id, nil
+	}
+	return 0, fmt.Errorf("subnet %s not found", cidr)
 }
 
 func (c *fakeClientSet) Tags() maasclient.Tags                   { return c.tags }
@@ -965,4 +1034,103 @@ func TestVirshCommissioningReplacesTheNotProgressingCondition(t *testing.T) {
 	// The controller resets to DeployStarted before each attempt; matching it keeps the
 	// condition stable instead of rewriting it every reconcile.
 	g.Expect(conditions.GetReason(s.scope.MaasMachine, infrav1beta1.MachineDeployedCondition)).To(Equal(infrav1beta1.MachineDeployStartedReason))
+}
+
+// newReadyVirshVM returns a service whose MaasMachine already records an owned, commissioned VM.
+func newReadyVirshVM(t *testing.T, mutate func(*infrav1beta1.MaasMachine)) (*Service, *fakeMachine, *[]string) {
+	t.Helper()
+	ops := &[]string{}
+	vm := &fakeMachine{systemID: "vm1", powerType: "virsh", hostname: "vm-worker-0-abcde", state: "Ready", zone: &fakeZone{name: "zone-a"}, ops: ops}
+	c := newFakeClientSet(vm)
+	c.nics = &fakeNICs{names: map[string]string{"eth0": "11", "eth1": "12"}, ops: ops}
+	c.subnets = &fakeSubnets{ids: map[string]int{"192.0.2.0/24": 3, "198.51.100.0/28": 7}}
+	s := newVirshService(t, c, func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.ProviderID = ptr.To("maas:///zone-a/vm1")
+		if mutate != nil {
+			mutate(mm)
+		}
+	})
+	own(s, vm)
+	return s, vm, ops
+}
+
+func pxeAndNodeNICs() []infrav1beta1.VirshNetworkInterface {
+	return []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth0", SubnetCIDR: "192.0.2.0/24", Mode: "auto"},
+		{Name: "eth1", SubnetCIDR: "198.51.100.0/28", Mode: "static", DefaultGateway: true},
+	}
+}
+
+func TestVirshConfiguresStorageAndNICsBeforeDeploy(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.StorageLayout = "flat"
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = pxeAndNodeNICs()
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(*ops).To(Equal([]string{
+		"storage:flat",
+		`link:eth0 subnet=3 mode=auto force=true gw=false ip=""`,
+		`link:eth1 subnet=7 mode=static force=true gw=true ip=""`,
+		"deploy",
+	}))
+	g.Expect(vm.deployer.deployed).To(BeTrue())
+	g.Expect(s.scope.MaasMachine.Annotations).To(HaveKey(vmConfiguredAnnotation))
+}
+
+// A retried deploy (for example after MAAS rejected the first one) must not relink NICs, which
+// would release and re-pick the static address.
+func TestVirshDoesNotReconfigureAConfiguredVM(t *testing.T) {
+	g := NewWithT(t)
+
+	s, _, ops := newReadyVirshVM(t, func(mm *infrav1beta1.MaasMachine) {
+		mm.Annotations = map[string]string{vmConfiguredAnnotation: "true"}
+	})
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.StorageLayout = "flat"
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = pxeAndNodeNICs()
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(*ops).To(Equal([]string{"deploy"}))
+}
+
+func TestVirshWithoutPostComposeSettingsDeploysDirectly(t *testing.T) {
+	g := NewWithT(t)
+
+	s, _, ops := newReadyVirshVM(t, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{{Name: "eth0", SubnetCIDR: "192.0.2.0/24"}}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(*ops).To(Equal([]string{"deploy"}))
+}
+
+func TestVirshMachineStorageLayoutOverridesTheCluster(t *testing.T) {
+	g := NewWithT(t)
+
+	s, _, ops := newReadyVirshVM(t, func(mm *infrav1beta1.MaasMachine) {
+		mm.Spec.Virsh.StorageLayout = "lvm"
+	})
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.StorageLayout = "flat"
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(*ops).To(Equal([]string{"storage:lvm", "deploy"}))
+}
+
+func TestVirshDoesNotDeployWhenANamedInterfaceIsMissing(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = []infrav1beta1.VirshNetworkInterface{
+		{Name: "eth9", SubnetCIDR: "198.51.100.0/28", Mode: "static"},
+	}
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ContainSubstring("eth9")))
+	g.Expect(*ops).ToNot(ContainElement("deploy"))
+	g.Expect(vm.deployer).To(BeNil())
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmConfiguredAnnotation))
 }

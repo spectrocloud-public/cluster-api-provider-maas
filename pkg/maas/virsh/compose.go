@@ -30,6 +30,10 @@ type NetworkInterface struct {
 	SubnetCIDR string
 	VLAN       string
 	Fabric     string
+	// Mode and DefaultGateway configure the NIC's link after commissioning; they are not part
+	// of the compose request.
+	Mode           string
+	DefaultGateway bool
 }
 
 // HostnameTakenError signals that MAAS already has a machine with the requested hostname.

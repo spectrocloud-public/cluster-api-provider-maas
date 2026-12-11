@@ -709,3 +709,5 @@ func TestSelectLXDHost_CombinedFilters(t *testing.T) {
 		t.Fatalf("expected host-match-all, got %s", selected.Name())
 	}
 }
+
+func (m *fakeMachine) SetStorageLayout(context.Context, string) error { return nil }

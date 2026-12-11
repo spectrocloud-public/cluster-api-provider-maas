@@ -108,8 +108,14 @@ type MachineVirshConfig struct {
 	// whole; the two lists are not merged.
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="self.filter(n, has(n.defaultGateway) && n.defaultGateway).size() <= 1",message="at most one network interface can be the default gateway"
 	// +optional
 	NetworkInterfaces []VirshNetworkInterface `json:"networkInterfaces,omitempty"`
+
+	// StorageLayout overrides the cluster-level storageLayout for this machine.
+	// +kubebuilder:validation:Enum=flat;lvm
+	// +optional
+	StorageLayout string `json:"storageLayout,omitempty"`
 }
 
 // MachineLXDConfig defines LXD VM creation options for a machine

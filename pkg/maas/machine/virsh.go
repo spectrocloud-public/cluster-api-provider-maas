@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +37,10 @@ const (
 
 // vmComposedAtAnnotation records when the VM was composed or adopted (RFC 3339).
 const vmComposedAtAnnotation = "maas.spectrocloud.com/vm-composed-at"
+
+// vmConfiguredAnnotation records that the VM's storage layout and NIC links were applied, so a
+// retried deploy does not apply them again.
+const vmConfiguredAnnotation = "maas.spectrocloud.com/vm-configured"
 
 // virshNewGrace bounds how long a composed VM may stay New. MAAS moves a composed VM to
 // Commissioning within seconds and never times out New itself; a VM still New after this was
@@ -134,11 +139,13 @@ func (s *Service) virshSelectOptions() virsh.SelectOptions {
 		defaults.HostTags = cfg.HostTags
 		defaults.StoragePool = cfg.StoragePool
 		defaults.NetworkInterfaces = toVirshNICs(cfg.NetworkInterfaces)
+		defaults.StorageLayout = cfg.StorageLayout
 	}
 
 	p := virsh.Placement{HostTags: s.scope.VirshHostTags(), StoragePool: s.scope.VirshStoragePool()}
 	if v := mm.Spec.Virsh; v != nil {
 		p.NetworkInterfaces = toVirshNICs(v.NetworkInterfaces)
+		p.StorageLayout = v.StorageLayout
 	}
 
 	if mm.Spec.FailureDomain != nil && *mm.Spec.FailureDomain != "" {
@@ -165,7 +172,10 @@ func (s *Service) virshSelectOptions() virsh.SelectOptions {
 func toVirshNICs(in []infrav1beta1.VirshNetworkInterface) []virsh.NetworkInterface {
 	out := make([]virsh.NetworkInterface, 0, len(in))
 	for _, n := range in {
-		out = append(out, virsh.NetworkInterface{Name: n.Name, SubnetCIDR: n.SubnetCIDR, VLAN: n.VLAN, Fabric: n.Fabric})
+		out = append(out, virsh.NetworkInterface{
+			Name: n.Name, SubnetCIDR: n.SubnetCIDR, VLAN: n.VLAN, Fabric: n.Fabric,
+			Mode: n.Mode, DefaultGateway: n.DefaultGateway,
+		})
 	}
 	return out
 }
@@ -358,6 +368,72 @@ func (s *Service) clearNotProgressing() {
 	})
 }
 
+// configureComposedVM applies the storage layout and NIC links MAAS needs to deploy a composed
+// VM. MAAS only accepts them in Ready or Allocated, after commissioning has reset the links.
+func (s *Service) configureComposedVM(ctx context.Context, m maasclient.Machine) error {
+	mm := s.scope.MaasMachine
+	if mm.Annotations[vmConfiguredAnnotation] != "" {
+		return nil
+	}
+	opts := s.virshSelectOptions()
+
+	var links []virsh.NetworkInterface
+	for _, n := range opts.NetworkInterfaces {
+		if n.Mode != "" {
+			links = append(links, n)
+		}
+	}
+	if opts.StorageLayout == "" && len(links) == 0 {
+		return nil
+	}
+
+	if opts.StorageLayout != "" {
+		if err := m.SetStorageLayout(ctx, opts.StorageLayout); err != nil {
+			return errors.Wrapf(err, "virsh: failed to set storage layout %q on VM %s", opts.StorageLayout, m.SystemID())
+		}
+	}
+
+	if len(links) > 0 {
+		ifaces, err := s.maasClient.NetworkInterfaces().Get(ctx, m.SystemID())
+		if err != nil {
+			return errors.Wrapf(err, "virsh: failed to list interfaces of VM %s", m.SystemID())
+		}
+		ids := map[string]string{}
+		for _, i := range ifaces {
+			ids[i.Name()] = i.ID()
+		}
+		for _, n := range links {
+			id, ok := ids[n.Name]
+			if !ok {
+				return errors.Errorf("virsh: VM %s has no interface %q", m.SystemID(), n.Name)
+			}
+			subnetID, err := s.maasClient.Subnets().GetIDByCIDR(ctx, n.SubnetCIDR)
+			if err != nil {
+				return errors.Wrapf(err, "virsh: failed to find subnet %s", n.SubnetCIDR)
+			}
+			// force drops the link commissioning made, which lands on the VLAN's first subnet.
+			err = s.maasClient.NetworkInterfaces().Interface(m.SystemID(), id).LinkSubnetWithOptions(ctx, maasclient.LinkSubnetOptions{
+				SubnetID:       strconv.Itoa(subnetID),
+				Mode:           n.Mode,
+				Force:          true,
+				DefaultGateway: n.DefaultGateway,
+			})
+			if err != nil {
+				return errors.Wrapf(err, "virsh: failed to link %s of VM %s to %s", n.Name, m.SystemID(), n.SubnetCIDR)
+			}
+		}
+	}
+
+	if mm.Annotations == nil {
+		mm.Annotations = map[string]string{}
+	}
+	mm.Annotations[vmConfiguredAnnotation] = "true"
+	if err := s.scope.PatchObject(); err != nil {
+		return errors.Wrapf(err, "virsh: configured VM %s but failed to record it", m.SystemID())
+	}
+	return nil
+}
+
 // createVirshVM composes on the first pass and deploys once the VM exists.
 func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infrav1beta1.Machine, error) {
 	mm := s.scope.MaasMachine
@@ -375,6 +451,9 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 		// request in the meantime.
 		switch st := infrav1beta1.MachineState(m.State()); st {
 		case infrav1beta1.MachineStateReady, infrav1beta1.MachineStateAllocated:
+			if err := s.configureComposedVM(ctx, m); err != nil {
+				return nil, err
+			}
 		case infrav1beta1.MachineStateNew:
 			if s.newForTooLong() {
 				return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}

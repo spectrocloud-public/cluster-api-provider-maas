@@ -355,6 +355,9 @@ func (c *captureNetworkInterface) LinkSubnetWithMode(_ context.Context, subnetID
 	c.capturedMode = mode
 	return c.linkErr
 }
+func (c *captureNetworkInterface) LinkSubnetWithOptions(context.Context, maasclient.LinkSubnetOptions) error {
+	return nil
+}
 func (c *captureNetworkInterface) LinkSubnetWithForce(_ context.Context, subnetID, mode, _ string) error {
 	c.capturedSubnetID = subnetID
 	c.capturedMode = mode
@@ -388,6 +391,9 @@ func (f *fakeNetworkInterface) Get(_ context.Context) (maasclient.NetworkInterfa
 func (f *fakeNetworkInterface) Update(_ context.Context, _ maasclient.Params) error { return nil }
 func (f *fakeNetworkInterface) LinkSubnet(_ context.Context, _, _ string) error     { return nil }
 func (f *fakeNetworkInterface) LinkSubnetWithMode(_ context.Context, _, _, _ string) error {
+	return nil
+}
+func (f *fakeNetworkInterface) LinkSubnetWithOptions(context.Context, maasclient.LinkSubnetOptions) error {
 	return nil
 }
 func (f *fakeNetworkInterface) LinkSubnetWithForce(_ context.Context, _, _, _ string) error {

@@ -140,9 +140,24 @@ spec:
                         VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
                         interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
                       properties:
+                        defaultGateway:
+                          description: DefaultGateway routes the VM through this NIC's
+                            subnet gateway.
+                          type: boolean
                         fabric:
                           description: Fabric narrows the match to this MAAS fabric.
                           pattern: ^[^,;]+$
+                          type: string
+                        mode:
+                          description: |-
+                            Mode links the NIC to subnetCIDR before deploy, replacing the link MAAS made at
+                            commissioning. static without an address lets MAAS pick a free one. Empty leaves the
+                            NIC as MAAS configured it.
+                          enum:
+                          - auto
+                          - static
+                          - dhcp
+                          - link_up
                           type: string
                         name:
                           description: Name is the NIC name inside the VM. Longer
@@ -165,14 +180,33 @@ spec:
                       x-kubernetes-validations:
                       - message: one of subnetCIDR or vlan is required
                         rule: has(self.subnetCIDR) || has(self.vlan)
+                      - message: mode requires subnetCIDR
+                        rule: '!has(self.mode) || has(self.subnetCIDR)'
+                      - message: defaultGateway requires mode auto or static
+                        rule: '!has(self.defaultGateway) || !self.defaultGateway ||
+                          (has(self.mode) && (self.mode == ''auto'' || self.mode ==
+                          ''static''))'
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                    x-kubernetes-validations:
+                    - message: at most one network interface can be the default gateway
+                      rule: self.filter(n, has(n.defaultGateway) && n.defaultGateway).size()
+                        <= 1
                   resourcePool:
                     description: |-
                       ResourcePool restricts host selection to virsh hosts in this MAAS resource pool.
                       Empty means any pool.
+                    type: string
+                  storageLayout:
+                    description: |-
+                      StorageLayout is the MAAS storage layout applied to each composed VM before deploy. MAAS
+                      cannot deploy a VM without a root filesystem when its default_storage_layout is blank.
+                      Empty leaves the VM's storage as MAAS commissioned it.
+                    enum:
+                    - flat
+                    - lvm
                     type: string
                   storagePool:
                     description: |-

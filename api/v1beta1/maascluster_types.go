@@ -87,13 +87,23 @@ type VirshConfig struct {
 	// Empty lets MAAS pick a single NIC itself.
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="self.filter(n, has(n.defaultGateway) && n.defaultGateway).size() <= 1",message="at most one network interface can be the default gateway"
 	// +optional
 	NetworkInterfaces []VirshNetworkInterface `json:"networkInterfaces,omitempty"`
+
+	// StorageLayout is the MAAS storage layout applied to each composed VM before deploy. MAAS
+	// cannot deploy a VM without a root filesystem when its default_storage_layout is blank.
+	// Empty leaves the VM's storage as MAAS commissioned it.
+	// +kubebuilder:validation:Enum=flat;lvm
+	// +optional
+	StorageLayout string `json:"storageLayout,omitempty"`
 }
 
 // VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
 // interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
 // +kubebuilder:validation:XValidation:rule="has(self.subnetCIDR) || has(self.vlan)",message="one of subnetCIDR or vlan is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || has(self.subnetCIDR)",message="mode requires subnetCIDR"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultGateway) || !self.defaultGateway || (has(self.mode) && (self.mode == 'auto' || self.mode == 'static'))",message="defaultGateway requires mode auto or static"
 type VirshNetworkInterface struct {
 	// Name is the NIC name inside the VM. Longer than 15 characters, MAAS hashes it.
 	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`
@@ -113,6 +123,17 @@ type VirshNetworkInterface struct {
 	// +kubebuilder:validation:Pattern=`^[^,;]+$`
 	// +optional
 	Fabric string `json:"fabric,omitempty"`
+
+	// Mode links the NIC to subnetCIDR before deploy, replacing the link MAAS made at
+	// commissioning. static without an address lets MAAS pick a free one. Empty leaves the
+	// NIC as MAAS configured it.
+	// +kubebuilder:validation:Enum=auto;static;dhcp;link_up
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// DefaultGateway routes the VM through this NIC's subnet gateway.
+	// +optional
+	DefaultGateway bool `json:"defaultGateway,omitempty"`
 }
 
 // LXDConfig contains the configuration for LXD hosts
