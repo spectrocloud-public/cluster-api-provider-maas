@@ -54,6 +54,7 @@ import (
 	maasmachine "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/machine"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
+	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/virsh"
 )
 
 var ErrRequeueDNS = errors.New("need to requeue DNS")
@@ -433,7 +434,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	// if there used to be a m
 	if m == nil || !(m.State == infrav1beta1.MachineStateDeployed || m.State == infrav1beta1.MachineStateDeploying) {
 		// Avoid a flickering condition between Started and Failed if there's a persistent failure with createInstance
-		if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.MachineDeployFailedReason {
+		if !keepsDeployReason(conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition)) {
 			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployStartedReason})
 			if patchErr := machineScope.PatchObject(); patchErr != nil {
 				machineScope.Error(patchErr, "failed to patch conditions")
@@ -451,7 +452,18 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 				// VM just composed and is commissioning; requeue shortly
 				return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 			}
+			if isWaitingForVirshHost(err) {
+				machineScope.Info("No eligible virsh VM host yet; requeueing", "reason", err.Error())
+				return ctrl.Result{RequeueAfter: time.Minute}, nil
+			}
 			machineScope.Error(err, "unable to create m")
+			var orphan *virsh.OrphanDomainError
+			if errors.As(err, &orphan) {
+				r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "VirshOrphanDomain", "%s", orphan.Error())
+			}
+			if res, ok := virshDeployRetry(machineScope.MaasMachine, err); ok {
+				return res, nil
+			}
 			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
 			return ctrl.Result{}, err
 		}
@@ -579,6 +591,48 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 // execute a power-on at all, and whenever it can reach the BMC it reports "on" or "off" - never
 // "error". A genuinely down node therefore reports a confirmed off as soon as its BMC is reachable,
 // and is recovered on that reconcile.
+// isWaitingForVirshHost reports a deploy that is waiting for virsh host capacity rather than
+// failing. The MachineDeployed condition already carries the reason.
+func isWaitingForVirshHost(err error) bool {
+	var noHost *virsh.NoEligibleHostError
+	return errors.As(err, &noHost)
+}
+
+// keepsDeployReason reports a MachineDeployed reason that must not be reset to Started before
+// each deploy attempt: resetting it makes every reconcile write the condition twice.
+func keepsDeployReason(reason string) bool {
+	return reason == infrav1beta1.MachineDeployFailedReason || reason == infrav1beta1.VirshVMNotProgressingReason
+}
+
+// virshDeployRetry sets the MachineDeployed condition and requeue for virsh deploy errors that
+// must not be retried on the default backoff. ok is false for any other error.
+func virshDeployRetry(mm *infrav1beta1.MaasMachine, err error) (res ctrl.Result, ok bool) {
+	switch {
+	case isVirshVMNotProgressing(err):
+		// Terminal for this VM; a MachineHealthCheck replaces the Machine. Still re-check
+		// occasionally in case someone commissions it by hand.
+		conditions.Set(mm, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.VirshVMNotProgressingReason, Message: err.Error()})
+		return ctrl.Result{RequeueAfter: 5 * time.Minute}, true
+	case isVirshComposeError(err):
+		conditions.Set(mm, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
+		return ctrl.Result{RequeueAfter: time.Minute}, true
+	}
+	return ctrl.Result{}, false
+}
+
+// isVirshComposeError reports a failed virsh compose that is retried on a fixed interval.
+func isVirshComposeError(err error) bool {
+	var failed *maasmachine.ComposeError
+	return errors.As(err, &failed)
+}
+
+// isVirshVMNotProgressing reports a composed virsh VM that MAAS will not commission.
+func isVirshVMNotProgressing(err error) bool {
+	var stuck *maasmachine.VMNotProgressingError
+	var orphan *virsh.OrphanDomainError
+	return errors.As(err, &stuck) || errors.As(err, &orphan)
+}
+
 func isConfirmedPoweredOff(powerState string) bool {
 	return powerState == infrav1beta1.MachinePowerStateOff
 }
@@ -612,6 +666,10 @@ func (r *MaasMachineReconciler) resolveUserData(machineScope *scope.MachineScope
 
 func (r *MaasMachineReconciler) reconcileDNSAttachment(machineScope *scope.MachineScope, clusterScope *scope.ClusterScope, m *infrav1beta1.Machine) error {
 	if !machineScope.IsControlPlane() {
+		return nil
+	}
+
+	if clusterScope.IsCustomEndpoint() {
 		return nil
 	}
 

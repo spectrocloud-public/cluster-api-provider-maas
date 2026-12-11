@@ -45,6 +45,95 @@ type MaasClusterSpec struct {
 	// LXDConfig contains the configuration for LXD hosts
 	// +optional
 	LXDConfig *LXDConfig `json:"lxdConfig,omitempty"`
+
+	// Virsh contains the configuration for composing VMs on MAAS-registered
+	// libvirt/KVM (virsh) VM hosts. Unlike the LXD path, the provider does not
+	// register these hosts; they must already be VM hosts in MAAS.
+	// +optional
+	Virsh *VirshConfig `json:"virshConfig,omitempty"`
+}
+
+// VirshConfig configures composition of VMs on MAAS-registered virsh (libvirt/KVM) VM hosts.
+type VirshConfig struct {
+	// Enabled turns on virsh VM composition for this cluster.
+	// +kubebuilder:default=false
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ResourcePool restricts host selection to virsh hosts in this MAAS resource pool.
+	// Empty means any pool.
+	// +optional
+	ResourcePool string `json:"resourcePool,omitempty"`
+
+	// Zone restricts host selection to virsh hosts in this MAAS zone (a rack, and therefore
+	// the failure domain). Empty means any zone; a MaasMachine's failureDomain takes
+	// precedence over this when set.
+	// +optional
+	Zone string `json:"zone,omitempty"`
+
+	// HostTags restricts selection to virsh hosts carrying ALL of these MAAS tags. This is the
+	// intended way to mark which hypervisors may host cluster workers, in place of the LXD
+	// path's "lxd-host-" name-prefix convention.
+	// +optional
+	HostTags []string `json:"hostTags,omitempty"`
+
+	// StoragePool names the libvirt storage pool to compose VM disks from. Empty lets MAAS
+	// pick the host's default pool.
+	// +optional
+	StoragePool string `json:"storagePool,omitempty"`
+
+	// NetworkInterfaces are the NICs to compose each VM with, in order. MAAS attaches them in
+	// list order and the first is the PXE NIC, so it must be on a network MAAS serves DHCP on.
+	// Empty lets MAAS pick a single NIC itself.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:XValidation:rule="self.filter(n, has(n.defaultGateway) && n.defaultGateway).size() <= 1",message="at most one network interface can be the default gateway"
+	// +optional
+	NetworkInterfaces []VirshNetworkInterface `json:"networkInterfaces,omitempty"`
+
+	// StorageLayout is the MAAS storage layout applied to each composed VM before deploy. MAAS
+	// cannot deploy a VM without a root filesystem when its default_storage_layout is blank.
+	// Empty leaves the VM's storage as MAAS commissioned it.
+	// +kubebuilder:validation:Enum=flat;lvm
+	// +optional
+	StorageLayout string `json:"storageLayout,omitempty"`
+}
+
+// VirshNetworkInterface is one NIC of a composed VM, matched by MAAS against the VM host's own
+// interfaces. Values cannot contain , or ; because MAAS splits its constraint string on them.
+// +kubebuilder:validation:XValidation:rule="has(self.subnetCIDR) || has(self.vlan)",message="one of subnetCIDR or vlan is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || has(self.subnetCIDR)",message="mode requires subnetCIDR"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultGateway) || !self.defaultGateway || (has(self.mode) && (self.mode == 'auto' || self.mode == 'static'))",message="defaultGateway requires mode auto or static"
+type VirshNetworkInterface struct {
+	// Name is the NIC name inside the VM. Longer than 15 characters, MAAS hashes it.
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`
+	Name string `json:"name"`
+
+	// SubnetCIDR attaches the NIC to the host network that has an address in this subnet.
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
+	// +optional
+	SubnetCIDR string `json:"subnetCIDR,omitempty"`
+
+	// VLAN attaches the NIC to the host network on this VLAN.
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
+	// +optional
+	VLAN string `json:"vlan,omitempty"`
+
+	// Fabric narrows the match to this MAAS fabric.
+	// +kubebuilder:validation:Pattern=`^[^,;]+$`
+	// +optional
+	Fabric string `json:"fabric,omitempty"`
+
+	// Mode links the NIC to subnetCIDR before deploy, replacing the link MAAS made at
+	// commissioning. static without an address lets MAAS pick a free one. Empty leaves the
+	// NIC as MAAS configured it.
+	// +kubebuilder:validation:Enum=auto;static;dhcp;link_up
+	// +optional
+	Mode string `json:"mode,omitempty"`
+
+	// DefaultGateway routes the VM through this NIC's subnet gateway.
+	// +optional
+	DefaultGateway bool `json:"defaultGateway,omitempty"`
 }
 
 // LXDConfig contains the configuration for LXD hosts
