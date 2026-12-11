@@ -501,6 +501,12 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 			return nil, errors.Errorf("virsh: composed VM %s is %q, not ready to deploy", m.SystemID(), st)
 		}
 
+		// As for bare metal: with swap_size unset curtin creates /swap.img, and kubelet will
+		// not start with swap on.
+		if _, err := m.Modifier().SetSwapSize(0).Update(ctx); err != nil {
+			return nil, errors.Wrapf(err, "virsh: failed to disable swap on VM %s", m.SystemID())
+		}
+
 		osystem, distroSeries := splitImage(mm.Spec.Image)
 		deploying, err := m.Deployer().
 			SetUserData(userDataB64).

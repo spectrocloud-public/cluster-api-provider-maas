@@ -89,12 +89,29 @@ type fakeMachine struct {
 	// ops, when set, records storage, link and deploy calls in order.
 	ops        *[]string
 	storageErr error
+	updateErr  error
 }
 
 func (m *fakeMachine) record(op string) {
 	if m.ops != nil {
 		*m.ops = append(*m.ops, op)
 	}
+}
+
+func (m *fakeMachine) Modifier() maasclient.MachineModifier { return &fakeModifier{m: m} }
+
+type fakeModifier struct {
+	maasclient.MachineModifier
+	m    *fakeMachine
+	swap *int
+}
+
+func (f *fakeModifier) SetSwapSize(size int) maasclient.MachineModifier { f.swap = &size; return f }
+func (f *fakeModifier) Update(context.Context) (maasclient.Machine, error) {
+	if f.swap != nil {
+		f.m.record(fmt.Sprintf("swap:%d", *f.swap))
+	}
+	return f.m, f.m.updateErr
 }
 
 func (m *fakeMachine) SetStorageLayout(_ context.Context, layout string) error {
@@ -1084,6 +1101,7 @@ func TestVirshConfiguresStorageAndNICsBeforeDeploy(t *testing.T) {
 		"storage:flat",
 		`link:eth0 subnet=3 mode=auto force=true gw=false ip=""`,
 		`link:eth1 subnet=7 mode=static force=true gw=true ip=""`,
+		"swap:0",
 		"deploy",
 	}))
 	g.Expect(vm.deployer.deployed).To(BeTrue())
@@ -1103,7 +1121,7 @@ func TestVirshDoesNotReconfigureAConfiguredVM(t *testing.T) {
 
 	_, err := s.DeployMachine("userdata")
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(*ops).To(Equal([]string{"deploy"}))
+	g.Expect(*ops).To(Equal([]string{"swap:0", "deploy"}))
 }
 
 func TestVirshWithoutPostComposeSettingsDeploysDirectly(t *testing.T) {
@@ -1114,7 +1132,7 @@ func TestVirshWithoutPostComposeSettingsDeploysDirectly(t *testing.T) {
 
 	_, err := s.DeployMachine("userdata")
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(*ops).To(Equal([]string{"deploy"}))
+	g.Expect(*ops).To(Equal([]string{"swap:0", "deploy"}))
 }
 
 func TestVirshMachineStorageLayoutOverridesTheCluster(t *testing.T) {
@@ -1127,7 +1145,7 @@ func TestVirshMachineStorageLayoutOverridesTheCluster(t *testing.T) {
 
 	_, err := s.DeployMachine("userdata")
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(*ops).To(Equal([]string{"storage:lvm", "deploy"}))
+	g.Expect(*ops).To(Equal([]string{"storage:lvm", "swap:0", "deploy"}))
 }
 
 func TestVirshDoesNotDeployWhenANamedInterfaceIsMissing(t *testing.T) {
@@ -1278,4 +1296,17 @@ func TestVirshKeepsTheOrphanErrorWhenTheAnnotationCannotBeSaved(t *testing.T) {
 	var orphan *virsh.OrphanDomainError
 	g.Expect(errors.As(err, &orphan)).To(BeTrue(), "got %T: %v", err, err)
 	g.Expect(err.Error()).To(ContainSubstring("apiserver unavailable"))
+}
+
+// With swap_size unset MAAS lets curtin create /swap.img, and kubelet refuses to start with
+// swap on, so the VM deploys but never joins.
+func TestVirshDoesNotDeployWhenSwapCannotBeDisabled(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, nil)
+	vm.updateErr = errors.New("409 conflict")
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ContainSubstring("swap")))
+	g.Expect(*ops).ToNot(ContainElement("deploy"))
 }
