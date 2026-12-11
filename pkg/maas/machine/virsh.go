@@ -369,8 +369,8 @@ func (s *Service) clearNotProgressing() {
 }
 
 // configureComposedVM applies the storage layout and NIC links MAAS needs to deploy a composed
-// VM. MAAS only accepts them in Ready or Allocated, after commissioning has reset the links.
-func (s *Service) configureComposedVM(ctx context.Context, m maasclient.Machine) error {
+// VM, after commissioning has reset them. MAAS changes a storage layout only in Ready.
+func (s *Service) configureComposedVM(ctx context.Context, m maasclient.Machine, st infrav1beta1.MachineState) error {
 	mm := s.scope.MaasMachine
 	if mm.Annotations[vmConfiguredAnnotation] != "" {
 		return nil
@@ -385,6 +385,9 @@ func (s *Service) configureComposedVM(ctx context.Context, m maasclient.Machine)
 	}
 	if opts.StorageLayout == "" && len(links) == 0 {
 		return nil
+	}
+	if st != infrav1beta1.MachineStateReady {
+		return errors.Errorf("virsh: VM %s is %s before capmaas configured it; release it in MAAS so it can be configured", m.SystemID(), st)
 	}
 
 	if opts.StorageLayout != "" {
@@ -451,7 +454,7 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 		// request in the meantime.
 		switch st := infrav1beta1.MachineState(m.State()); st {
 		case infrav1beta1.MachineStateReady, infrav1beta1.MachineStateAllocated:
-			if err := s.configureComposedVM(ctx, m); err != nil {
+			if err := s.configureComposedVM(ctx, m, st); err != nil {
 				return nil, err
 			}
 		case infrav1beta1.MachineStateNew:
@@ -462,6 +465,8 @@ func (s *Service) createVirshVM(ctx context.Context, userDataB64 string) (*infra
 			return nil, ErrVMComposing
 		case vmStateCommissioning, vmStateTesting:
 			s.clearNotProgressing()
+			// Commissioning resets the storage layout and NIC links.
+			delete(mm.Annotations, vmConfiguredAnnotation)
 			return nil, ErrVMComposing
 		case vmStateFailedCommissioning, vmStateFailedTesting:
 			return nil, &VMNotProgressingError{SystemID: m.SystemID(), State: st}

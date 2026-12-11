@@ -85,7 +85,8 @@ type fakeMachine struct {
 	deleteErr error
 	tags      []string
 	// ops, when set, records storage, link and deploy calls in order.
-	ops *[]string
+	ops        *[]string
+	storageErr error
 }
 
 func (m *fakeMachine) record(op string) {
@@ -96,7 +97,7 @@ func (m *fakeMachine) record(op string) {
 
 func (m *fakeMachine) SetStorageLayout(_ context.Context, layout string) error {
 	m.record("storage:" + layout)
-	return nil
+	return m.storageErr
 }
 
 func (m *fakeMachine) Get(context.Context) (maasclient.Machine, error) { return m, nil }
@@ -255,14 +256,15 @@ func (c *fakeClientSet) Subnets() maasclient.Subnets                     { retur
 // fakeNICs serves one machine's interfaces by name and records link_subnet calls on its ops.
 type fakeNICs struct {
 	maasclient.NetworkInterfaces
-	names map[string]string // interface name -> id
-	ops   *[]string
+	names   map[string]string // interface name -> id
+	ops     *[]string
+	linkErr error
 }
 
 func (f *fakeNICs) Get(context.Context, string) ([]maasclient.NetworkInterface, error) {
 	out := []maasclient.NetworkInterface{}
 	for name, id := range f.names {
-		out = append(out, &fakeNIC{id: id, name: name, ops: f.ops})
+		out = append(out, &fakeNIC{id: id, name: name, ops: f.ops, err: f.linkErr})
 	}
 	return out, nil
 }
@@ -270,23 +272,24 @@ func (f *fakeNICs) Get(context.Context, string) ([]maasclient.NetworkInterface, 
 func (f *fakeNICs) Interface(_, id string) maasclient.NetworkInterface {
 	for name, nid := range f.names {
 		if nid == id {
-			return &fakeNIC{id: id, name: name, ops: f.ops}
+			return &fakeNIC{id: id, name: name, ops: f.ops, err: f.linkErr}
 		}
 	}
-	return &fakeNIC{id: id, ops: f.ops}
+	return &fakeNIC{id: id, ops: f.ops, err: f.linkErr}
 }
 
 type fakeNIC struct {
 	maasclient.NetworkInterface
 	id, name string
 	ops      *[]string
+	err      error
 }
 
 func (n *fakeNIC) ID() string   { return n.id }
 func (n *fakeNIC) Name() string { return n.name }
 func (n *fakeNIC) LinkSubnetWithOptions(_ context.Context, o maasclient.LinkSubnetOptions) error {
 	*n.ops = append(*n.ops, fmt.Sprintf("link:%s subnet=%s mode=%s force=%t gw=%t ip=%q", n.name, o.SubnetID, o.Mode, o.Force, o.DefaultGateway, o.IPAddress))
-	return nil
+	return n.err
 }
 
 type fakeSubnets struct {
@@ -1133,4 +1136,60 @@ func TestVirshDoesNotDeployWhenANamedInterfaceIsMissing(t *testing.T) {
 	g.Expect(*ops).ToNot(ContainElement("deploy"))
 	g.Expect(vm.deployer).To(BeNil())
 	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmConfiguredAnnotation))
+}
+
+func TestVirshDoesNotDeployWhenStorageLayoutFails(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, nil)
+	vm.storageErr = errors.New("409 not Ready")
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.StorageLayout = "flat"
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = pxeAndNodeNICs()
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ContainSubstring("storage layout")))
+	g.Expect(*ops).To(Equal([]string{"storage:flat"}))
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmConfiguredAnnotation))
+}
+
+func TestVirshDoesNotDeployWhenALinkFails(t *testing.T) {
+	g := NewWithT(t)
+
+	s, _, ops := newReadyVirshVM(t, nil)
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.NetworkInterfaces = pxeAndNodeNICs()
+	s.maasClient.(*fakeClientSet).nics.linkErr = errors.New("no free IP")
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ContainSubstring("eth0")))
+	g.Expect(*ops).ToNot(ContainElement("deploy"))
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmConfiguredAnnotation))
+}
+
+// Commissioning drops the storage layout and NIC links, so a VM someone re-commissions must be
+// configured again once it is Ready.
+func TestVirshRecommissionForgetsTheConfiguration(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, _ := newReadyVirshVM(t, func(mm *infrav1beta1.MaasMachine) {
+		mm.Annotations = map[string]string{vmConfiguredAnnotation: "true"}
+	})
+	vm.state = "Commissioning"
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ErrVMComposing))
+	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmConfiguredAnnotation))
+}
+
+// MAAS only changes the storage layout of a Ready machine; an unconfigured VM someone allocated
+// would otherwise fail SetStorageLayout on every reconcile.
+func TestVirshUnconfiguredAllocatedVMIsNotConfiguredOrDeployed(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, nil)
+	vm.state = "Allocated"
+	s.scope.ClusterScope.MaasCluster.Spec.Virsh.StorageLayout = "flat"
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).To(MatchError(ContainSubstring("release it")))
+	g.Expect(*ops).To(BeEmpty())
 }
