@@ -1310,3 +1310,16 @@ func TestVirshDoesNotDeployWhenSwapCannotBeDisabled(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("swap")))
 	g.Expect(*ops).ToNot(ContainElement("deploy"))
 }
+
+func TestVirshDisablesSwapWhenDeployingFromAllocated(t *testing.T) {
+	g := NewWithT(t)
+
+	s, vm, ops := newReadyVirshVM(t, func(mm *infrav1beta1.MaasMachine) {
+		mm.Annotations = map[string]string{vmConfiguredAnnotation: "true"}
+	})
+	vm.state = "Allocated"
+
+	_, err := s.DeployMachine("userdata")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(*ops).To(Equal([]string{"swap:0", "deploy"}))
+}
