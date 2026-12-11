@@ -285,6 +285,12 @@ func TestComposeSurfacesOrphanDomainAsTypedError(t *testing.T) {
 	if orphan.Host != "kvm1" || orphan.Hostname != "vm-x" {
 		t.Fatalf("OrphanDomainError = %+v, want host kvm1 and hostname vm-x", orphan)
 	}
+	// MAAS creates the volume before define fails, so undefine alone does not free it.
+	for _, want := range []string{"virsh undefine vm-x --remove-all-storage", "unattached volume"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not tell the operator %q", err, want)
+		}
+	}
 }
 
 func TestComposeOnlyClaimsItsOwnOrphanDomain(t *testing.T) {

@@ -293,7 +293,7 @@ func (s *Service) PrepareVirshVM(ctx context.Context) (*infrav1beta1.Machine, er
 			}
 			mm.Annotations[vmOrphanDomainAnnotation] = orphan.Host
 			if perr := s.scope.PatchObject(); perr != nil {
-				return nil, errors.Wrapf(perr, "virsh: failed to record orphan domain %q", vmName)
+				return nil, errors.Wrapf(err, "virsh: failed to record orphan domain: %v", perr)
 			}
 			return nil, err
 		}

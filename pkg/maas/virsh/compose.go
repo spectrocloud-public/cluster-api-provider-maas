@@ -85,7 +85,7 @@ type OrphanDomainError struct {
 }
 
 func (e *OrphanDomainError) Error() string {
-	return fmt.Sprintf("virsh: host %q already has libvirt domain %q, which MAAS has no machine for; not composing it again. Remove it on the host with: virsh undefine %s --remove-all-storage",
+	return fmt.Sprintf("virsh: host %q already has libvirt domain %q, which MAAS has no machine for; not composing it again. Remove it on the host with: virsh undefine %s --remove-all-storage. The compose that found it also left an unattached volume in the host's storage pool",
 		e.Host, e.Hostname, e.Hostname)
 }
 

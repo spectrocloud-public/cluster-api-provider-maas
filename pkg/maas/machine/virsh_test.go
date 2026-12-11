@@ -20,7 +20,9 @@ import (
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	mockclientset "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/client/mock"
@@ -331,6 +333,11 @@ func own(s *Service, vm *fakeMachine) *fakeMachine {
 
 func newVirshService(t *testing.T, c maasclient.ClientSetInterface, mutate func(*infrav1beta1.MaasMachine)) *Service {
 	t.Helper()
+	return newVirshServiceWithInterceptor(t, c, mutate, interceptor.Funcs{})
+}
+
+func newVirshServiceWithInterceptor(t *testing.T, c maasclient.ClientSetInterface, mutate func(*infrav1beta1.MaasMachine), funcs interceptor.Funcs) *Service {
+	t.Helper()
 	g := NewWithT(t)
 
 	mm := &infrav1beta1.MaasMachine{
@@ -348,7 +355,7 @@ func newVirshService(t *testing.T, c maasclient.ClientSetInterface, mutate func(
 
 	s := runtime.NewScheme()
 	g.Expect(infrav1beta1.AddToScheme(s)).To(Succeed())
-	k8s := fake.NewClientBuilder().WithScheme(s).WithObjects(mm).WithStatusSubresource(mm).Build()
+	k8s := fake.NewClientBuilder().WithScheme(s).WithObjects(mm).WithStatusSubresource(mm).WithInterceptorFuncs(funcs).Build()
 
 	ms, err := scope.NewMachineScope(scope.MachineScopeParams{
 		Client:  k8s,
@@ -1250,4 +1257,25 @@ func TestVirshMarksOtherComposeFailures(t *testing.T) {
 	var failed *ComposeError
 	g.Expect(errors.As(err, &failed)).To(BeTrue(), "got %T: %v", err, err)
 	g.Expect(s.scope.MaasMachine.Annotations).ToNot(HaveKey(vmOrphanDomainAnnotation))
+}
+
+// If the annotation cannot be written, the next reconcile reads the MaasMachine without it and
+// composes again, so the error must still slow the retry down.
+func TestVirshKeepsTheOrphanErrorWhenTheAnnotationCannotBeSaved(t *testing.T) {
+	g := NewWithT(t)
+
+	host := &fakeVMHost{name: "kvm1", cores: 32, memory: 65536, composer: &fakeComposer{}}
+	c := newFakeClientSet()
+	c.vmHosts.hosts = []maasclient.VMHost{host}
+	s := newVirshServiceWithInterceptor(t, c, nil, interceptor.Funcs{
+		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+			return errors.New("apiserver unavailable")
+		},
+	})
+	host.composer.err = orphanDefineError(s.virshVMName())
+
+	_, err := s.DeployMachine("userdata")
+	var orphan *virsh.OrphanDomainError
+	g.Expect(errors.As(err, &orphan)).To(BeTrue(), "got %T: %v", err, err)
+	g.Expect(err.Error()).To(ContainSubstring("apiserver unavailable"))
 }

@@ -456,18 +456,15 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 				machineScope.Info("No eligible virsh VM host yet; requeueing", "reason", err.Error())
 				return ctrl.Result{RequeueAfter: time.Minute}, nil
 			}
-			if isVirshVMNotProgressing(err) {
-				// Terminal for this VM; a MachineHealthCheck replaces the Machine. Still re-check
-				// occasionally in case someone commissions it by hand.
-				machineScope.Error(err, "composed virsh VM is not progressing")
-				conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.VirshVMNotProgressingReason, Message: err.Error()})
-				return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
-			}
 			machineScope.Error(err, "unable to create m")
-			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
-			if isVirshComposeError(err) {
-				return ctrl.Result{RequeueAfter: time.Minute}, nil
+			var orphan *virsh.OrphanDomainError
+			if errors.As(err, &orphan) {
+				r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "VirshOrphanDomain", "%s", orphan.Error())
 			}
+			if res, ok := virshDeployRetry(machineScope.MaasMachine, err); ok {
+				return res, nil
+			}
+			conditions.Set(machineScope.MaasMachine, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
 			return ctrl.Result{}, err
 		}
 
@@ -605,6 +602,22 @@ func isWaitingForVirshHost(err error) bool {
 // each deploy attempt: resetting it makes every reconcile write the condition twice.
 func keepsDeployReason(reason string) bool {
 	return reason == infrav1beta1.MachineDeployFailedReason || reason == infrav1beta1.VirshVMNotProgressingReason
+}
+
+// virshDeployRetry sets the MachineDeployed condition and requeue for virsh deploy errors that
+// must not be retried on the default backoff. ok is false for any other error.
+func virshDeployRetry(mm *infrav1beta1.MaasMachine, err error) (res ctrl.Result, ok bool) {
+	switch {
+	case isVirshVMNotProgressing(err):
+		// Terminal for this VM; a MachineHealthCheck replaces the Machine. Still re-check
+		// occasionally in case someone commissions it by hand.
+		conditions.Set(mm, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.VirshVMNotProgressingReason, Message: err.Error()})
+		return ctrl.Result{RequeueAfter: 5 * time.Minute}, true
+	case isVirshComposeError(err):
+		conditions.Set(mm, metav1.Condition{Type: infrav1beta1.MachineDeployedCondition, Status: metav1.ConditionFalse, Reason: infrav1beta1.MachineDeployFailedReason, Message: err.Error()})
+		return ctrl.Result{RequeueAfter: time.Minute}, true
+	}
+	return ctrl.Result{}, false
 }
 
 // isVirshComposeError reports a failed virsh compose that is retried on a fixed interval.
