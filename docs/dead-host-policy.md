@@ -1,6 +1,21 @@
 # Configurable dead-host verdict gates
 
-Status: design for review. No behaviour changes in this PR.
+Status: first slice implemented. The policy object, the ConfigMap loader, the
+`enabled` dry run and the evaluation record are in place; the per-gate knobs are parsed
+and validated but not yet applied to the verdict — those commits follow.
+
+Implemented in this slice:
+- `pkg/maas/maintenance/deadhost_policy.go`: the full policy with code defaults, per-field
+  parsing and validation (invalid fields keep their default and are reported).
+- The controller loads the policy on every evaluation. `enabled: false` (or
+  `--hmc-dead-host-verdict=false`) runs the gates, records them, publishes nothing and
+  holds a would-be verdict pending, so a dry run cannot release a host it would have
+  declared dead. The grace clock is carried in the evaluation record, not on the host.
+- `maas.lxd.io/dead-host-evaluation` records every gate's result and the outcome.
+
+Still to come:
+- trust by power type, HTTP status classification, probe timeouts, `offSamples` /
+  `minSamples`, guard scope/peer limits and the per-host override.
 
 ## Problem
 

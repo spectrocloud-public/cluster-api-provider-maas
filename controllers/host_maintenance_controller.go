@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -69,10 +70,14 @@ type HMCMaintenanceReconciler struct {
 	// lxdProbe is the test seam for the reachability probe; nil uses the real one.
 	lxdProbe func(ctx context.Context, namespace, systemID string) (bool, error)
 
-	// DeadHostVerdictDisabled is the kill switch: the verdict is not evaluated and
-	// nothing is published. Existing state (tags, annotations) is left for the
-	// operator to retire through the runbook.
+	// DeadHostVerdictDisabled is the kill switch: the verdict is not published.
+	// Gates still run and are recorded (dry run), and a host that would have been
+	// declared dead is held pending rather than released. Existing verdict state is
+	// left for the operator to retire through the runbook.
 	DeadHostVerdictDisabled bool
+
+	// deadHostPolicy loads the policy. Tests override it; nil reads the ConfigMap.
+	deadHostPolicy func(ctx context.Context, namespace string) (maint.DeadHostPolicy, []string)
 
 	// DeadHostBMCProbe adds the out-of-band signals to the dead-host verdict:
 	// the host's BMC must not answer a power query, and another host's BMC must,
@@ -103,6 +108,11 @@ type HMCMaintenanceReconciler struct {
 	bmcGuardOK      bool
 	bmcGuardErr     error
 }
+
+// DeadHostEvaluationAnnotation records the last dead-host evaluation: each gate's
+// result and the outcome. Written on every evaluation, so a customer can see why a
+// verdict was or was not published without reading controller logs.
+const DeadHostEvaluationAnnotation = "maas.lxd.io/dead-host-evaluation"
 
 // EvacuationCompletedAnnotation marks a MaasMachine that has already completed
 // host evacuation. When present, the controller will not re-add the evacuation
@@ -531,6 +541,77 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 	return ctrl.Result{}, nil
 }
 
+// deadHostEvaluation is the record written to DeadHostEvaluationAnnotation.
+type deadHostEvaluation struct {
+	Node      string `json:"node,omitempty"`
+	LXD       string `json:"lxd,omitempty"`
+	BMC       string `json:"bmc,omitempty"`
+	BMCGuard  string `json:"bmcGuard,omitempty"`
+	RackGuard string `json:"rackGuard,omitempty"`
+	Since     string `json:"since,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
+}
+
+// deadHostPolicyFor loads the effective policy, falling back to code defaults on any
+// read or parse failure. Invalid fields are reported once an hour per host.
+func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namespace string, maasMachine *infrav1beta1.MaasMachine, log logr.Logger) maint.DeadHostPolicy {
+	load := r.deadHostPolicy
+	if load == nil {
+		load = func(ctx context.Context, ns string) (maint.DeadHostPolicy, []string) {
+			return maint.LoadDeadHostPolicy(ctx, r.Client, ns)
+		}
+	}
+	policy, warns := load(ctx, namespace)
+	if len(warns) > 0 {
+		signature := strings.Join(warns, "; ")
+		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|dead-host-policy", signature, time.Hour) {
+			log.Info("Dead-host policy: invalid fields use their defaults", "warnings", signature)
+		}
+	}
+	return policy
+}
+
+// previousEvaluationSince returns the grace clock recorded by an earlier dry-run
+// evaluation, if any.
+func previousEvaluationSince(maasMachine *infrav1beta1.MaasMachine) string {
+	if maasMachine.Annotations == nil {
+		return ""
+	}
+	var prev deadHostEvaluation
+	if err := json.Unmarshal([]byte(maasMachine.Annotations[DeadHostEvaluationAnnotation]), &prev); err != nil {
+		return ""
+	}
+	return prev.Since
+}
+
+// recordDeadHostEvaluation writes the gate results of this evaluation. It is
+// best-effort and skips the write when nothing changed, so it cannot loop.
+func (r *HMCMaintenanceReconciler) recordDeadHostEvaluation(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, eval *deadHostEvaluation, log logr.Logger) {
+	raw, err := json.Marshal(eval)
+	if err != nil {
+		return
+	}
+	if maasMachine.Annotations != nil && maasMachine.Annotations[DeadHostEvaluationAnnotation] == string(raw) {
+		return
+	}
+	// Patch a copy: the API response must not replace the in-memory object, whose
+	// status may still hold changes that are being written by this same reconcile.
+	patched := maasMachine.DeepCopy()
+	if patched.Annotations == nil {
+		patched.Annotations = map[string]string{}
+	}
+	patched.Annotations[DeadHostEvaluationAnnotation] = string(raw)
+	if err := r.Patch(ctx, patched, client.MergeFrom(maasMachine)); err != nil {
+		log.V(1).Info("failed to record dead-host evaluation", "error", err.Error())
+		return
+	}
+	// Keep the in-memory object in sync without letting the API response replace it.
+	if maasMachine.Annotations == nil {
+		maasMachine.Annotations = map[string]string{}
+	}
+	maasMachine.Annotations[DeadHostEvaluationAnnotation] = string(raw)
+}
+
 func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	ctx context.Context,
 	maasMachine *infrav1beta1.MaasMachine,
@@ -539,20 +620,25 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	hostSystemID string,
 	log logr.Logger,
 ) (dead bool, pending bool, opID string, since time.Time, err error) {
-	if r.DeadHostVerdictDisabled {
-		return false, false, "", time.Time{}, nil
-	}
+	policy := r.deadHostPolicyFor(ctx, maasMachine.Namespace, maasMachine, log)
+	verdictEnabled := policy.Enabled && !r.DeadHostVerdictDisabled
+	eval := &deadHostEvaluation{}
+	defer func() { r.recordDeadHostEvaluation(ctx, maasMachine, eval, log) }()
 
 	nodeDead, nodeReason := nodeDeadSignal(machine)
 	if !nodeDead {
+		eval.Node = "fail"
+		eval.Outcome = "clear: node healthy"
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "node healthy"); cerr != nil {
 			return false, true, "", time.Time{}, cerr
 		}
 		return false, false, "", time.Time{}, nil
 	}
+	eval.Node = "pass"
 
 	vms, err := hmcService.ListHostVMs(hostSystemID)
 	if err != nil {
+		eval.Outcome = "pending: list host VMs"
 		return false, true, "", time.Time{}, err
 	}
 	// The LXD side of the verdict. The default reads cached VM power states, which
@@ -567,16 +653,28 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	if useLXDProbe {
 		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID)
 		if perr != nil {
+			eval.LXD = "unknown"
+			eval.Outcome = "pending: LXD probe unknown"
 			return false, true, "", time.Time{}, perr
 		}
 		lxdDead = !reachable
+		if reachable {
+			eval.LXD = "pass"
+		} else {
+			eval.LXD = "fail"
+		}
 		log.Info("Dead-host LXD reachability probe", "host", hostSystemID, "reachable", reachable)
+	} else if lxdDead {
+		eval.LXD = "fail (cached)"
+	} else {
+		eval.LXD = "pass (cached)"
 	}
 
 	// Local evidence first: if this host's VMs are visibly on/off again, the
 	// verdict is invalid regardless of what the other hosts report, and an
 	// unrelated rack-guard read failure must not preserve it.
 	if !lxdDead {
+		eval.Outcome = "clear: LXD reachable"
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal not met"); cerr != nil {
 			return false, true, "", time.Time{}, cerr
 		}
@@ -588,8 +686,11 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID)
 		if perr != nil {
 			// Unknown: nothing proven about the host, keep it pending.
+			eval.BMC = "unknown"
+			eval.Outcome = "pending: BMC unknown"
 			return false, true, "", time.Time{}, perr
 		}
+		eval.BMC = state.String()
 		switch state {
 		case bmcOn:
 			// The hardware answers and says it is powered on, so the host is alive;
@@ -597,6 +698,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 			// orphaning VMs. Log it: the withheld verdict is otherwise only visible
 			// as an absence.
 			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld")
+			eval.Outcome = "clear: BMC reports on"
 			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on"); cerr != nil {
 				return false, true, "", time.Time{}, cerr
 			}
@@ -613,17 +715,23 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 			guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID)
 			if guardErr != nil {
 				// A management-network read failure is unknown: keep the grace clock.
+				eval.BMCGuard = "unknown"
+				eval.Outcome = "pending: BMC guard unknown"
 				return false, true, "", time.Time{}, guardErr
 			}
 			if !guardOK {
+				eval.BMCGuard = "fail"
+				eval.Outcome = "clear: BMC guard not met"
 				if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC guard not met"); cerr != nil {
 					return false, true, "", time.Time{}, cerr
 				}
 				return false, false, "", time.Time{}, nil
 			}
+			eval.BMCGuard = "pass"
 			bmcEvidence = "BMC unreachable"
 			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
 		default:
+			eval.Outcome = "pending: unexpected BMC state"
 			return false, true, "", time.Time{}, fmt.Errorf("unexpected BMC state %s", state)
 		}
 	}
@@ -631,19 +739,29 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID)
 	if guardErr != nil {
 		// A read failure is unknown: keep the grace clock and retry.
+		eval.RackGuard = "unknown"
+		eval.Outcome = "pending: rack guard unknown"
 		return false, true, "", time.Time{}, guardErr
 	}
 	if !guardOK {
+		eval.RackGuard = "fail"
+		eval.Outcome = "clear: rack guard not met"
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "rack guard not met"); cerr != nil {
 			return false, true, "", time.Time{}, cerr
 		}
 		return false, false, "", time.Time{}, nil
 	}
+	eval.RackGuard = "pass"
 
 	rawSince := ""
 	if maasMachine.Annotations != nil {
 		rawSince = maasMachine.Annotations[HostDeadSinceAnnotation]
 		opID = maasMachine.Annotations[HostDeadAnnotation]
+	}
+	if rawSince == "" && !verdictEnabled {
+		// A dry run does not persist the grace clock on the host, so carry it in the
+		// evaluation record instead. Enabling the verdict later starts a fresh clock.
+		rawSince = previousEvaluationSince(maasMachine)
 	}
 	now := time.Now().UTC()
 	since = now
@@ -651,14 +769,25 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		if t, err := time.Parse(time.RFC3339, rawSince); err == nil {
 			since = t
 		}
-	} else {
+	} else if verdictEnabled {
+		// Dry runs must stay read-only: only an enforcing verdict persists the clock.
 		if err := r.setAnnotation(ctx, maasMachine, HostDeadSinceAnnotation, now.Format(time.RFC3339)); err != nil {
 			return false, true, "", time.Time{}, err
 		}
 	}
+	eval.Since = since.UTC().Format(time.RFC3339)
 	if time.Since(since) < r.deadHostGracePeriod() {
 		log.Info("Dead-host signals present; waiting for grace period",
 			"host", hostSystemID, "nodeReason", nodeReason, "since", since)
+		eval.Outcome = "pending: grace"
+		return false, true, "", since, nil
+	}
+
+	if !verdictEnabled {
+		// All gates passed, but publication is disabled. Hold the host instead of
+		// letting the delete path release it: the verdict would have kept it.
+		eval.Outcome = "would-publish (disabled)"
+		log.Info("Dead-host verdict suppressed: verdict disabled", "host", hostSystemID, "nodeReason", nodeReason, "since", since)
 		return false, true, "", since, nil
 	}
 
@@ -669,6 +798,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 	}
 
+	eval.Outcome = "publish"
 	tags, err := r.tags(maasMachine.Namespace)
 	if err != nil {
 		return false, true, opID, since, err

@@ -92,7 +92,7 @@ func deadNodeMachine() *clusterv1.Machine {
 }
 
 func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv maintenance.InventoryService) (*HMCMaintenanceReconciler, *HostMaintenanceService) {
-	c := client.Build()
+	c := client.WithStatusSubresource(&infrav1beta1.MaasMachine{}).Build()
 	r := &HMCMaintenanceReconciler{
 		Client:              c,
 		Log:                 logr.Discard(),
@@ -574,28 +574,36 @@ func TestEvaluateDeadHostBMCModeUsesLiveLXDProbe(t *testing.T) {
 	}
 }
 
-// The kill switch disables the verdict entirely: no gate is evaluated, nothing is
-// published and the host follows its normal deletion path.
-func TestEvaluateDeadHostKillSwitch(t *testing.T) {
+// With the verdict disabled, the gates still run and are recorded (dry run), but
+// nothing is published and a host that would have been declared dead is held
+// pending instead of being released.
+func TestEvaluateDeadHostDisabledIsDryRun(t *testing.T) {
 	sys := "host"
 	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	otherSys := "otherhost"
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &otherSys}}
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm.Annotations = map[string]string{DeadHostEvaluationAnnotation: `{"since":"` + old + `"}`}
 	tags := &deadPathTags{}
 	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
-		"host": {{SystemID: "vm1", PowerState: "on"}},
+		"host":      {{SystemID: "vm1", PowerState: "on"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
 	}}
-	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags, inv)
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	probes := 0
+	r.DeadHostBMCProbe = true
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { probes++; return bmcOff, nil }
 	r.DeadHostVerdictDisabled = true
 
 	dead, pending, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
-	if err != nil || dead || pending || opID != "" {
-		t.Fatalf("disabled verdict must return nothing: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
+	if err != nil || dead || !pending || opID != "" {
+		t.Fatalf("disabled verdict must withhold, not publish: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
 	}
-	if probes != 0 {
-		t.Fatalf("no probe may run with the verdict disabled, ran %d", probes)
+	if probes != 2 {
+		t.Fatalf("gates must still run in a dry run, probes=%d", probes)
 	}
 	if len(tags.added) != 0 || len(tags.ensured) != 0 {
 		t.Fatalf("nothing may be published: added=%v ensured=%v", tags.added, tags.ensured)
@@ -604,6 +612,42 @@ func TestEvaluateDeadHostKillSwitch(t *testing.T) {
 		t.Fatalf("no opID may be recorded, got %q", got)
 	}
 	if got := mm.Annotations[HostDeadSinceAnnotation]; got != "" {
-		t.Fatalf("no grace clock may start, got %q", got)
+		t.Fatalf("a dry run must not persist the grace clock, got %q", got)
+	}
+	record := mm.Annotations[DeadHostEvaluationAnnotation]
+	if !strings.Contains(record, `"outcome":"would-publish (disabled)"`) {
+		t.Fatalf("evaluation record must explain the withhold: %s", record)
+	}
+}
+
+// The policy ConfigMap can disable the verdict without the flag.
+func TestEvaluateDeadHostPolicyDisabledIsDryRun(t *testing.T) {
+	sys := "host"
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	otherSys := "otherhost"
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &otherSys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "on"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+	r.DeadHostBMCProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
+	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
+		p := maintenance.DefaultDeadHostPolicy()
+		p.Enabled = false
+		return p, nil
+	}
+
+	dead, pending, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || !pending || opID != "" {
+		t.Fatalf("policy disabled must withhold: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing may be published: %v", tags.added)
 	}
 }

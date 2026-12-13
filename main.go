@@ -297,7 +297,7 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&hmcDeadHostLXDProbe, "hmc-dead-host-lxd-probe", false,
 		"Decide the dead-host LXD signal from a live MAAS vm-host refresh (which contacts the host's LXD API) instead of cached VM power states.")
 	fs.BoolVar(&hmcDeadHostVerdict, "hmc-dead-host-verdict", true,
-		"Enable the dead-host verdict. false disables it entirely: gates are not evaluated and no verdict is published.")
+		"Publish the dead-host verdict. false is a dry run: gates still run and are recorded in the dead-host-evaluation annotation, nothing is published, and a host that would have been declared dead is held pending instead of released.")
 	fs.BoolVar(&hmcDeadHostBMCProbe, "hmc-dead-host-bmc-probe", false,
 		"Also require the host's BMC to fail a live MAAS power query, and another host's BMC to answer one, before publishing a dead-host verdict. Implies the live LXD probe.")
 	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,
