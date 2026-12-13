@@ -79,6 +79,9 @@ type HMCMaintenanceReconciler struct {
 	// deadHostPolicy loads the policy. Tests override it; nil reads the ConfigMap.
 	deadHostPolicy func(ctx context.Context, namespace string) (maint.DeadHostPolicy, []string)
 
+	// deadHostCheckInterval is the policy's requeue interval, applied once loaded.
+	deadHostCheckInterval time.Duration
+
 	// DeadHostBMCProbe adds the out-of-band signals to the dead-host verdict:
 	// the host's BMC must not answer a power query, and another host's BMC must,
 	// so a management-network outage is not read as one host's death. It only
@@ -108,6 +111,10 @@ type HMCMaintenanceReconciler struct {
 	bmcGuardOK      bool
 	bmcGuardErr     error
 }
+
+// DeadHostVerdictAnnotation excludes one host from the dead-host verdict when set
+// to "disabled": the gates are not evaluated and normal deletion proceeds.
+const DeadHostVerdictAnnotation = "maas.lxd.io/dead-host-verdict"
 
 // DeadHostEvaluationAnnotation records the last dead-host evaluation: each gate's
 // result and the outcome. Written on every evaluation, so a customer can see why a
@@ -565,6 +572,9 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 		}
 	}
 	policy, warns := load(ctx, namespace)
+	if policy.CheckInterval > 0 {
+		r.deadHostCheckInterval = policy.CheckInterval
+	}
 	if len(warns) > 0 {
 		signature := strings.Join(warns, "; ")
 		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|dead-host-policy", signature, time.Hour) {
@@ -572,6 +582,22 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 		}
 	}
 	return policy
+}
+
+// guardOptionsFor builds the guard peer set from the policy and the host's placement.
+func guardOptionsFor(g maint.DeadHostGuardPolicy, maasMachine *infrav1beta1.MaasMachine) GuardOptions {
+	opts := GuardOptions{Scope: g.Scope, MinPeers: g.MinPeers, MaxPeers: g.MaxPeers}
+	if maasMachine.Spec.FailureDomain != nil {
+		opts.Zone = *maasMachine.Spec.FailureDomain
+	}
+	if maasMachine.Spec.ResourcePool != nil {
+		opts.Pool = *maasMachine.Spec.ResourcePool
+	}
+	// Without placement information there is nothing to scope by.
+	if (opts.Scope == "zone" && opts.Zone == "") || (opts.Scope == "pool" && opts.Pool == "") {
+		opts.Scope = "any"
+	}
+	return opts
 }
 
 // previousEvaluation returns the record written by the last evaluation, if any.
@@ -640,6 +666,11 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	hostSystemID string,
 	log logr.Logger,
 ) (dead bool, pending bool, opID string, since time.Time, err error) {
+	if strings.EqualFold(maasMachine.Annotations[DeadHostVerdictAnnotation], "disabled") {
+		// Per-host opt-out: the gates are not evaluated at all.
+		return false, false, "", time.Time{}, nil
+	}
+
 	policy := r.deadHostPolicyFor(ctx, maasMachine.Namespace, maasMachine, log)
 	verdictEnabled := policy.Enabled && !r.DeadHostVerdictDisabled
 	eval := &deadHostEvaluation{}
@@ -676,8 +707,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	lxdDead := lxdDeadSignal(vms)
 	// The BMC method is a conjunction: it must not run on the cached LXD signal,
 	// so enabling it enables the live LXD probe as well.
-	useLXDProbe := r.DeadHostLXDProbe || r.DeadHostBMCProbe
-	if useLXDProbe {
+	useLXDProbe := policy.LXD.Enabled && (r.DeadHostLXDProbe || policy.LXD.Source == "live")
+	if !policy.LXD.Enabled {
+		eval.LXD = "disabled"
+	} else if useLXDProbe {
 		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID, policy.LXD.Timeout, policy.Unreachable.HTTPStatuses)
 		if perr != nil {
 			eval.LXD = "unknown"
@@ -700,12 +733,16 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	// Local evidence first: if this host's VMs are visibly on/off again, the
 	// verdict is invalid regardless of what the other hosts report, and an
 	// unrelated rack-guard read failure must not preserve it.
-	if !lxdDead {
-		eval.Outcome = "clear: LXD reachable"
-		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal not met"); cerr != nil {
-			return false, true, "", time.Time{}, cerr
+	if policy.LXD.Enabled {
+		if !lxdDead {
+			eval.Outcome = "clear: LXD reachable"
+			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "LXD signal not met"); cerr != nil {
+				return false, true, "", time.Time{}, cerr
+			}
+			return false, false, "", time.Time{}, nil
 		}
-		return false, false, "", time.Time{}, nil
+	} else {
+		eval.LXD = "disabled"
 	}
 
 	bmcEvidence := ""
@@ -775,7 +812,15 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 			case bmcUnreachable:
 				// The power controller did not answer. A management-network outage would
 				// look the same, so require another host's BMC to answer.
-				guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID, policy.BMC.Timeout, policy.Unreachable.HTTPStatuses)
+				var guardOK bool
+				var guardErr error
+				if policy.Guards.BMC.Enabled {
+					guardOK, guardErr = r.bmcGuard(ctx, maasMachine, hostSystemID, policy.BMC.Timeout, policy.Unreachable.HTTPStatuses,
+						guardOptionsFor(policy.Guards.BMC, maasMachine), policy.Guards.CacheTTL)
+				} else {
+					guardOK = true
+					eval.BMCGuard = "disabled"
+				}
 				if guardErr != nil {
 					// A management-network read failure is unknown: keep the grace clock.
 					eval.BMCGuard = "unknown"
@@ -800,22 +845,27 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 	}
 
-	guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID)
-	if guardErr != nil {
-		// A read failure is unknown: keep the grace clock and retry.
-		eval.RackGuard = "unknown"
-		eval.Outcome = "pending: rack guard unknown"
-		return false, true, "", time.Time{}, guardErr
-	}
-	if !guardOK {
-		eval.RackGuard = "fail"
-		eval.Outcome = "clear: rack guard not met"
-		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "rack guard not met"); cerr != nil {
-			return false, true, "", time.Time{}, cerr
+	if policy.Guards.Rack.Enabled {
+		opts := guardOptionsFor(policy.Guards.Rack, maasMachine)
+		guardOK, guardErr := r.rackGuard(ctx, hmcService, hostSystemID, opts, policy.Guards.CacheTTL)
+		if guardErr != nil {
+			// A read failure is unknown: keep the grace clock and retry.
+			eval.RackGuard = "unknown"
+			eval.Outcome = "pending: rack guard unknown"
+			return false, true, "", time.Time{}, guardErr
 		}
-		return false, false, "", time.Time{}, nil
+		if !guardOK {
+			eval.RackGuard = "fail"
+			eval.Outcome = "clear: rack guard not met"
+			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "rack guard not met"); cerr != nil {
+				return false, true, "", time.Time{}, cerr
+			}
+			return false, false, "", time.Time{}, nil
+		}
+		eval.RackGuard = "pass"
+	} else {
+		eval.RackGuard = "disabled"
 	}
-	eval.RackGuard = "pass"
 
 	rawSince := ""
 	if maasMachine.Annotations != nil {
@@ -908,11 +958,18 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 // bmcGuard requires another HCP host's BMC to answer a power query, so a
 // management-network outage is never read as one host's death. Negative,
 // error-free samples are cached for two minutes; a positive is always fresh.
-func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, currentHost string, timeout time.Duration, unavailable []int) (bool, error) {
+func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, currentHost string, timeout time.Duration, unavailable []int, opts GuardOptions, ttl time.Duration) (bool, error) {
+	if opts.MinPeers <= 0 {
+		return true, nil
+	}
 	r.bmcGuardMu.Lock()
 	defer r.bmcGuardMu.Unlock()
-	if r.bmcGuardHost == currentHost && !r.bmcGuardChecked.IsZero() &&
-		time.Since(r.bmcGuardChecked) < 2*time.Minute && !r.bmcGuardOK && r.bmcGuardErr == nil {
+	if ttl <= 0 {
+		ttl = 2 * time.Minute
+	}
+	key := fmt.Sprintf("%s|%s|%s|%s|%d|%d", currentHost, opts.Scope, opts.Zone, opts.Pool, opts.MinPeers, opts.MaxPeers)
+	if r.bmcGuardHost == key && !r.bmcGuardChecked.IsZero() &&
+		time.Since(r.bmcGuardChecked) < ttl && !r.bmcGuardOK && r.bmcGuardErr == nil {
 		return false, nil
 	}
 
@@ -922,14 +979,8 @@ func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *in
 		return false, err
 	}
 	var firstErr error
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.Spec.SystemID == nil || *other.Spec.SystemID == "" || *other.Spec.SystemID == currentHost {
-			continue
-		}
-		if other.Spec.Parent != nil && *other.Spec.Parent != "" {
-			continue
-		}
+	answered := 0
+	for _, other := range guardPeers(list.Items, currentHost, opts) {
 		state, err := r.bmcState(ctx, maasMachine.Namespace, *other.Spec.SystemID, timeout, unavailable)
 		if err != nil {
 			if firstErr == nil {
@@ -937,13 +988,15 @@ func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *in
 			}
 			continue
 		}
-		// Any answer means the management path works, whether the host is on or off.
 		if state == bmcOn || state == bmcOff {
-			r.bmcGuardHost, r.bmcGuardChecked, r.bmcGuardOK, r.bmcGuardErr = currentHost, time.Now(), true, nil
+			answered++
+		}
+		if answered >= opts.MinPeers {
+			r.bmcGuardHost, r.bmcGuardChecked, r.bmcGuardOK, r.bmcGuardErr = key, time.Now(), true, nil
 			return true, nil
 		}
 	}
-	r.bmcGuardHost, r.bmcGuardChecked, r.bmcGuardOK, r.bmcGuardErr = currentHost, time.Now(), false, firstErr
+	r.bmcGuardHost, r.bmcGuardChecked, r.bmcGuardOK, r.bmcGuardErr = key, time.Now(), false, firstErr
 	if firstErr != nil {
 		return false, firstErr
 	}
@@ -952,18 +1005,19 @@ func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *in
 
 // rackGuard caches the other-host power sample for two minutes so the monitor
 // does not list every other HCP host on every check.
-func (r *HMCMaintenanceReconciler) rackGuard(ctx context.Context, hmcService *HostMaintenanceService, currentHost string) (bool, error) {
+func (r *HMCMaintenanceReconciler) rackGuard(ctx context.Context, hmcService *HostMaintenanceService, currentHost string, opts GuardOptions, ttl time.Duration) (bool, error) {
 	r.rackMu.Lock()
 	defer r.rackMu.Unlock()
-	// Only a negative, error-free sample is worth reusing. A cached success could
-	// authorise a verdict for up to two minutes after the other hosts stopped
-	// reporting on/off, so every verdict needs a fresh positive sample.
-	if r.rackHost == currentHost && !r.rackChecked.IsZero() &&
-		time.Since(r.rackChecked) < 2*time.Minute && !r.rackOK && r.rackErr == nil {
+	if ttl <= 0 {
+		ttl = 2 * time.Minute
+	}
+	key := fmt.Sprintf("%s|%s|%s|%s|%d|%d", currentHost, opts.Scope, opts.Zone, opts.Pool, opts.MinPeers, opts.MaxPeers)
+	if r.rackHost == key && !r.rackChecked.IsZero() &&
+		time.Since(r.rackChecked) < ttl && !r.rackOK && r.rackErr == nil {
 		return false, nil
 	}
-	r.rackOK, r.rackErr = hmcService.RackGuardOK(ctx, currentHost)
-	r.rackHost = currentHost
+	r.rackOK, r.rackErr = hmcService.RackGuardOK(ctx, currentHost, opts)
+	r.rackHost = key
 	r.rackChecked = time.Now()
 	return r.rackOK, r.rackErr
 }
@@ -1276,6 +1330,9 @@ func (r *HMCMaintenanceReconciler) setAnnotation(ctx context.Context, maasMachin
 }
 
 func (r *HMCMaintenanceReconciler) checkInterval() time.Duration {
+	if r.deadHostCheckInterval > 0 {
+		return r.deadHostCheckInterval
+	}
 	return maint.DefaultHMCConfig().EvacuationCheckInterval
 }
 

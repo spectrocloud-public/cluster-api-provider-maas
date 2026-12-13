@@ -1,8 +1,8 @@
 # Configurable dead-host verdict gates
 
-Status: first slice implemented. The policy object, the ConfigMap loader, the
-`enabled` dry run and the evaluation record are in place; the per-gate knobs are parsed
-and validated but not yet applied to the verdict — those commits follow.
+Status: implemented. Every policy field is applied to the verdict; the branch carries the
+policy object, the ConfigMap loader, the `enabled` dry run, the evaluation record and all
+per-gate knobs.
 
 Implemented in this slice:
 - `pkg/maas/maintenance/deadhost_policy.go`: the full policy with code defaults, per-field
@@ -21,10 +21,20 @@ Implemented in this slice:
   `grace.minSamples` consecutive agreeing evaluations; both counters live in the
   evaluation record, so they survive restarts.
 
-Still to come:
-- `lxd.enabled` / `source`, guard
-  `enabled` / `scope` / `minPeers` / `maxPeers` / `cacheTTL`, `checkInterval`, and the
-  per-host opt-out annotation.
+Also applied:
+- `lxd.enabled` removes the LXD gate (its probe is not run); `lxd.source` chooses the
+  live probe or the cached VM power state. A flag can still force the live probe.
+- Guards: `enabled` removes a guard, `scope` compares only peers in the same pool, zone or
+  anywhere, `minPeers` is how many peers must answer (`0` = not required), `maxPeers` caps
+  the deterministic sample, and `cacheTTL` bounds the negative-only guard cache. A host
+  with no zone or pool falls back to `any`.
+- `checkInterval` drives the evaluator's requeue.
+- Per-host opt-out: `maas.lxd.io/dead-host-verdict: disabled` skips every gate for that
+  host.
+
+Caveats to document for customers: disabling a guard removes detection, not just cost —
+with the rack guard off, a rack-wide failure could satisfy the remaining gates.
+`guards.bmc.enabled: false` is for single-host sites where no peer exists.
 
 ## Problem
 
