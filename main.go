@@ -68,6 +68,7 @@ var (
 
 	hmcDeadHostLXDProbe bool
 	hmcDeadHostBMCProbe bool
+	hmcDeadHostVerdict  bool
 
 	releaseAPITimeout      time.Duration
 	releaseRetryBudget     time.Duration
@@ -235,6 +236,7 @@ func main() {
 				DeadHostGracePeriod:      hmcDeadHostGracePeriod,
 				DeadHostLXDProbe:         hmcDeadHostLXDProbe,
 				DeadHostBMCProbe:         hmcDeadHostBMCProbe,
+				DeadHostVerdictDisabled:  !hmcDeadHostVerdict,
 			}).SetupWithManager(ctx, mgr, concurrency(1)); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "HMC")
 				os.Exit(1)
@@ -294,6 +296,8 @@ func initFlags(fs *pflag.FlagSet) {
 		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
 	fs.BoolVar(&hmcDeadHostLXDProbe, "hmc-dead-host-lxd-probe", false,
 		"Decide the dead-host LXD signal from a live MAAS vm-host refresh (which contacts the host's LXD API) instead of cached VM power states.")
+	fs.BoolVar(&hmcDeadHostVerdict, "hmc-dead-host-verdict", true,
+		"Enable the dead-host verdict. false disables it entirely: gates are not evaluated and no verdict is published.")
 	fs.BoolVar(&hmcDeadHostBMCProbe, "hmc-dead-host-bmc-probe", false,
 		"Also require the host's BMC to fail a live MAAS power query, and another host's BMC to answer one, before publishing a dead-host verdict. Implies the live LXD probe.")
 	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,

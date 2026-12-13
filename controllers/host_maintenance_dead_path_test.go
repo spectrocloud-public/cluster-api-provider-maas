@@ -573,3 +573,37 @@ func TestEvaluateDeadHostBMCModeUsesLiveLXDProbe(t *testing.T) {
 		t.Fatalf("BMC must not be queried once LXD answers, got %d calls", bmcCalls)
 	}
 }
+
+// The kill switch disables the verdict entirely: no gate is evaluated, nothing is
+// published and the host follows its normal deletion path.
+func TestEvaluateDeadHostKillSwitch(t *testing.T) {
+	sys := "host"
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host": {{SystemID: "vm1", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm), tags, inv)
+	probes := 0
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { probes++; return bmcOff, nil }
+	r.DeadHostVerdictDisabled = true
+
+	dead, pending, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending || opID != "" {
+		t.Fatalf("disabled verdict must return nothing: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
+	}
+	if probes != 0 {
+		t.Fatalf("no probe may run with the verdict disabled, ran %d", probes)
+	}
+	if len(tags.added) != 0 || len(tags.ensured) != 0 {
+		t.Fatalf("nothing may be published: added=%v ensured=%v", tags.added, tags.ensured)
+	}
+	if got := mm.Annotations[HostDeadAnnotation]; got != "" {
+		t.Fatalf("no opID may be recorded, got %q", got)
+	}
+	if got := mm.Annotations[HostDeadSinceAnnotation]; got != "" {
+		t.Fatalf("no grace clock may start, got %q", got)
+	}
+}

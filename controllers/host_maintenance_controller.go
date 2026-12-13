@@ -69,6 +69,11 @@ type HMCMaintenanceReconciler struct {
 	// lxdProbe is the test seam for the reachability probe; nil uses the real one.
 	lxdProbe func(ctx context.Context, namespace, systemID string) (bool, error)
 
+	// DeadHostVerdictDisabled is the kill switch: the verdict is not evaluated and
+	// nothing is published. Existing state (tags, annotations) is left for the
+	// operator to retire through the runbook.
+	DeadHostVerdictDisabled bool
+
 	// DeadHostBMCProbe adds the out-of-band signals to the dead-host verdict:
 	// the host's BMC must not answer a power query, and another host's BMC must,
 	// so a management-network outage is not read as one host's death. It only
@@ -534,6 +539,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	hostSystemID string,
 	log logr.Logger,
 ) (dead bool, pending bool, opID string, since time.Time, err error) {
+	if r.DeadHostVerdictDisabled {
+		return false, false, "", time.Time{}, nil
+	}
+
 	nodeDead, nodeReason := nodeDeadSignal(machine)
 	if !nodeDead {
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "node healthy"); cerr != nil {
