@@ -1,0 +1,97 @@
+# Configurable dead-host verdict gates
+
+Status: design for review. No behaviour changes in this PR.
+
+## Problem
+
+The dead-host verdict was built and tuned on one lab MAAS. A customer's MAAS can differ in
+power drivers, topology, latency and proxies, so the same fixed gates can withhold a
+verdict forever or, worse, produce one on evidence that is not true there. Every gate
+needs a safe default, an override, and a record of what it decided.
+
+| Today (fixed) | Risk at a customer |
+|---|---|
+| BMC assumes IPMI/Redfish | `manual`, webhook, AMT and similar drivers return errors that read as "BMC unreachable" — towards a false verdict |
+| One BMC `off` reading counts | A chassis that powers itself back on gets a verdict from a momentary reading |
+| Any 5xx counts as unreachable | A proxy 502/504 in front of MAAS looks like a dead host |
+| Guards always on, any peer | Single-host sites never verdict; a different BMC network satisfies the guard for the wrong reason |
+| Fixed 10s / 30s timeouts, 2m cache, 30s interval | Slow or remote MAAS times out, so the host stays pending |
+| `NodeConnectionDown` hard-coded | Other CAPI/MHC setups report different reasons |
+
+## Design
+
+### One policy object
+
+- Defaults in code; an optional ConfigMap `capmaas-dead-host-policy`; flags override the
+  ConfigMap. A missing or invalid field falls back to its default and raises one warning
+  event. A bad edit never stops the controller.
+- The ConfigMap is read on each evaluation so changes need no restart.
+
+### Defaults, per gate
+
+| Gate | Knob | Default |
+|---|---|---|
+| Global | `enabled` | `true` (kill switch and dry run when false) |
+| Node | `node.enabled` / `node.excludedReasons` / `node.missingCondition` | `true` / `[NodeConnectionDown]` / `unhealthy` |
+| LXD | `lxd.enabled` / `lxd.source` / `lxd.timeout` | `true` / `live` / `10s` |
+| BMC | `bmc.enabled` | `true` |
+| | `bmc.trustedPowerTypes` | `[ipmi, redfish]` |
+| | `bmc.whenNotAvailable` | `require-off-path` (or `skip`) |
+| | `bmc.timeout` / `bmc.offSamples` | `30s` / `3` |
+| | `unreachable.httpStatuses` | `[500, 503]` (502/504 = unknown) |
+| Rack guard | `guards.rack.enabled` / `scope` / `minPeers` / `maxPeers` | `true` / `pool` / `1` / `3` |
+| BMC guard | `guards.bmc.enabled` / `scope` / `minPeers` | `true` / `pool` / `1` |
+| Cache | `guards.cacheTTL` | `60s` |
+| Grace | `grace.period` / `grace.minSamples` | `10m` / `3` |
+| Interval | `checkInterval` | `30s` |
+
+### No mode enum
+
+One boolean replaces off/observe/enforce:
+
+- `enabled: false` is the dry run: gates run and the evaluation record is written, but
+  nothing is acted on. It is also the kill switch.
+- Applicability is expressed by the gates themselves. An untrusted power type fails
+  `require-off-path`; a host with no peers fails `minPeers`. There is no separate "auto"
+  path.
+- The evaluation record (`maas.lxd.io/dead-host-evaluation`) is always written, so
+  observability never needs a mode.
+
+### Per-host override
+
+Annotation `maas.lxd.io/dead-host-verdict: disabled` excludes one host from the verdict.
+
+### Scale
+
+Guards describe the environment, not the host:
+
+1. Evaluate each guard once per scope (pool/zone) per `guards.cacheTTL` and share it
+   across hosts — one guard evaluation a minute, not one per host.
+2. Sample peers (`maxPeers: 3`, deterministic) instead of scanning the fleet.
+3. Probe only hosts whose Machine is being deleted; cap concurrency with
+   `probeConcurrency` (default 2).
+
+## Rollout
+
+1. Deploy with `enabled: false`; read the evaluation record on a few hosts.
+2. Check each gate says pass/fail for the right reason; adjust power types, scope,
+   timeouts.
+3. Set `enabled: true`. No restart needed.
+4. Watch events and the evaluation record.
+
+## Work items
+
+1. Policy struct, loader, validation, flag mapping, startup log.
+2. `enabled` and the evaluation record.
+3. Power-type trust, status classification, timeouts.
+4. `offSamples` / `minSamples` with restart-safe counters.
+5. Guard scope, `minPeers`, TTL, per-host override.
+6. Decision-table tests, docs, example ConfigMap, live dry run.
+
+## Decisions for the team
+
+1. Default `enabled`: `true` with conservative gate defaults (recommended) or `false` for
+   one release to force opt-in.
+2. Untrusted power types: `require-off-path` (recommended) or `skip`.
+3. Config source: ConfigMap + flags (recommended) or flags only.
+4. Fold into #463 or ship as this follow-up (recommended).
