@@ -20,12 +20,6 @@ const (
 	DeadHostPolicyDataKey   = "policy"
 )
 
-type DeadHostNodePolicy struct {
-	Enabled          bool
-	ExcludedReasons  []string
-	MissingCondition string // "unhealthy" (current) or "healthy" (safer)
-}
-
 type DeadHostLXDPolicy struct {
 	Enabled bool
 	Source  string // "live" or "cached"
@@ -65,7 +59,6 @@ type DeadHostGracePolicy struct {
 // DeadHostPolicy is the complete configuration for the dead-host verdict.
 type DeadHostPolicy struct {
 	Enabled       bool
-	Node          DeadHostNodePolicy
 	LXD           DeadHostLXDPolicy
 	BMC           DeadHostBMCPolicy
 	Unreachable   DeadHostUnreachablePolicy
@@ -78,12 +71,7 @@ type DeadHostPolicy struct {
 func DefaultDeadHostPolicy() DeadHostPolicy {
 	return DeadHostPolicy{
 		Enabled: true,
-		Node: DeadHostNodePolicy{
-			Enabled:          true,
-			ExcludedReasons:  []string{"NodeConnectionDown"},
-			MissingCondition: "unhealthy",
-		},
-		LXD: DeadHostLXDPolicy{Enabled: true, Source: "live", Timeout: 10 * time.Second},
+		LXD:     DeadHostLXDPolicy{Enabled: true, Source: "live", Timeout: 10 * time.Second},
 		BMC: DeadHostBMCPolicy{
 			Enabled:           true,
 			TrustedPowerTypes: []string{"ipmi", "redfish"},
@@ -216,9 +204,6 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	}
 
 	getBool("enabled", &p.Enabled)
-	getBool("node.enabled", &p.Node.Enabled)
-	getStrings("node.excludedReasons", &p.Node.ExcludedReasons)
-	getString("node.missingCondition", &p.Node.MissingCondition)
 	getBool("lxd.enabled", &p.LXD.Enabled)
 	getString("lxd.source", &p.LXD.Source)
 	getDuration("lxd.timeout", &p.LXD.Timeout)
@@ -247,10 +232,6 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 
 func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	var w []string
-	if p.Node.MissingCondition != "unhealthy" && p.Node.MissingCondition != "healthy" {
-		w = append(w, fmt.Sprintf("node.missingCondition: %q is not one of [unhealthy healthy]", p.Node.MissingCondition))
-		p.Node.MissingCondition = def.Node.MissingCondition
-	}
 	if p.LXD.Source != "live" && p.LXD.Source != "cached" {
 		w = append(w, fmt.Sprintf("lxd.source: %q is not one of [live cached]", p.LXD.Source))
 		p.LXD.Source = def.LXD.Source

@@ -14,7 +14,7 @@ import (
 
 func TestDefaultDeadHostPolicy(t *testing.T) {
 	p := DefaultDeadHostPolicy()
-	if !p.Enabled || !p.Node.Enabled || !p.LXD.Enabled || !p.BMC.Enabled {
+	if !p.Enabled || !p.LXD.Enabled || !p.BMC.Enabled {
 		t.Fatalf("gates should be enabled by default: %+v", p)
 	}
 	if p.BMC.WhenNotAvailable != "require-off-path" || p.BMC.OffSamples != 3 {
@@ -31,8 +31,6 @@ func TestDefaultDeadHostPolicy(t *testing.T) {
 func TestParseDeadHostPolicyOverrides(t *testing.T) {
 	raw := []byte(`
 enabled: false
-node:
-  excludedReasons: [NodeConnectionDown, NodeNotReady]
 lxd:
   source: cached
   timeout: 5s
@@ -58,8 +56,8 @@ checkInterval: 45s
 	if p.Enabled {
 		t.Fatal("enabled should be false")
 	}
-	if len(p.Node.ExcludedReasons) != 2 || p.LXD.Source != "cached" || p.LXD.Timeout != 5*time.Second {
-		t.Fatalf("node/lxd not applied: %+v %+v", p.Node, p.LXD)
+	if p.LXD.Source != "cached" || p.LXD.Timeout != 5*time.Second {
+		t.Fatalf("lxd not applied: %+v", p.LXD)
 	}
 	if p.BMC.WhenNotAvailable != "skip" || p.BMC.OffSamples != 2 || p.BMC.Timeout != 45*time.Second {
 		t.Fatalf("bmc not applied: %+v", p.BMC)

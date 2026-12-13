@@ -22,7 +22,7 @@ Implemented in this slice:
   evaluation record, so they survive restarts.
 
 Still to come:
-- `node.excludedReasons` / `missingCondition`, `lxd.enabled` / `source`, guard
+- `lxd.enabled` / `source`, guard
   `enabled` / `scope` / `minPeers` / `maxPeers` / `cacheTTL`, `checkInterval`, and the
   per-host opt-out annotation.
 
@@ -56,7 +56,6 @@ needs a safe default, an override, and a record of what it decided.
 | Gate | Knob | Default |
 |---|---|---|
 | Global | `enabled` | `true` (kill switch and dry run when false) |
-| Node | `node.enabled` / `node.excludedReasons` / `node.missingCondition` | `true` / `[NodeConnectionDown]` / `unhealthy` |
 | LXD | `lxd.enabled` / `lxd.source` / `lxd.timeout` | `true` / `live` / `10s` |
 | BMC | `bmc.enabled` | `true` |
 | | `bmc.trustedPowerTypes` | `[ipmi, redfish]` |
@@ -68,6 +67,14 @@ needs a safe default, an override, and a record of what it decided.
 | Cache | `guards.cacheTTL` | `60s` |
 | Grace | `grace.period` / `grace.minSamples` | `10m` / `3` |
 | Interval | `checkInterval` | `30s` |
+
+### The node gate is not configurable
+
+CAPI's `NodeHealthy` condition behaves the same for every customer, so there is nothing
+to tune. The gate is always on. A missing condition means no MachineHealthCheck is
+reporting; the gate is then **skipped** — never read as death — and the evaluation record
+says `node: not-applicable`. `NodeConnectionDown` stays excluded in code: a partition is
+not a dead host.
 
 ### No mode enum
 

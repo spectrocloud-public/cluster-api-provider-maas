@@ -9,10 +9,6 @@ data:
   policy: |
     enabled: true
 
-    node:
-      enabled: true
-      excludedReasons: [NodeConnectionDown]
-
     lxd:
       enabled: true
       source: live          # live | cached

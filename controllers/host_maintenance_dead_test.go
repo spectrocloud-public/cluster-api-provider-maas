@@ -26,7 +26,7 @@ func TestNodeDeadSignal(t *testing.T) {
 		cond *metav1.Condition
 		want bool
 	}{
-		{name: "missing condition is not True", want: true},
+		{name: "missing condition proves nothing", want: false},
 		{name: "healthy", cond: &metav1.Condition{Status: metav1.ConditionTrue}, want: false},
 		{name: "connection down is not a dead signal", cond: &metav1.Condition{
 			Status: metav1.ConditionFalse, Reason: clusterv1.MachineNodeConnectionDownReason,

@@ -798,3 +798,21 @@ func TestEvaluateDeadHostOffSamplesResetOnOn(t *testing.T) {
 		t.Fatalf("BMC on must clear, not pend: dead=%v pending=%v err=%v", dead, pending, err)
 	}
 }
+
+// A missing NodeHealthy condition means no MachineHealthCheck is reporting. The gate
+// is skipped, never read as death, so the verdict can still rest on the other planes.
+func TestEvaluateDeadHostMissingNodeConditionSkipsGate(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, &clusterv1.Machine{}, svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("missing condition must skip the gate, not block the verdict: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+	if !addedTag(tags.added, "host/"+maintenance.TagHostDead) {
+		t.Fatalf("host-dead not published: %v", tags.added)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; !strings.Contains(got, `"node":"not-applicable"`) {
+		t.Fatalf("record must show the node gate was skipped: %s", got)
+	}
+}

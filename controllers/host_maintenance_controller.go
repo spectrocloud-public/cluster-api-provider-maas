@@ -645,8 +645,8 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	eval := &deadHostEvaluation{}
 	defer func() { r.recordDeadHostEvaluation(ctx, maasMachine, eval, log) }()
 
-	nodeDead, nodeReason := nodeDeadSignal(machine)
-	if !nodeDead {
+	nodeDead, nodeApplicable, nodeReason := nodeDeadVerdict(machine)
+	if nodeApplicable && !nodeDead {
 		eval.Node = "fail"
 		eval.Outcome = "clear: node healthy"
 		if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "node healthy"); cerr != nil {
@@ -654,7 +654,14 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 		return false, false, "", time.Time{}, nil
 	}
-	eval.Node = "pass"
+	if nodeApplicable {
+		eval.Node = "pass"
+	} else {
+		// No NodeHealthy condition (for example no MachineHealthCheck): the node
+		// plane is not observable. Skip it rather than read silence as death.
+		eval.Node = "not-applicable"
+		nodeReason = "not-applicable"
+	}
 
 	vms, err := hmcService.ListHostVMs(hostSystemID)
 	if err != nil {
@@ -1116,14 +1123,23 @@ func nodeHealthySignal(machine *clusterv1.Machine) (healthy bool, reason string)
 // nodeDeadSignal is the node half of the dead-host verdict: NodeHealthy is not
 // True and the reason is not NodeConnectionDown.
 func nodeDeadSignal(machine *clusterv1.Machine) (bool, string) {
+	dead, _, reason := nodeDeadVerdict(machine)
+	return dead, reason
+}
+
+// nodeDeadVerdict is the node half of the dead-host verdict. The second result says
+// whether the signal could be evaluated at all: a missing MachineNodeHealthy
+// condition means no MachineHealthCheck is reporting, which is not evidence of
+// death, so the gate is skipped rather than passed.
+func nodeDeadVerdict(machine *clusterv1.Machine) (dead bool, applicable bool, reason string) {
 	cond := capiConditions.Get(machine, clusterv1.MachineNodeHealthyCondition)
 	if cond == nil {
-		return true, "missing"
+		return false, false, "missing"
 	}
 	if cond.Status == metav1.ConditionTrue || cond.Reason == clusterv1.MachineNodeConnectionDownReason {
-		return false, cond.Reason
+		return false, true, cond.Reason
 	}
-	return true, cond.Reason
+	return true, true, cond.Reason
 }
 
 func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
