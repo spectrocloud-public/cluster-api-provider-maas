@@ -43,6 +43,7 @@ func (f *deadPathTags) RemoveTagFromHost(s, t string) error    { return f.record
 
 type fakeInventory struct {
 	vms   map[string][]maintenance.Machine
+	hosts map[string]maintenance.Machine
 	errOn map[string]error
 	calls int
 }
@@ -59,8 +60,14 @@ func (f *fakeInventory) ResolveSystemIDByHostname(string) (string, error) { retu
 func (f *fakeInventory) GetMachine(string) (maintenance.Machine, error) {
 	return maintenance.Machine{}, nil
 }
-func (f *fakeInventory) GetHost(string) (maintenance.Machine, error) {
-	return maintenance.Machine{}, nil
+func (f *fakeInventory) GetHost(id string) (maintenance.Machine, error) {
+	if f.hosts != nil {
+		if h, ok := f.hosts[id]; ok {
+			return h, nil
+		}
+	}
+	// Default to a trusted driver so verdict tests are not gated by power type.
+	return maintenance.Machine{SystemID: id, PowerType: "ipmi"}, nil
 }
 func (f *fakeInventory) GetVM(string) (maintenance.Machine, error) {
 	return maintenance.Machine{}, nil
@@ -99,6 +106,14 @@ func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv mainte
 		DeadHostGracePeriod: time.Minute,
 		EvacuationTimeout:   time.Hour,
 		newTagService:       func(string) (maintenance.TagService, error) { return tags, nil },
+	}
+	// Single-shot policy by default so existing tests need one evaluation. The
+	// sampling defaults are covered by their own tests.
+	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
+		p := maintenance.DefaultDeadHostPolicy()
+		p.Grace.MinSamples = 1
+		p.BMC.OffSamples = 1
+		return p, nil
 	}
 	return r, &HostMaintenanceService{client: c, namespace: "ns", tagService: tags, inventoryService: inv}
 }
@@ -649,5 +664,137 @@ func TestEvaluateDeadHostPolicyDisabledIsDryRun(t *testing.T) {
 	}
 	if len(tags.added) != 0 {
 		t.Fatalf("nothing may be published: %v", tags.added)
+	}
+}
+
+// ---- policy gates: power type, samples -----------------------------------
+
+func deadHostPolicyWith(mutate func(*maintenance.DeadHostPolicy)) func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
+	return func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
+		p := maintenance.DefaultDeadHostPolicy()
+		p.Grace.MinSamples = 1
+		p.BMC.OffSamples = 1
+		mutate(&p)
+		return p, nil
+	}
+}
+
+func verdictFixtureWith(t *testing.T, inv *fakeInventory) (*HMCMaintenanceReconciler, *HostMaintenanceService, *infrav1beta1.MaasMachine, *deadPathTags) {
+	t.Helper()
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	otherSys := "otherhost"
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &otherSys}}
+	tags := &deadPathTags{}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+	r.DeadHostBMCProbe = true
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
+	return r, svc, mm, tags
+}
+
+func trustedInventory() *fakeInventory {
+	return &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "on"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+}
+
+// An untrusted power driver cannot prove death: require-off-path withholds.
+func TestEvaluateDeadHostUntrustedPowerTypeWithholds(t *testing.T) {
+	inv := trustedInventory()
+	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "manual"}}
+	r, svc, mm, tags := verdictFixtureWith(t, inv)
+	bmcCalls := 0
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcOff, nil }
+
+	dead, pending, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending || opID != "" {
+		t.Fatalf("untrusted driver must withhold: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
+	}
+	if bmcCalls != 0 {
+		t.Fatalf("the BMC probe must not run for an untrusted driver, calls=%d", bmcCalls)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing may be published: %v", tags.added)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; !strings.Contains(got, "not-applicable") {
+		t.Fatalf("evaluation record must show the gate was not applicable: %s", got)
+	}
+}
+
+// skip decides without a BMC when the customer opts in.
+func TestEvaluateDeadHostUntrustedPowerTypeSkipPublishes(t *testing.T) {
+	inv := trustedInventory()
+	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "webhook"}}
+	r, svc, mm, tags := verdictFixtureWith(t, inv)
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
+		p.BMC.WhenNotAvailable = "skip"
+	})
+	bmcCalls := 0
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcOff, nil }
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("skip should allow the verdict: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+	if bmcCalls != 0 {
+		t.Fatalf("skip must not query the BMC, calls=%d", bmcCalls)
+	}
+	if !addedTag(tags.added, "host/"+maintenance.TagHostDead) {
+		t.Fatalf("host-dead not published: %v", tags.added)
+	}
+}
+
+// A single "off" is not enough: bmc.offSamples requires consecutive readings.
+func TestEvaluateDeadHostOffSamples(t *testing.T) {
+	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.BMC.OffSamples = 2 })
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || !pending {
+		t.Fatalf("first off sample must pend: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; !strings.Contains(got, "BMC off samples") {
+		t.Fatalf("record must show the sample shortfall: %s", got)
+	}
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("second consecutive off must publish: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+}
+
+// grace.minSamples requires agreeing evaluations, not just elapsed time.
+func TestEvaluateDeadHostGraceMinSamples(t *testing.T) {
+	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.Grace.MinSamples = 2 })
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || !pending {
+		t.Fatalf("first agreeing sample must pend: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("second agreeing sample must publish: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+}
+
+// A "on" reading resets the off-sample counter.
+func TestEvaluateDeadHostOffSamplesResetOnOn(t *testing.T) {
+	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.BMC.OffSamples = 2 })
+
+	if _, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !pending {
+		t.Fatalf("first off sample must pend")
+	}
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || pending {
+		t.Fatalf("BMC on must clear, not pend: dead=%v pending=%v err=%v", dead, pending, err)
 	}
 }

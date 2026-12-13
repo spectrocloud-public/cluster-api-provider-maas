@@ -12,10 +12,19 @@ Implemented in this slice:
   holds a would-be verdict pending, so a dry run cannot release a host it would have
   declared dead. The grace clock is carried in the evaluation record, not on the host.
 - `maas.lxd.io/dead-host-evaluation` records every gate's result and the outcome.
+- Power-type trust: the host's MAAS power driver must be in `bmc.trustedPowerTypes`.
+  Untrusted drivers either withhold the verdict (`require-off-path`, default) or are
+  skipped (`skip`). An empty driver is untrusted.
+- Status classification: only `unreachable.httpStatuses` (default 500, 503) count as
+  "unreachable"; a gateway 502/504 is unknown. Probe timeouts come from the policy.
+- Sample counts: `bmc.offSamples` consecutive `off` readings, and
+  `grace.minSamples` consecutive agreeing evaluations; both counters live in the
+  evaluation record, so they survive restarts.
 
 Still to come:
-- trust by power type, HTTP status classification, probe timeouts, `offSamples` /
-  `minSamples`, guard scope/peer limits and the per-host override.
+- `node.excludedReasons` / `missingCondition`, `lxd.enabled` / `source`, guard
+  `enabled` / `scope` / `minPeers` / `maxPeers` / `cacheTTL`, `checkInterval`, and the
+  per-host opt-out annotation.
 
 ## Problem
 

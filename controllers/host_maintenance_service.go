@@ -145,6 +145,11 @@ func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machi
 	return s.inventoryService.ListHostVMs(hostSystemID)
 }
 
+// HostDetails returns the host's MAAS details, including its power driver.
+func (s *HostMaintenanceService) HostDetails(systemID string) (maint.Machine, error) {
+	return s.inventoryService.GetHost(systemID)
+}
+
 // RackGuardOK reports whether at least one VM on another HCP host reports a
 // definite on/off power state in the same check. If none does, the rack or
 // power monitor is failing, not this host, and the LXD signal is not trusted.

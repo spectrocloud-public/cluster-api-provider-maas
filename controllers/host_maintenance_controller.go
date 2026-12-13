@@ -543,13 +543,16 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 
 // deadHostEvaluation is the record written to DeadHostEvaluationAnnotation.
 type deadHostEvaluation struct {
-	Node      string `json:"node,omitempty"`
-	LXD       string `json:"lxd,omitempty"`
-	BMC       string `json:"bmc,omitempty"`
-	BMCGuard  string `json:"bmcGuard,omitempty"`
-	RackGuard string `json:"rackGuard,omitempty"`
-	Since     string `json:"since,omitempty"`
-	Outcome   string `json:"outcome,omitempty"`
+	Node          string `json:"node,omitempty"`
+	LXD           string `json:"lxd,omitempty"`
+	BMC           string `json:"bmc,omitempty"`
+	BMCGuard      string `json:"bmcGuard,omitempty"`
+	RackGuard     string `json:"rackGuard,omitempty"`
+	PowerType     string `json:"powerType,omitempty"`
+	Since         string `json:"since,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
+	BMCOffSamples int    `json:"bmcOffSamples,omitempty"`
+	GraceSamples  int    `json:"graceSamples,omitempty"`
 }
 
 // deadHostPolicyFor loads the effective policy, falling back to code defaults on any
@@ -571,17 +574,34 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 	return policy
 }
 
+// previousEvaluation returns the record written by the last evaluation, if any.
+func previousEvaluation(maasMachine *infrav1beta1.MaasMachine) deadHostEvaluation {
+	var prev deadHostEvaluation
+	if maasMachine.Annotations == nil {
+		return prev
+	}
+	_ = json.Unmarshal([]byte(maasMachine.Annotations[DeadHostEvaluationAnnotation]), &prev)
+	return prev
+}
+
 // previousEvaluationSince returns the grace clock recorded by an earlier dry-run
 // evaluation, if any.
 func previousEvaluationSince(maasMachine *infrav1beta1.MaasMachine) string {
-	if maasMachine.Annotations == nil {
-		return ""
+	return previousEvaluation(maasMachine).Since
+}
+
+// trustedPowerType reports whether the host's MAAS power driver can answer a power
+// query. An empty or unknown driver is not trusted.
+func trustedPowerType(trusted []string, powerType string) bool {
+	if powerType == "" {
+		return false
 	}
-	var prev deadHostEvaluation
-	if err := json.Unmarshal([]byte(maasMachine.Annotations[DeadHostEvaluationAnnotation]), &prev); err != nil {
-		return ""
+	for _, t := range trusted {
+		if strings.EqualFold(t, powerType) {
+			return true
+		}
 	}
-	return prev.Since
+	return false
 }
 
 // recordDeadHostEvaluation writes the gate results of this evaluation. It is
@@ -651,7 +671,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	// so enabling it enables the live LXD probe as well.
 	useLXDProbe := r.DeadHostLXDProbe || r.DeadHostBMCProbe
 	if useLXDProbe {
-		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID)
+		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID, policy.LXD.Timeout, policy.Unreachable.HTTPStatuses)
 		if perr != nil {
 			eval.LXD = "unknown"
 			eval.Outcome = "pending: LXD probe unknown"
@@ -682,57 +702,94 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	}
 
 	bmcEvidence := ""
-	if r.DeadHostBMCProbe {
-		state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID)
-		if perr != nil {
-			// Unknown: nothing proven about the host, keep it pending.
-			eval.BMC = "unknown"
-			eval.Outcome = "pending: BMC unknown"
-			return false, true, "", time.Time{}, perr
+	if r.DeadHostBMCProbe && policy.BMC.Enabled {
+		host, herr := hmcService.HostDetails(hostSystemID)
+		if herr != nil {
+			eval.Outcome = "pending: host details"
+			return false, true, "", time.Time{}, herr
 		}
-		eval.BMC = state.String()
-		switch state {
-		case bmcOn:
-			// The hardware answers and says it is powered on, so the host is alive;
-			// its OS or LXD is what is broken. Repairing that is operator work, not
-			// orphaning VMs. Log it: the withheld verdict is otherwise only visible
-			// as an absence.
-			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld")
-			eval.Outcome = "clear: BMC reports on"
-			if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on"); cerr != nil {
-				return false, true, "", time.Time{}, cerr
-			}
-			return false, false, "", time.Time{}, nil
-		case bmcOff:
-			// The power controller answered "off": the host is not running. That is
-			// dead-host evidence, and because it answered, the management path is
-			// healthy, so no separate BMC guard is needed.
-			bmcEvidence = "BMC reports off"
-			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String())
-		case bmcUnreachable:
-			// The power controller did not answer. A management-network outage would
-			// look the same, so require another host's BMC to answer.
-			guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID)
-			if guardErr != nil {
-				// A management-network read failure is unknown: keep the grace clock.
-				eval.BMCGuard = "unknown"
-				eval.Outcome = "pending: BMC guard unknown"
-				return false, true, "", time.Time{}, guardErr
-			}
-			if !guardOK {
-				eval.BMCGuard = "fail"
-				eval.Outcome = "clear: BMC guard not met"
-				if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC guard not met"); cerr != nil {
+		powerType := strings.ToLower(strings.TrimSpace(host.PowerType))
+		eval.PowerType = powerType
+		if !trustedPowerType(policy.BMC.TrustedPowerTypes, powerType) {
+			if policy.BMC.WhenNotAvailable == "skip" {
+				// The customer chose to decide without a BMC for this driver.
+				eval.BMC = "not-applicable (skipped)"
+				bmcEvidence = fmt.Sprintf("BMC not available for power type %q (skipped)", powerType)
+				log.Info("Dead-host BMC gate skipped: untrusted power type", "host", hostSystemID, "powerType", powerType)
+			} else {
+				// require-off-path: without a BMC there is no proof of death.
+				eval.BMC = "not-applicable (require-off-path)"
+				eval.Outcome = "clear: BMC not available for power type"
+				log.Info("Dead-host verdict withheld: untrusted power type", "host", hostSystemID, "powerType", powerType)
+				if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC not available for power type"); cerr != nil {
 					return false, true, "", time.Time{}, cerr
 				}
 				return false, false, "", time.Time{}, nil
 			}
-			eval.BMCGuard = "pass"
-			bmcEvidence = "BMC unreachable"
-			log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
-		default:
-			eval.Outcome = "pending: unexpected BMC state"
-			return false, true, "", time.Time{}, fmt.Errorf("unexpected BMC state %s", state)
+		} else {
+			state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID, policy.BMC.Timeout, policy.Unreachable.HTTPStatuses)
+			if perr != nil {
+				// Unknown: nothing proven about the host, keep it pending.
+				eval.BMC = "unknown"
+				eval.Outcome = "pending: BMC unknown"
+				return false, true, "", time.Time{}, perr
+			}
+			eval.BMC = state.String()
+			switch state {
+			case bmcOn:
+				// The hardware answers and says it is powered on, so the host is alive;
+				// its OS or LXD is what is broken. Repairing that is operator work, not
+				// orphaning VMs. Log it: the withheld verdict is otherwise only visible
+				// as an absence.
+				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld")
+				eval.Outcome = "clear: BMC reports on"
+				if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on"); cerr != nil {
+					return false, true, "", time.Time{}, cerr
+				}
+				return false, false, "", time.Time{}, nil
+			case bmcOff:
+				// The power controller answered "off": the host is not running. That is
+				// dead-host evidence, and because it answered, the management path is
+				// healthy, so no separate BMC guard is needed. A self-rebooting chassis
+				// can answer "off" briefly, so require consecutive samples.
+				offSamples := 1
+				if prev := previousEvaluation(maasMachine); prev.BMC == "off" {
+					offSamples = prev.BMCOffSamples + 1
+				}
+				eval.BMCOffSamples = offSamples
+				if offSamples < policy.BMC.OffSamples {
+					eval.Outcome = "pending: BMC off samples"
+					log.Info("Dead-host BMC reports off; waiting for consecutive samples",
+						"host", hostSystemID, "samples", offSamples, "required", policy.BMC.OffSamples)
+					return false, true, "", time.Time{}, nil
+				}
+				bmcEvidence = "BMC reports off"
+				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "samples", offSamples)
+			case bmcUnreachable:
+				// The power controller did not answer. A management-network outage would
+				// look the same, so require another host's BMC to answer.
+				guardOK, guardErr := r.bmcGuard(ctx, maasMachine, hostSystemID, policy.BMC.Timeout, policy.Unreachable.HTTPStatuses)
+				if guardErr != nil {
+					// A management-network read failure is unknown: keep the grace clock.
+					eval.BMCGuard = "unknown"
+					eval.Outcome = "pending: BMC guard unknown"
+					return false, true, "", time.Time{}, guardErr
+				}
+				if !guardOK {
+					eval.BMCGuard = "fail"
+					eval.Outcome = "clear: BMC guard not met"
+					if cerr := r.clearDeadVerdict(ctx, maasMachine, hostSystemID, log, "BMC guard not met"); cerr != nil {
+						return false, true, "", time.Time{}, cerr
+					}
+					return false, false, "", time.Time{}, nil
+				}
+				eval.BMCGuard = "pass"
+				bmcEvidence = "BMC unreachable"
+				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
+			default:
+				eval.Outcome = "pending: unexpected BMC state"
+				return false, true, "", time.Time{}, fmt.Errorf("unexpected BMC state %s", state)
+			}
 		}
 	}
 
@@ -776,9 +833,15 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 	}
 	eval.Since = since.UTC().Format(time.RFC3339)
-	if time.Since(since) < r.deadHostGracePeriod() {
+	samples := 1
+	if prev := previousEvaluation(maasMachine); prev.Since == eval.Since &&
+		(prev.Outcome == "pending: grace" || prev.Outcome == "publish" || strings.HasPrefix(prev.Outcome, "would-publish")) {
+		samples = prev.GraceSamples + 1
+	}
+	eval.GraceSamples = samples
+	if time.Since(since) < r.deadHostGracePeriod() || samples < policy.Grace.MinSamples {
 		log.Info("Dead-host signals present; waiting for grace period",
-			"host", hostSystemID, "nodeReason", nodeReason, "since", since)
+			"host", hostSystemID, "nodeReason", nodeReason, "since", since, "samples", samples, "required", policy.Grace.MinSamples)
 		eval.Outcome = "pending: grace"
 		return false, true, "", since, nil
 	}
@@ -838,7 +901,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 // bmcGuard requires another HCP host's BMC to answer a power query, so a
 // management-network outage is never read as one host's death. Negative,
 // error-free samples are cached for two minutes; a positive is always fresh.
-func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, currentHost string) (bool, error) {
+func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *infrav1beta1.MaasMachine, currentHost string, timeout time.Duration, unavailable []int) (bool, error) {
 	r.bmcGuardMu.Lock()
 	defer r.bmcGuardMu.Unlock()
 	if r.bmcGuardHost == currentHost && !r.bmcGuardChecked.IsZero() &&
@@ -860,7 +923,7 @@ func (r *HMCMaintenanceReconciler) bmcGuard(ctx context.Context, maasMachine *in
 		if other.Spec.Parent != nil && *other.Spec.Parent != "" {
 			continue
 		}
-		state, err := r.bmcState(ctx, maasMachine.Namespace, *other.Spec.SystemID)
+		state, err := r.bmcState(ctx, maasMachine.Namespace, *other.Spec.SystemID, timeout, unavailable)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
