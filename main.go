@@ -98,6 +98,19 @@ func main() {
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()
 
+	// The dead-host policy ConfigMap is the primary configuration surface. These
+	// flags are explicit per-process overrides, so a defaulted flag must not mask
+	// the ConfigMap: keep them only when the operator actually passed them.
+	if !pflag.CommandLine.Changed("hmc-dead-host-grace-period") {
+		hmcDeadHostGracePeriod = 0
+	}
+	if !pflag.CommandLine.Changed("hmc-evacuation-timeout") {
+		hmcEvacuationTimeout = 0
+	}
+	if !pflag.CommandLine.Changed("hmc-unhealthy-noschedule-after") {
+		hmcUnhealthyNoScheduleAfter = 0
+	}
+
 	ctrl.SetLogger(textlogger.NewLogger(textlogger.NewConfig()))
 
 	// Validate cluster role if provided
@@ -295,13 +308,13 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&hmcUnhealthyNoScheduleAfter, "hmc-unhealthy-noschedule-after", 5*time.Minute,
 		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
 	fs.BoolVar(&hmcDeadHostLXDProbe, "hmc-dead-host-lxd-probe", false,
-		"Decide the dead-host LXD signal from a live MAAS vm-host refresh (which contacts the host's LXD API) instead of cached VM power states.")
+		"(Override) Force the live LXD reachability probe; otherwise the ConfigMap lxd.source decides (default cached).")
 	fs.BoolVar(&hmcDeadHostVerdict, "hmc-dead-host-verdict", true,
-		"Enable the dead-host verdict. false disables it entirely: gates are not evaluated and no verdict is published.")
+		"Publish the dead-host verdict. false is a dry run: gates still run and are recorded in the dead-host-evaluation annotation, nothing is published, and a host that would have been declared dead is held pending instead of released.")
 	fs.BoolVar(&hmcDeadHostBMCProbe, "hmc-dead-host-bmc-probe", false,
-		"Also require the host's BMC to fail a live MAAS power query, and another host's BMC to answer one, before publishing a dead-host verdict. Implies the live LXD probe.")
+		"(Override) Force the BMC gate on; otherwise the ConfigMap bmc.enabled decides (default on). The gate requires the host's BMC to fail a live power query, and another host's BMC to answer one.")
 	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,
-		"How long the dead-host signals must hold before HMC publishes the verdict.")
+		"(Override) How long the dead-host signals must hold before HMC publishes the verdict; the ConfigMap grace.period is used unless this flag is set.")
 
 	fs.DurationVar(&releaseAPITimeout, "maas-api-timeout", 2*time.Minute,
 		"Per-call MAAS API timeout for release, reads, lists and deletes.")

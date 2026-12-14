@@ -35,7 +35,7 @@ const bmcProbeTimeout = 30 * time.Second
 // This replaces reading cached machine power states for the dead-host LXD
 // signal: MAAS reports the last value it saw, so a stopped or unreachable LXD
 // does not change power_state at all.
-func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, systemID string) (bool, error) {
+func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, systemID string, timeout time.Duration, unavailable []int) (bool, error) {
 	if r.lxdProbe != nil {
 		return r.lxdProbe(ctx, namespace, systemID)
 	}
@@ -44,7 +44,10 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 		return false, fmt.Errorf("read MAAS credentials: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	if timeout <= 0 {
+		timeout = probeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// The vm-host API is keyed by the pod's numeric id, not by the host machine's
@@ -86,9 +89,10 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 		// No vm-host record for this machine, so there is no LXD API to be
 		// unreachable. Do not turn that into a dead verdict.
 		return true, nil
-	case resp.StatusCode >= 500:
+	case statusIn(unavailable, resp.StatusCode):
 		return false, nil
 	default:
+		// Anything else, notably a gateway 502/504, proves nothing about the host.
 		return false, fmt.Errorf("vm-host refresh returned %s", resp.Status)
 	}
 }
@@ -173,7 +177,7 @@ func (s bmcState) String() string {
 // The reply state decides what it proves: "on" means the hardware is alive,
 // "off" means the host is not running, a 5xx means the power query failed, and a
 // transport failure to MAAS proves nothing about the host.
-func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, systemID string) (bmcState, error) {
+func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, systemID string, timeout time.Duration, unavailable []int) (bmcState, error) {
 	if r.bmcProbe != nil {
 		return r.bmcProbe(ctx, namespace, systemID)
 	}
@@ -182,7 +186,10 @@ func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, syst
 		return bmcUnknown, fmt.Errorf("read MAAS credentials: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, bmcProbeTimeout)
+	if timeout <= 0 {
+		timeout = bmcProbeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	// GET .../op-query_power_state is the read-only form verified against MAAS
@@ -223,14 +230,25 @@ func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, syst
 		default:
 			return bmcUnknown, fmt.Errorf("unexpected power state %q", state.State)
 		}
-	case resp.StatusCode >= 500:
+	case statusIn(unavailable, resp.StatusCode):
 		// MAAS asked the power controller and it did not answer.
 		return bmcUnreachable, nil
 	case resp.StatusCode == http.StatusNotFound:
 		return bmcUnknown, fmt.Errorf("machine %s not found in MAAS", systemID)
 	default:
+		// Notably a gateway 502/504: unknown, not evidence against the host.
 		return bmcUnknown, fmt.Errorf("power query returned %s", resp.Status)
 	}
+}
+
+// statusIn reports whether code is one of the configured "unreachable" statuses.
+func statusIn(list []int, code int) bool {
+	for _, s := range list {
+		if s == code {
+			return true
+		}
+	}
+	return false
 }
 
 // oauth1Header builds the OAuth 1.0a (HMAC-SHA1) header MAAS expects. The MAAS

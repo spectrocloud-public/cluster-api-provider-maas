@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/go-logr/logr"
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -145,23 +146,35 @@ func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machi
 	return s.inventoryService.ListHostVMs(hostSystemID)
 }
 
-// RackGuardOK reports whether at least one VM on another HCP host reports a
-// definite on/off power state in the same check. If none does, the rack or
-// power monitor is failing, not this host, and the LXD signal is not trusted.
-func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string) (bool, error) {
+// HostDetails returns the host's MAAS details, including its power driver.
+func (s *HostMaintenanceService) HostDetails(systemID string) (maint.Machine, error) {
+	return s.inventoryService.GetHost(systemID)
+}
+
+// GuardOptions is the peer set a guard compares a host against.
+type GuardOptions struct {
+	Scope    string // "any", "zone" or "pool"
+	MinPeers int    // peers that must answer; 0 means the guard is not required
+	MaxPeers int    // stop after inspecting this many peers
+	Zone     string // the current host's zone, for scope=zone
+	Pool     string // the current host's pool, for scope=pool
+}
+
+// RackGuardOK reports whether enough VMs on other HCP hosts report a definite
+// on/off power state in the same check. If too few do, the rack or power monitor is
+// failing, not this host, and the LXD signal is not trusted.
+func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string, opts GuardOptions) (bool, error) {
+	if opts.MinPeers <= 0 {
+		return true, nil
+	}
 	list := &infrav1beta1.MaasMachineList{}
 	if err := s.client.List(ctx, list, client.InNamespace(s.namespace)); err != nil {
 		return false, err
 	}
+	peers := guardPeers(list.Items, currentHost, opts)
 	var firstErr error
-	for i := range list.Items {
-		mm := &list.Items[i]
-		if mm.Spec.SystemID == nil || *mm.Spec.SystemID == "" || *mm.Spec.SystemID == currentHost {
-			continue
-		}
-		if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
-			continue
-		}
+	answered := 0
+	for _, mm := range peers {
 		vms, err := s.inventoryService.ListHostVMs(*mm.Spec.SystemID)
 		if err != nil {
 			if firstErr == nil {
@@ -171,15 +184,50 @@ func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost st
 		}
 		for _, vm := range vms {
 			if vm.PowerState == "on" || vm.PowerState == "off" {
-				return true, nil
+				answered++
+				break
 			}
+		}
+		if answered >= opts.MinPeers {
+			return true, nil
 		}
 	}
 	// A read failure is unknown, not proof that the rack guard failed.
-	if firstErr != nil {
+	if firstErr != nil && answered == 0 {
 		return false, firstErr
 	}
 	return false, nil
+}
+
+// guardPeers filters other host MaasMachines by scope and caps the sample.
+func guardPeers(items []infrav1beta1.MaasMachine, currentHost string, opts GuardOptions) []*infrav1beta1.MaasMachine {
+	out := make([]*infrav1beta1.MaasMachine, 0, len(items))
+	for i := range items {
+		mm := &items[i]
+		if mm.Spec.SystemID == nil || *mm.Spec.SystemID == "" || *mm.Spec.SystemID == currentHost {
+			continue
+		}
+		if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
+			continue
+		}
+		switch opts.Scope {
+		case "zone":
+			if mm.Spec.FailureDomain == nil || *mm.Spec.FailureDomain != opts.Zone {
+				continue
+			}
+		case "pool":
+			if mm.Spec.ResourcePool == nil || *mm.Spec.ResourcePool != opts.Pool {
+				continue
+			}
+		}
+		out = append(out, mm)
+	}
+	// Deterministic sample: the first MaxPeers by name.
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	if opts.MaxPeers > 0 && len(out) > opts.MaxPeers {
+		out = out[:opts.MaxPeers]
+	}
+	return out
 }
 
 // lxdDeadSignal reports whether the host's VM records show an unreachable LXD:

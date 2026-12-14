@@ -46,7 +46,7 @@ func TestLXDProbeResolvesPodID(t *testing.T) {
 		}
 	})
 
-	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten")
+	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil {
 		t.Fatalf("lxdReachable: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestLXDProbeNoVMHostIsReachable(t *testing.T) {
 	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
 		_, _ = w.Write([]byte(`[]`))
 	})
-	reachable, err := r.lxdReachable(context.Background(), "ns", "baremetal")
+	reachable, err := r.lxdReachable(context.Background(), "ns", "baremetal", 0, []int{500, 503})
 	if err != nil || !reachable {
 		t.Fatalf("no vm-host must read as reachable: reachable=%v err=%v", reachable, err)
 	}
@@ -79,7 +79,7 @@ func TestLXDProbeServerErrorIsUnreachable(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
-	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten")
+	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil || reachable {
 		t.Fatalf("a 5xx refresh must read as unreachable: reachable=%v err=%v", reachable, err)
 	}
@@ -89,7 +89,7 @@ func TestLXDProbeServerErrorIsUnreachable(t *testing.T) {
 func TestLXDProbeMAASUnreachableIsUnknown(t *testing.T) {
 	r, srv := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {})
 	srv.Close()
-	if _, err := r.lxdReachable(context.Background(), "ns", "dmeten"); err == nil {
+	if _, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
 		t.Fatal("a transport failure to MAAS must not be treated as an unreachable LXD")
 	}
 }
@@ -100,7 +100,7 @@ func TestBMCProbeReachable(t *testing.T) {
 		gotPath, gotMethod = req.URL.Path, req.Method
 		_, _ = w.Write([]byte(`{"state":"on"}`))
 	})
-	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil || state != bmcOn {
 		t.Fatalf("expected bmcOn: state=%v err=%v", state, err)
 	}
@@ -115,7 +115,7 @@ func TestBMCProbePoweredOff(t *testing.T) {
 	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
 		_, _ = w.Write([]byte(`{"state":"off"}`))
 	})
-	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil || state != bmcOff {
 		t.Fatalf("expected bmcOff: state=%v err=%v", state, err)
 	}
@@ -127,7 +127,7 @@ func TestBMCProbeServerErrorIsUnreachable(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`ExitError: exit status 1`))
 	})
-	state, err := r.bmcState(context.Background(), "ns", "dmeten")
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil || state != bmcUnreachable {
 		t.Fatalf("a 5xx must read as unreachable: state=%v err=%v", state, err)
 	}
@@ -141,7 +141,7 @@ func TestBMCProbeUnexpectedRepliesAreUnknown(t *testing.T) {
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
 			r, _ := probeReconcilerWithServer(t, h)
-			if _, err := r.bmcState(context.Background(), "ns", "dmeten"); err == nil {
+			if _, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
 				t.Fatal("expected unknown (error)")
 			}
 		})
@@ -151,7 +151,38 @@ func TestBMCProbeUnexpectedRepliesAreUnknown(t *testing.T) {
 func TestBMCProbeMAASUnreachableIsUnknown(t *testing.T) {
 	r, srv := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {})
 	srv.Close()
-	if _, err := r.bmcState(context.Background(), "ns", "dmeten"); err == nil {
+	if _, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
 		t.Fatal("a transport failure to MAAS must not read as an unreachable BMC")
+	}
+}
+
+// A gateway 502 is unknown by default: it says nothing about the host.
+func TestLXDProbeGatewayErrorIsUnknownByDefault(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/2.0/vm-hosts/" {
+			_, _ = w.Write([]byte(`[{"id":1042,"host":{"system_id":"dmeten"}}]`))
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	if _, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
+		t.Fatal("502 must be unknown unless configured as unreachable")
+	}
+	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 502, 503})
+	if err != nil || reachable {
+		t.Fatalf("502 configured as unreachable must fail the probe: reachable=%v err=%v", reachable, err)
+	}
+}
+
+func TestBMCProbeGatewayErrorClassification(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	if _, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
+		t.Fatal("502 must be unknown by default")
+	}
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 502, 503})
+	if err != nil || state != bmcUnreachable {
+		t.Fatalf("502 configured as unreachable must be bmcUnreachable: state=%v err=%v", state, err)
 	}
 }

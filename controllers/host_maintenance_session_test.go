@@ -139,16 +139,31 @@ func TestHMCTimeoutDefaults(t *testing.T) {
 	if got := r.checkInterval(); got != 30*time.Second {
 		t.Errorf("checkInterval = %s, want 30s", got)
 	}
-	if got := r.evacuationTimeout(); got != 120*time.Minute {
+	policy := maint.DefaultDeadHostPolicy()
+	if got := r.evacuationTimeout(policy); got != 120*time.Minute {
 		t.Errorf("evacuationTimeout = %s, want 120m", got)
+	}
+	if got := r.unhealthyNoScheduleAfter(policy); got != 5*time.Minute {
+		t.Errorf("unhealthyNoScheduleAfter = %s, want 5m", got)
 	}
 
 	started := maint.State{StartedAt: time.Now().Add(-121 * time.Minute)}
-	if !r.evacuationTimedOut(started) {
+	if !r.evacuationTimedOut(started, policy) {
 		t.Error("61m-old session should be timed out")
 	}
-	if r.evacuationTimedOut(maint.State{StartedAt: time.Now().Add(-10 * time.Minute)}) {
+	if r.evacuationTimedOut(maint.State{StartedAt: time.Now().Add(-10 * time.Minute)}, policy) {
 		t.Error("10m-old session should not be timed out")
+	}
+
+	// An explicit flag override wins over the ConfigMap.
+	r.EvacuationTimeout = 30 * time.Minute
+	if got := r.evacuationTimeout(policy); got != 30*time.Minute {
+		t.Errorf("flag override = %s, want 30m", got)
+	}
+	r.EvacuationTimeout = 0
+	policy.EvacuationTimeout = 15 * time.Minute
+	if got := r.evacuationTimeout(policy); got != 15*time.Minute {
+		t.Errorf("policy evacuationTimeout = %s, want 15m", got)
 	}
 }
 
