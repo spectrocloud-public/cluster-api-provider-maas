@@ -13,8 +13,12 @@ Implemented in this slice:
   declared dead. The grace clock is carried in the evaluation record, not on the host.
 - `maas.lxd.io/dead-host-evaluation` records every gate's result and the outcome.
 - Power-type trust: the host's MAAS power driver must be in `bmc.trustedPowerTypes`.
-  Untrusted drivers either withhold the verdict (`require-off-path`, default) or are
-  skipped (`skip`). An empty driver is untrusted.
+  Untrusted drivers are skipped by default (`skip`), or withhold the verdict
+  (`require-off-path`). An empty driver is untrusted.
+- A BMC answering `on` is **not** treated as proof of life by default: a host has been
+  observed with its power controller reporting `on` while both the OS and LXD were
+  unreachable. `bmc.onState: unknown` (default) holds the verdict; `alive` restores the
+  old reading (the host is up, its OS/LXD is broken, so repairs are operator work).
 - Status classification: only `unreachable.httpStatuses` (default 500, 503) count as
   "unreachable"; a gateway 502/504 is unknown. Probe timeouts come from the policy.
 - Sample counts: `bmc.offSamples` consecutive `off` readings, and
@@ -23,7 +27,9 @@ Implemented in this slice:
 
 Also applied:
 - `lxd.enabled` removes the LXD gate (its probe is not run); `lxd.source` chooses the
-  live probe or the cached VM power state. A flag can still force the live probe.
+  cached VM power state (default: MAAS does not refresh it while the host is unreachable,
+  and the live probe runs MAAS's registration sync) or the live probe, which contacts the
+  host's LXD API. A flag can still force the live probe.
 - Guards: `enabled` removes a guard, `scope` compares only peers in the same pool, zone or
   anywhere, `minPeers` is how many peers must answer (`0` = not required), `maxPeers` caps
   the deterministic sample, and `cacheTTL` bounds the negative-only guard cache. A host
@@ -66,25 +72,27 @@ needs a safe default, an override, and a record of what it decided.
 | Gate | Knob | Default |
 |---|---|---|
 | Global | `enabled` | `true` (kill switch and dry run when false) |
-| LXD | `lxd.enabled` / `lxd.source` / `lxd.timeout` | `true` / `live` / `10s` |
+| LXD | `lxd.enabled` / `lxd.source` / `lxd.timeout` | `true` / `cached` / `10s` |
 | BMC | `bmc.enabled` | `true` |
 | | `bmc.trustedPowerTypes` | `[ipmi, redfish]` |
-| | `bmc.whenNotAvailable` | `require-off-path` (or `skip`) |
+| | `bmc.whenNotAvailable` | `skip` (or `require-off-path`) |
+| | `bmc.onState` | `unknown` (or `alive`) |
 | | `bmc.timeout` / `bmc.offSamples` | `30s` / `3` |
 | | `unreachable.httpStatuses` | `[500, 503]` (502/504 = unknown) |
 | Rack guard | `guards.rack.enabled` / `scope` / `minPeers` / `maxPeers` | `true` / `pool` / `1` / `3` |
 | BMC guard | `guards.bmc.enabled` / `scope` / `minPeers` | `true` / `pool` / `1` |
 | Cache | `guards.cacheTTL` | `60s` |
-| Grace | `grace.period` / `grace.minSamples` | `10m` / `3` |
+| Grace | `grace.period` / `grace.minSamples` | `10m` / `3` (floor `5m`) |
 | Interval | `checkInterval` | `30s` |
+| HMC | `unhealthyNoScheduleAfter` / `evacuationTimeout` | `5m` / `120m` |
 
 ### The node gate is not configurable
 
 CAPI's `NodeHealthy` condition behaves the same for every customer, so there is nothing
-to tune. The gate is always on. A missing condition means no MachineHealthCheck is
-reporting; the gate is then **skipped** — never read as death — and the evaluation record
-says `node: not-applicable`. `NodeConnectionDown` stays excluded in code: a partition is
-not a dead host.
+to tune. The gate is always on. The Machine controller owns the condition (MachineHealthCheck
+only mirrors it), so a missing condition is silence, not evidence: the verdict **holds
+pending** (`node: unknown`) until it exists. `NodeConnectionDown` stays excluded in code:
+a partition is not a dead host.
 
 ### No mode enum
 
@@ -111,6 +119,14 @@ Guards describe the environment, not the host:
 2. Sample peers (`maxPeers: 3`, deterministic) instead of scanning the fleet.
 3. Probe only hosts whose Machine is being deleted; cap concurrency with
    `probeConcurrency` (default 2).
+
+## Flags versus the ConfigMap
+
+The ConfigMap is the primary surface. `--hmc-dead-host-grace-period`,
+`--hmc-evacuation-timeout` and `--hmc-unhealthy-noschedule-after` are explicit
+overrides: they apply only when the operator actually passes them, so their defaults
+never mask the ConfigMap. `--hmc-dead-host-lxd-probe` and `--hmc-dead-host-bmc-probe`
+force those gates on; `--hmc-dead-host-verdict=false` forces the dry run.
 
 ## Rollout
 

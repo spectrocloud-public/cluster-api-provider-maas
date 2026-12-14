@@ -30,6 +30,7 @@ type verdictRow struct {
 	powerType  string
 	whenNA     string
 	bmc        bmcState
+	bmcOnState string
 	bmcUnknown bool
 	offSamples int
 	priorOff   bool
@@ -70,10 +71,10 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		}(),
 		func() verdictRow {
 			r := base
-			r.name = "node missing skips the gate"
+			r.name = "node missing holds the verdict"
 			r.node = "missing"
-			r.wantDead = true
-			r.wantOutcome = "publish"
+			r.wantPending = true
+			r.wantOutcome = "pending: node condition missing"
 			return r
 		}(),
 		func() verdictRow {
@@ -93,8 +94,17 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		}(),
 		func() verdictRow {
 			r := base
-			r.name = "bmc on withholds"
+			r.name = "bmc on holds by default"
 			r.bmc = bmcOn
+			r.wantPending = true
+			r.wantOutcome = "pending: BMC reports on (unknown)"
+			return r
+		}(),
+		func() verdictRow {
+			r := base
+			r.name = "bmc on trusted as alive clears"
+			r.bmc = bmcOn
+			r.bmcOnState = "alive"
 			r.wantOutcome = "clear: BMC reports on"
 			return r
 		}(),
@@ -272,6 +282,9 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		}
 		p.BMC.Enabled = row.bmcEnabled
 		p.BMC.WhenNotAvailable = row.whenNA
+		if row.bmcOnState != "" {
+			p.BMC.OnState = row.bmcOnState
+		}
 		p.BMC.OffSamples = row.offSamples
 		p.Guards.Rack.Enabled = row.rackOn
 		p.Guards.Rack.MinPeers = row.rackMin

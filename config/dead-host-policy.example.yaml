@@ -1,6 +1,8 @@
 # Example: capmaas-dead-host-policy (ConfigMap in the controller namespace).
 # Every field is optional; omitted or invalid fields fall back to the built-in
-# default and raise one warning event. Flags override values set here.
+# default and raise a warning in the controller log. The matching flags are
+# explicit per-process overrides; a flag that was not passed never masks a value
+# set here.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,13 +13,14 @@ data:
 
     lxd:
       enabled: true
-      source: live          # live | cached
+      source: cached        # cached (default) | live (contacts the host's LXD API)
       timeout: 10s
 
     bmc:
       enabled: true
       trustedPowerTypes: [ipmi, redfish]
-      whenNotAvailable: require-off-path   # require-off-path | skip
+      whenNotAvailable: skip   # skip (default) | require-off-path
+      onState: unknown         # unknown (default) | alive: does "on" prove life?
       timeout: 30s
       offSamples: 3
 
@@ -30,7 +33,11 @@ data:
       cacheTTL: 60s
 
     grace:
-      period: 10m
+      period: 10m            # floor 5m; shorter values are clamped
       minSamples: 3
 
     checkInterval: 30s
+
+    # HMC lifecycle (previously flags only)
+    unhealthyNoScheduleAfter: 5m
+    evacuationTimeout: 120m

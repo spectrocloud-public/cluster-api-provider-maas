@@ -30,6 +30,7 @@ type DeadHostBMCPolicy struct {
 	Enabled           bool
 	TrustedPowerTypes []string
 	WhenNotAvailable  string // "require-off-path" or "skip"
+	OnState           string // "unknown" (default) or "alive": what a power controller answering "on" proves
 	Timeout           time.Duration
 	OffSamples        int
 }
@@ -56,6 +57,10 @@ type DeadHostGracePolicy struct {
 	MinSamples int
 }
 
+// minDeadHostGracePeriod is the shortest grace period the policy accepts, so a
+// configuration mistake cannot make the verdict fire on a signal flap.
+const minDeadHostGracePeriod = 5 * time.Minute
+
 // DeadHostPolicy is the complete configuration for the dead-host verdict.
 type DeadHostPolicy struct {
 	Enabled       bool
@@ -65,17 +70,22 @@ type DeadHostPolicy struct {
 	Guards        DeadHostGuardsPolicy
 	Grace         DeadHostGracePolicy
 	CheckInterval time.Duration
+
+	// HMC knobs that used to exist only as flags.
+	UnhealthyNoScheduleAfter time.Duration
+	EvacuationTimeout        time.Duration
 }
 
 // DefaultDeadHostPolicy returns conservative defaults for an unknown MAAS.
 func DefaultDeadHostPolicy() DeadHostPolicy {
 	return DeadHostPolicy{
 		Enabled: true,
-		LXD:     DeadHostLXDPolicy{Enabled: true, Source: "live", Timeout: 10 * time.Second},
+		LXD:     DeadHostLXDPolicy{Enabled: true, Source: "cached", Timeout: 10 * time.Second},
 		BMC: DeadHostBMCPolicy{
 			Enabled:           true,
 			TrustedPowerTypes: []string{"ipmi", "redfish"},
-			WhenNotAvailable:  "require-off-path",
+			WhenNotAvailable:  "skip",
+			OnState:           "unknown",
 			Timeout:           30 * time.Second,
 			OffSamples:        3,
 		},
@@ -85,8 +95,10 @@ func DefaultDeadHostPolicy() DeadHostPolicy {
 			BMC:      DeadHostGuardPolicy{Enabled: true, Scope: "pool", MinPeers: 1, MaxPeers: 3},
 			CacheTTL: time.Minute,
 		},
-		Grace:         DeadHostGracePolicy{Period: 10 * time.Minute, MinSamples: 3},
-		CheckInterval: 30 * time.Second,
+		Grace:                    DeadHostGracePolicy{Period: 10 * time.Minute, MinSamples: 3},
+		CheckInterval:            30 * time.Second,
+		UnhealthyNoScheduleAfter: 5 * time.Minute,
+		EvacuationTimeout:        120 * time.Minute,
 	}
 }
 
@@ -210,6 +222,7 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	getBool("bmc.enabled", &p.BMC.Enabled)
 	getStrings("bmc.trustedPowerTypes", &p.BMC.TrustedPowerTypes)
 	getString("bmc.whenNotAvailable", &p.BMC.WhenNotAvailable)
+	getString("bmc.onState", &p.BMC.OnState)
 	getDuration("bmc.timeout", &p.BMC.Timeout)
 	getInt("bmc.offSamples", &p.BMC.OffSamples)
 	getInts("unreachable.httpStatuses", &p.Unreachable.HTTPStatuses)
@@ -225,6 +238,8 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	getDuration("grace.period", &p.Grace.Period)
 	getInt("grace.minSamples", &p.Grace.MinSamples)
 	getDuration("checkInterval", &p.CheckInterval)
+	getDuration("unhealthyNoScheduleAfter", &p.UnhealthyNoScheduleAfter)
+	getDuration("evacuationTimeout", &p.EvacuationTimeout)
 
 	warns = append(warns, validateDeadHostPolicy(&p, DefaultDeadHostPolicy())...)
 	return p, warns
@@ -240,6 +255,10 @@ func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 		w = append(w, fmt.Sprintf("bmc.whenNotAvailable: %q is not one of [require-off-path skip]", p.BMC.WhenNotAvailable))
 		p.BMC.WhenNotAvailable = def.BMC.WhenNotAvailable
 	}
+	if p.BMC.OnState != "unknown" && p.BMC.OnState != "alive" {
+		w = append(w, fmt.Sprintf("bmc.onState: %q is not one of [unknown alive]", p.BMC.OnState))
+		p.BMC.OnState = def.BMC.OnState
+	}
 	if p.BMC.OffSamples < 1 {
 		w = append(w, "bmc.offSamples: must be >= 1")
 		p.BMC.OffSamples = def.BMC.OffSamples
@@ -247,6 +266,20 @@ func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	if p.Grace.MinSamples < 1 {
 		w = append(w, "grace.minSamples: must be >= 1")
 		p.Grace.MinSamples = def.Grace.MinSamples
+	}
+	// A floor rather than a reset: the period may be tuned, but not below the point
+	// where one signal flap could publish a verdict.
+	if p.Grace.Period < minDeadHostGracePeriod {
+		w = append(w, fmt.Sprintf("grace.period: clamped to the %s floor", minDeadHostGracePeriod))
+		p.Grace.Period = minDeadHostGracePeriod
+	}
+	if p.UnhealthyNoScheduleAfter <= 0 {
+		w = append(w, "unhealthyNoScheduleAfter: must be > 0")
+		p.UnhealthyNoScheduleAfter = def.UnhealthyNoScheduleAfter
+	}
+	if p.EvacuationTimeout <= 0 {
+		w = append(w, "evacuationTimeout: must be > 0")
+		p.EvacuationTimeout = def.EvacuationTimeout
 	}
 	for name, g := range map[string]*DeadHostGuardPolicy{"guards.rack": &p.Guards.Rack, "guards.bmc": &p.Guards.BMC} {
 		if g.Scope != "any" && g.Scope != "zone" && g.Scope != "pool" {

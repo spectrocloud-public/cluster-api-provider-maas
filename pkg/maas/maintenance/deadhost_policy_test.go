@@ -17,11 +17,19 @@ func TestDefaultDeadHostPolicy(t *testing.T) {
 	if !p.Enabled || !p.LXD.Enabled || !p.BMC.Enabled {
 		t.Fatalf("gates should be enabled by default: %+v", p)
 	}
-	if p.BMC.WhenNotAvailable != "require-off-path" || p.BMC.OffSamples != 3 {
-		t.Fatalf("unsafe BMC defaults: %+v", p.BMC)
+	// A host whose power controller says "on" can still be dead, and an appliance
+	// without a BMC in the trusted set should not be withheld by default.
+	if p.BMC.WhenNotAvailable != "skip" || p.BMC.OnState != "unknown" || p.BMC.OffSamples != 3 {
+		t.Fatalf("unexpected BMC defaults: %+v", p.BMC)
+	}
+	if p.LXD.Source != "cached" {
+		t.Fatalf("the live probe is opt-in, got source %q", p.LXD.Source)
 	}
 	if p.Grace.Period != 10*time.Minute || p.Grace.MinSamples != 3 {
 		t.Fatalf("unexpected grace defaults: %+v", p.Grace)
+	}
+	if p.UnhealthyNoScheduleAfter != 5*time.Minute || p.EvacuationTimeout != 2*time.Hour {
+		t.Fatalf("unexpected HMC defaults: %+v", p)
 	}
 	if p.Guards.Rack.Scope != "pool" || p.Guards.Rack.MinPeers != 1 || p.Guards.Rack.MaxPeers != 3 {
 		t.Fatalf("unexpected rack guard defaults: %+v", p.Guards.Rack)
@@ -128,6 +136,21 @@ func TestParseDeadHostPolicyEmpty(t *testing.T) {
 	}
 }
 
+func TestParseDeadHostPolicyGraceFloor(t *testing.T) {
+	p, warns := ParseDeadHostPolicy([]byte("grace:\n  period: 1m\n"))
+	if p.Grace.Period != minDeadHostGracePeriod {
+		t.Fatalf("grace period = %s, want the %s floor", p.Grace.Period, minDeadHostGracePeriod)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "floor") {
+		t.Fatalf("expected a floor warning, got %v", warns)
+	}
+
+	p, warns = ParseDeadHostPolicy([]byte("grace:\n  period: 45m\n"))
+	if p.Grace.Period != 45*time.Minute || len(warns) != 0 {
+		t.Fatalf("a period above the floor must be kept: %s %v", p.Grace.Period, warns)
+	}
+}
+
 func TestLoadDeadHostPolicy(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
@@ -135,11 +158,13 @@ func TestLoadDeadHostPolicy(t *testing.T) {
 	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: DeadHostPolicyConfigMap, Namespace: "ns"},
-		Data:       map[string]string{DeadHostPolicyDataKey: "enabled: false\ngrace:\n  period: 3m\n"},
+		Data: map[string]string{DeadHostPolicyDataKey: "enabled: false\ngrace:\n  period: 8m\n" +
+			"unhealthyNoScheduleAfter: 2m\nevacuationTimeout: 45m\nbmc:\n  enabled: false\n"},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
 	p, warns := LoadDeadHostPolicy(context.Background(), c, "ns")
-	if len(warns) != 0 || p.Enabled || p.Grace.Period != 3*time.Minute {
+	if len(warns) != 0 || p.Enabled || p.Grace.Period != 8*time.Minute ||
+		p.UnhealthyNoScheduleAfter != 2*time.Minute || p.EvacuationTimeout != 45*time.Minute || p.BMC.Enabled {
 		t.Fatalf("configmap not applied: %+v %v", p, warns)
 	}
 
