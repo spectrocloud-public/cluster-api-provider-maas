@@ -14,116 +14,153 @@ import (
 
 func TestDefaultDeadHostPolicy(t *testing.T) {
 	p := DefaultDeadHostPolicy()
-	if !p.Enabled || !p.LXD.Enabled || !p.BMC.Enabled {
-		t.Fatalf("gates should be enabled by default: %+v", p)
+	if p.DryRun {
+		t.Fatal("the default must publish; dry run is opt-in")
 	}
-	// A host whose power controller says "on" can still be dead, and an appliance
-	// without a BMC in the trusted set should not be withheld by default.
-	if p.BMC.WhenNotAvailable != "skip" || p.BMC.OnState != "unknown" || p.BMC.OffSamples != 3 {
-		t.Fatalf("unexpected BMC defaults: %+v", p.BMC)
+	if !p.Checks.LXD || !p.Checks.BMC || !p.Checks.PeerLXD || !p.Checks.PeerBMC {
+		t.Fatalf("all checks must default on: %+v", p.Checks)
 	}
-	if p.LXD.Source != "cached" {
-		t.Fatalf("the live probe is opt-in, got source %q", p.LXD.Source)
+	if p.GracePeriod != 10*time.Minute {
+		t.Fatalf("gracePeriod = %s, want 10m", p.GracePeriod)
 	}
-	if p.Grace.Period != 10*time.Minute || p.Grace.MinSamples != 3 {
-		t.Fatalf("unexpected grace defaults: %+v", p.Grace)
+	if p.LXDSource != "cached" || p.TrustBmcPowerOn {
+		t.Fatalf("unexpected probe defaults: source=%q trustOn=%v", p.LXDSource, p.TrustBmcPowerOn)
 	}
-	if p.UnhealthyNoScheduleAfter != 5*time.Minute || p.EvacuationTimeout != 2*time.Hour {
-		t.Fatalf("unexpected HMC defaults: %+v", p)
+	if len(p.TrustedPowerTypes) != 2 || p.TrustedPowerTypes[0] != "ipmi" || p.TrustedPowerTypes[1] != "redfish" {
+		t.Fatalf("unexpected power types: %v", p.TrustedPowerTypes)
 	}
-	if p.Guards.Rack.Scope != "pool" || p.Guards.Rack.MinPeers != 1 || p.Guards.Rack.MaxPeers != 3 {
-		t.Fatalf("unexpected rack guard defaults: %+v", p.Guards.Rack)
+	if p.ComparePeersIn != "pool" {
+		t.Fatalf("comparePeersIn = %q, want pool", p.ComparePeersIn)
 	}
 }
 
 func TestParseDeadHostPolicyOverrides(t *testing.T) {
 	raw := []byte(`
-enabled: false
-lxd:
-  source: cached
-  timeout: 5s
-bmc:
-  trustedPowerTypes: [ipmi]
-  whenNotAvailable: skip
-  timeout: 45s
-  offSamples: 2
-unreachable:
-  httpStatuses: [503]
-guards:
-  rack: {scope: zone, minPeers: 0, maxPeers: 4}
-  cacheTTL: 2m
-grace:
-  period: 5m
-  minSamples: 2
-checkInterval: 45s
+dryRun: true
+gracePeriod: 15m
+checks:
+  lxd: false
+  bmc: true
+  peerLxd: false
+  peerBmc: true
+lxdSource: live
+trustBmcPowerOn: true
+trustedPowerTypes: [ipmi, webhook]
+comparePeersIn: zone
 `)
 	p, warns := ParseDeadHostPolicy(raw)
 	if len(warns) != 0 {
 		t.Fatalf("unexpected warnings: %v", warns)
 	}
-	if p.Enabled {
-		t.Fatal("enabled should be false")
+	if !p.DryRun || p.GracePeriod != 15*time.Minute {
+		t.Fatalf("top-level defaults not applied: %+v", p)
 	}
-	if p.LXD.Source != "cached" || p.LXD.Timeout != 5*time.Second {
-		t.Fatalf("lxd not applied: %+v", p.LXD)
+	if p.Checks.LXD || !p.Checks.BMC || p.Checks.PeerLXD || !p.Checks.PeerBMC {
+		t.Fatalf("checks not applied: %+v", p.Checks)
 	}
-	if p.BMC.WhenNotAvailable != "skip" || p.BMC.OffSamples != 2 || p.BMC.Timeout != 45*time.Second {
-		t.Fatalf("bmc not applied: %+v", p.BMC)
+	if p.LXDSource != "live" || !p.TrustBmcPowerOn || p.ComparePeersIn != "zone" {
+		t.Fatalf("probe settings not applied: %+v", p)
 	}
-	if len(p.Unreachable.HTTPStatuses) != 1 || p.Unreachable.HTTPStatuses[0] != 503 {
-		t.Fatalf("statuses not applied: %v", p.Unreachable.HTTPStatuses)
-	}
-	if p.Guards.Rack.Scope != "zone" || p.Guards.Rack.MinPeers != 0 || p.Guards.Rack.MaxPeers != 4 || p.Guards.CacheTTL != 2*time.Minute {
-		t.Fatalf("guards not applied: %+v", p.Guards)
-	}
-	if p.Grace.Period != 5*time.Minute || p.Grace.MinSamples != 2 || p.CheckInterval != 45*time.Second {
-		t.Fatalf("grace/interval not applied: %+v", p)
+	if len(p.TrustedPowerTypes) != 2 || p.TrustedPowerTypes[1] != "webhook" {
+		t.Fatalf("power types not applied: %v", p.TrustedPowerTypes)
 	}
 }
 
-func TestParseDeadHostPolicyInvalidFieldsFallBack(t *testing.T) {
-	raw := []byte(`
-lxd:
-  source: bogus
-  timeout: not-a-duration
-bmc:
-  offSamples: 0
-  whenNotAvailable: whatever
-grace:
-  minSamples: -1
-unreachable:
-  httpStatuses: [42]
-guards:
-  rack: {scope: nowhere, minPeers: 5, maxPeers: 2}
-`)
-	p, warns := ParseDeadHostPolicy(raw)
-	def := DefaultDeadHostPolicy()
-	if len(warns) < 8 {
-		t.Fatalf("expected a warning per invalid field, got %d: %v", len(warns), warns)
+func TestParseDeadHostPolicyPartial(t *testing.T) {
+	p, warns := ParseDeadHostPolicy([]byte("checks:\n  bmc: false\n"))
+	if len(warns) != 0 {
+		t.Fatalf("unexpected warnings: %v", warns)
 	}
-	if p.LXD.Source != def.LXD.Source || p.LXD.Timeout != def.LXD.Timeout {
-		t.Fatalf("lxd should fall back: %+v", p.LXD)
+	if p.Checks.BMC || !p.Checks.LXD || !p.Checks.PeerLXD || !p.Checks.PeerBMC {
+		t.Fatalf("partial document must keep the other checks on: %+v", p.Checks)
 	}
-	if p.BMC.OffSamples != def.BMC.OffSamples || p.BMC.WhenNotAvailable != def.BMC.WhenNotAvailable {
-		t.Fatalf("bmc should fall back: %+v", p.BMC)
+	if p.GracePeriod != 10*time.Minute || p.LXDSource != "cached" {
+		t.Fatalf("partial document must keep defaults: %+v", p)
 	}
-	if p.Grace.MinSamples != def.Grace.MinSamples {
-		t.Fatalf("grace should fall back: %+v", p.Grace)
+}
+
+func TestParseDeadHostPolicyValidation(t *testing.T) {
+	tests := []struct {
+		name  string
+		raw   string
+		want  string
+		check func(t *testing.T, p DeadHostPolicy)
+	}{
+		{
+			name: "grace floor",
+			raw:  "gracePeriod: 1m\n",
+			want: "clamped",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if p.GracePeriod != DeadHostGraceFloor {
+					t.Fatalf("grace = %s, want %s", p.GracePeriod, DeadHostGraceFloor)
+				}
+			},
+		},
+		{
+			name: "invalid lxd source",
+			raw:  "lxdSource: probe\n",
+			want: "lxdSource",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if p.LXDSource != "cached" {
+					t.Fatalf("source = %q, want cached", p.LXDSource)
+				}
+			},
+		},
+		{
+			name: "invalid peer scope",
+			raw:  "comparePeersIn: rack\n",
+			want: "comparePeersIn",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if p.ComparePeersIn != "pool" {
+					t.Fatalf("scope = %q, want pool", p.ComparePeersIn)
+				}
+			},
+		},
+		{
+			name: "unknown field",
+			raw:  "gates:\n  bmc: false\n",
+			want: "unknown field",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if !p.Checks.BMC {
+					t.Fatal("unknown fields must not change defaults")
+				}
+			},
+		},
+		{
+			name: "wrong type",
+			raw:  "checks:\n  bmc: nope\n",
+			want: "expected boolean",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if !p.Checks.BMC {
+					t.Fatal("invalid values must keep the default")
+				}
+			},
+		},
 	}
-	if len(p.Unreachable.HTTPStatuses) != len(def.Unreachable.HTTPStatuses) || p.Unreachable.HTTPStatuses[0] != def.Unreachable.HTTPStatuses[0] {
-		t.Fatalf("statuses should fall back: %v", p.Unreachable.HTTPStatuses)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, warns := ParseDeadHostPolicy([]byte(tt.raw))
+			if len(warns) == 0 || !strings.Contains(strings.Join(warns, "; "), tt.want) {
+				t.Fatalf("warnings %v do not contain %q", warns, tt.want)
+			}
+			tt.check(t, p)
+		})
 	}
-	if p.Guards.Rack.Scope != def.Guards.Rack.Scope || p.Guards.Rack.MinPeers != def.Guards.Rack.MinPeers {
-		t.Fatalf("rack guard should fall back: %+v", p.Guards.Rack)
+}
+
+func TestParseDeadHostPolicyGraceAboveFloor(t *testing.T) {
+	p, warns := ParseDeadHostPolicy([]byte("gracePeriod: 45m\n"))
+	if p.GracePeriod != 45*time.Minute || len(warns) != 0 {
+		t.Fatalf("a period above the floor must be kept: %s %v", p.GracePeriod, warns)
 	}
 }
 
 func TestParseDeadHostPolicyMalformed(t *testing.T) {
-	p, warns := ParseDeadHostPolicy([]byte("enabled: [unterminated"))
+	p, warns := ParseDeadHostPolicy([]byte("checks: [unterminated"))
 	if len(warns) != 1 || !strings.Contains(warns[0], "policy") {
 		t.Fatalf("expected one parse warning, got %v", warns)
 	}
-	if !p.Enabled {
+	if !p.Checks.LXD || p.DryRun {
 		t.Fatal("malformed input must leave the defaults")
 	}
 }
@@ -131,23 +168,8 @@ func TestParseDeadHostPolicyMalformed(t *testing.T) {
 func TestParseDeadHostPolicyEmpty(t *testing.T) {
 	p, warns := ParseDeadHostPolicy([]byte(""))
 	def := DefaultDeadHostPolicy()
-	if len(warns) != 0 || p.Enabled != def.Enabled || p.Grace.Period != def.Grace.Period || p.BMC.OffSamples != def.BMC.OffSamples {
+	if len(warns) != 0 || p.DryRun != def.DryRun || p.GracePeriod != def.GracePeriod || p.Checks != def.Checks {
 		t.Fatalf("empty document must equal defaults: %+v %v", p, warns)
-	}
-}
-
-func TestParseDeadHostPolicyGraceFloor(t *testing.T) {
-	p, warns := ParseDeadHostPolicy([]byte("grace:\n  period: 1m\n"))
-	if p.Grace.Period != minDeadHostGracePeriod {
-		t.Fatalf("grace period = %s, want the %s floor", p.Grace.Period, minDeadHostGracePeriod)
-	}
-	if len(warns) != 1 || !strings.Contains(warns[0], "floor") {
-		t.Fatalf("expected a floor warning, got %v", warns)
-	}
-
-	p, warns = ParseDeadHostPolicy([]byte("grace:\n  period: 45m\n"))
-	if p.Grace.Period != 45*time.Minute || len(warns) != 0 {
-		t.Fatalf("a period above the floor must be kept: %s %v", p.Grace.Period, warns)
 	}
 }
 
@@ -158,20 +180,18 @@ func TestLoadDeadHostPolicy(t *testing.T) {
 	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: DeadHostPolicyConfigMap, Namespace: "ns"},
-		Data: map[string]string{DeadHostPolicyDataKey: "enabled: false\ngrace:\n  period: 8m\n" +
-			"unhealthyNoScheduleAfter: 2m\nevacuationTimeout: 45m\nbmc:\n  enabled: false\n"},
+		Data:       map[string]string{DeadHostPolicyDataKey: "dryRun: true\ngracePeriod: 8m\nchecks:\n  bmc: false\n"},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
 	p, warns := LoadDeadHostPolicy(context.Background(), c, "ns")
-	if len(warns) != 0 || p.Enabled || p.Grace.Period != 8*time.Minute ||
-		p.UnhealthyNoScheduleAfter != 2*time.Minute || p.EvacuationTimeout != 45*time.Minute || p.BMC.Enabled {
+	if len(warns) != 0 || !p.DryRun || p.GracePeriod != 8*time.Minute || p.Checks.BMC {
 		t.Fatalf("configmap not applied: %+v %v", p, warns)
 	}
 
 	empty := fake.NewClientBuilder().WithScheme(scheme).Build()
 	p2, warns2 := LoadDeadHostPolicy(context.Background(), empty, "ns")
 	def2 := DefaultDeadHostPolicy()
-	if len(warns2) != 0 || p2.Enabled != def2.Enabled || p2.Grace.Period != def2.Grace.Period || p2.BMC.OffSamples != def2.BMC.OffSamples {
+	if len(warns2) != 0 || p2.DryRun != def2.DryRun || p2.Checks != def2.Checks {
 		t.Fatalf("missing configmap must mean defaults: %+v %v", p2, warns2)
 	}
 }

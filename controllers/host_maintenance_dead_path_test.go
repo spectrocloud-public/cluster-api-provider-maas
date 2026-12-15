@@ -105,18 +105,18 @@ func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv mainte
 		Log:                 logr.Discard(),
 		DeadHostGracePeriod: time.Minute,
 		EvacuationTimeout:   time.Hour,
+		DeadHostMinSamples:  1,
+		DeadHostOffSamples:  1,
 		newTagService:       func(string) (maintenance.TagService, error) { return tags, nil },
 	}
 	// Single-shot policy by default so existing tests need one evaluation. The
 	// sampling defaults are covered by their own tests.
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
-		p.Grace.MinSamples = 1
-		p.BMC.OffSamples = 1
 		// Tests without an explicit probe seam use the cached LXD signal and skip
 		// the BMC gate; tests that exercise them opt in with a seam or a flag.
-		p.LXD.Source = "cached"
-		p.BMC.Enabled = false
+		p.LXDSource = "cached"
+		p.Checks.BMC = false
 		return p, nil
 	}
 	return r, &HostMaintenanceService{client: c, namespace: "ns", tagService: tags, inventoryService: inv}
@@ -436,7 +436,7 @@ func bmcVerdictFixture(t *testing.T) (*HMCMaintenanceReconciler, *HostMaintenanc
 	}}
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Source = "live" })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDSource = "live" })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
 	return r, svc, mm, tags
 }
@@ -473,8 +473,8 @@ func TestEvaluateDeadHostBMCOnHoldsVerdict(t *testing.T) {
 func TestEvaluateDeadHostBMCOnAliveClears(t *testing.T) {
 	r, svc, mm, tags := bmcVerdictFixture(t)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.OnState = "alive"
+		p.LXDSource = "live"
+		p.TrustBmcPowerOn = true
 	})
 	r.bmcProbe = func(_ context.Context, _, sys string) (bmcState, error) { return bmcOn, nil }
 
@@ -603,7 +603,7 @@ func TestEvaluateDeadHostBMCGuardErrorPends(t *testing.T) {
 // clears the verdict before the BMC is even asked.
 func TestEvaluateDeadHostBMCModeUsesLiveLXDProbe(t *testing.T) {
 	r, svc, mm, _ := bmcVerdictFixture(t)
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Source = "live" })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDSource = "live" })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return true, nil }
 	bmcCalls := 0
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcUnreachable, nil }
@@ -637,7 +637,7 @@ func TestEvaluateDeadHostDisabledIsDryRun(t *testing.T) {
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	probes := 0
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Source = "live" })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDSource = "live" })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { probes++; return bmcOff, nil }
 	r.DeadHostVerdictDisabled = true
@@ -683,8 +683,8 @@ func TestEvaluateDeadHostPolicyDisabledIsDryRun(t *testing.T) {
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
-		p.Enabled = false
-		p.LXD.Source = "live"
+		p.DryRun = true
+		p.LXDSource = "live"
 		return p, nil
 	}
 
@@ -702,8 +702,6 @@ func TestEvaluateDeadHostPolicyDisabledIsDryRun(t *testing.T) {
 func deadHostPolicyWith(mutate func(*maintenance.DeadHostPolicy)) func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 	return func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
-		p.Grace.MinSamples = 1
-		p.BMC.OffSamples = 1
 		mutate(&p)
 		return p, nil
 	}
@@ -722,7 +720,7 @@ func verdictFixtureWith(t *testing.T, inv *fakeInventory) (*HMCMaintenanceReconc
 	tags := &deadPathTags{}
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Source = "live" })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDSource = "live" })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
 	return r, svc, mm, tags
@@ -735,41 +733,13 @@ func trustedInventory() *fakeInventory {
 	}}
 }
 
-// An untrusted power driver cannot prove death: require-off-path withholds.
-func TestEvaluateDeadHostUntrustedPowerTypeWithholds(t *testing.T) {
-	inv := trustedInventory()
-	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "manual"}}
-	r, svc, mm, tags := verdictFixtureWith(t, inv)
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.WhenNotAvailable = "require-off-path"
-	})
-	bmcCalls := 0
-	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcOff, nil }
-
-	dead, pending, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
-	if err != nil || dead || pending || opID != "" {
-		t.Fatalf("untrusted driver must withhold: dead=%v pending=%v opID=%q err=%v", dead, pending, opID, err)
-	}
-	if bmcCalls != 0 {
-		t.Fatalf("the BMC probe must not run for an untrusted driver, calls=%d", bmcCalls)
-	}
-	if len(tags.added) != 0 {
-		t.Fatalf("nothing may be published: %v", tags.added)
-	}
-	if got := mm.Annotations[DeadHostEvaluationAnnotation]; !strings.Contains(got, "not-applicable") {
-		t.Fatalf("evaluation record must show the gate was not applicable: %s", got)
-	}
-}
-
 // skip decides without a BMC when the customer opts in.
 func TestEvaluateDeadHostUntrustedPowerTypeSkipPublishes(t *testing.T) {
 	inv := trustedInventory()
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "webhook"}}
 	r, svc, mm, tags := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.WhenNotAvailable = "skip"
+		p.LXDSource = "live"
 	})
 	bmcCalls := 0
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcOff, nil }
@@ -786,12 +756,12 @@ func TestEvaluateDeadHostUntrustedPowerTypeSkipPublishes(t *testing.T) {
 	}
 }
 
-// A single "off" is not enough: bmc.offSamples requires consecutive readings.
+// A single "off" is not enough: consecutive readings are required.
 func TestEvaluateDeadHostOffSamples(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.OffSamples = 2
+		p.LXDSource = "live"
 	})
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
@@ -808,12 +778,12 @@ func TestEvaluateDeadHostOffSamples(t *testing.T) {
 	}
 }
 
-// grace.minSamples requires agreeing evaluations, not just elapsed time.
+// The sample count requires agreeing evaluations, not just elapsed time.
 func TestEvaluateDeadHostGraceMinSamples(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.DeadHostMinSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.Grace.MinSamples = 2
+		p.LXDSource = "live"
 	})
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
@@ -829,19 +799,19 @@ func TestEvaluateDeadHostGraceMinSamples(t *testing.T) {
 // A "on" reading resets the off-sample counter.
 func TestEvaluateDeadHostOffSamplesResetOnOn(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.OffSamples = 2
+		p.LXDSource = "live"
 	})
 
 	if _, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !pending {
 		t.Fatalf("first off sample must pend")
 	}
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
+	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.BMC.OffSamples = 2
-		p.BMC.OnState = "alive"
+		p.LXDSource = "live"
+		p.TrustBmcPowerOn = true
 	})
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
 	if err != nil || dead || pending {
@@ -874,7 +844,7 @@ func strPtr(s string) *string { return &s }
 // lxd.enabled=false removes the gate; its probe must not run.
 func TestEvaluateDeadHostLXDDisabled(t *testing.T) {
 	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Enabled = false })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.Checks.LXD = false })
 	lxdCalls := 0
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { lxdCalls++; return true, nil }
 
@@ -901,8 +871,8 @@ func TestEvaluateDeadHostLXDCachedSource(t *testing.T) {
 	}}
 	r, svc, mm, _ := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "cached"
-		p.BMC.Enabled = false
+		p.LXDSource = "cached"
+		p.Checks.BMC = false
 	})
 	lxdCalls := 0
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { lxdCalls++; return false, nil }
@@ -921,8 +891,8 @@ func TestEvaluateDeadHostRackGuardDisabled(t *testing.T) {
 	inv := &fakeInventory{vms: map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "on"}}}}
 	r, svc, mm, tags := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.Guards.Rack.Enabled = false
+		p.LXDSource = "live"
+		p.Checks.PeerLXD = false
 	})
 
 	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
@@ -938,8 +908,8 @@ func TestEvaluateDeadHostRackGuardDisabled(t *testing.T) {
 func TestEvaluateDeadHostBMCGuardDisabled(t *testing.T) {
 	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXD.Source = "live"
-		p.Guards.BMC.Enabled = false
+		p.LXDSource = "live"
+		p.Checks.PeerBMC = false
 	})
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcUnreachable, nil }
 
@@ -958,7 +928,7 @@ func TestEvaluateDeadHostRackGuardScopePool(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, inv)
 	mm.Spec.ResourcePool = strPtr("pool-a")
 	// The fixture's "other" host has no pool: with scope=pool it is excluded.
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.Guards.Rack.Scope = "pool" })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.ComparePeersIn = "pool" })
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
 	if err != nil || dead || pending {
@@ -967,15 +937,16 @@ func TestEvaluateDeadHostRackGuardScopePool(t *testing.T) {
 
 }
 
-// minPeers requires more than one answering peer.
-func TestEvaluateDeadHostGuardMinPeers(t *testing.T) {
-	inv := trustedInventory()
+// A guard needs at least one answering peer.
+func TestEvaluateDeadHostGuardRequiresPeer(t *testing.T) {
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host": {{SystemID: "vm1", PowerState: "on"}},
+	}}
 	r, svc, mm, _ := verdictFixtureWith(t, inv)
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.Guards.Rack.MinPeers = 2 })
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
 	if err != nil || dead || pending {
-		t.Fatalf("one peer cannot satisfy minPeers=2: dead=%v pending=%v err=%v", dead, pending, err)
+		t.Fatalf("no answering peer must fail the guard: dead=%v pending=%v err=%v", dead, pending, err)
 	}
 }
 
@@ -1002,18 +973,11 @@ func TestEvaluateDeadHostPerHostOptOut(t *testing.T) {
 	}
 }
 
-// The policy's checkInterval drives the evaluator's requeue interval.
-func TestDeadHostCheckIntervalFromPolicy(t *testing.T) {
+// The evaluation cadence is fixed, not customer policy.
+func TestDeadHostCheckInterval(t *testing.T) {
 	r := &HMCMaintenanceReconciler{Log: logr.Discard()}
-	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
-		p := maintenance.DefaultDeadHostPolicy()
-		p.CheckInterval = 5 * time.Second
-		return p, nil
-	}
-	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns"}}
-	r.deadHostPolicyFor(context.Background(), "ns", mm, logr.Discard())
-	if got := r.checkInterval(); got != 5*time.Second {
-		t.Fatalf("checkInterval = %v, want 5s", got)
+	if got := r.checkInterval(); got != maintenance.DeadHostCheckInterval {
+		t.Fatalf("checkInterval = %v, want %v", got, maintenance.DeadHostCheckInterval)
 	}
 }
 

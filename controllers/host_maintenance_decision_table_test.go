@@ -28,7 +28,6 @@ type verdictRow struct {
 	lxdCached  string
 	bmcEnabled bool
 	powerType  string
-	whenNA     string
 	bmc        bmcState
 	bmcOnState string
 	bmcUnknown bool
@@ -50,7 +49,7 @@ type verdictRow struct {
 func TestDeadHostDecisionTable(t *testing.T) {
 	base := verdictRow{
 		node: "dead", lxdEnabled: true, lxdProbe: false, lxdCached: "on",
-		bmcEnabled: true, powerType: "ipmi", whenNA: "require-off-path",
+		bmcEnabled: true, powerType: "ipmi",
 		bmc: bmcOff, offSamples: 1, rackOn: true, rackPeers: 1, rackMin: 1,
 		bmcGuardOn: true, bmcPeers: 1, enabled: true, minSamples: 1,
 	}
@@ -143,16 +142,8 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		}(),
 		func() verdictRow {
 			r := base
-			r.name = "untrusted power type withholds"
-			r.powerType = "manual"
-			r.wantOutcome = "clear: BMC not available"
-			return r
-		}(),
-		func() verdictRow {
-			r := base
 			r.name = "untrusted power type skipped"
 			r.powerType = "manual"
-			r.whenNA = "skip"
 			r.wantDead = true
 			r.wantOutcome = "publish"
 			return r
@@ -196,14 +187,6 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.rackPeers = 0
 			r.wantDead = true
 			r.wantOutcome = "publish"
-			return r
-		}(),
-		func() verdictRow {
-			r := base
-			r.name = "rack minPeers unmet clears"
-			r.rackPeers = 1
-			r.rackMin = 2
-			r.wantOutcome = "clear: rack guard not met"
 			return r
 		}(),
 		func() verdictRow {
@@ -273,25 +256,21 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 	}
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
-		p.Enabled = row.enabled
-		p.LXD.Enabled = row.lxdEnabled
+		p.DryRun = !row.enabled
+		p.Checks.LXD = row.lxdEnabled
 		if row.lxdEnabled {
-			p.LXD.Source = "live"
+			p.LXDSource = "live"
 		} else {
-			p.LXD.Source = "cached"
+			p.LXDSource = "cached"
 		}
-		p.BMC.Enabled = row.bmcEnabled
-		p.BMC.WhenNotAvailable = row.whenNA
-		if row.bmcOnState != "" {
-			p.BMC.OnState = row.bmcOnState
-		}
-		p.BMC.OffSamples = row.offSamples
-		p.Guards.Rack.Enabled = row.rackOn
-		p.Guards.Rack.MinPeers = row.rackMin
-		p.Guards.BMC.Enabled = row.bmcGuardOn
-		p.Grace.MinSamples = row.minSamples
+		p.Checks.BMC = row.bmcEnabled
+		p.TrustBmcPowerOn = row.bmcOnState == "alive"
+		p.Checks.PeerLXD = row.rackOn
+		p.Checks.PeerBMC = row.bmcGuardOn
 		return p, nil
 	}
+	r.DeadHostOffSamples = row.offSamples
+	r.DeadHostMinSamples = row.minSamples
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: row.powerType}}
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return row.lxdProbe, nil }
 	r.bmcProbe = func(_ context.Context, _, sid string) (bmcState, error) {

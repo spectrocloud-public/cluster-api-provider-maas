@@ -3,6 +3,7 @@ package maintenance
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,85 +21,57 @@ const (
 	DeadHostPolicyDataKey   = "policy"
 )
 
-type DeadHostLXDPolicy struct {
-	Enabled bool
-	Source  string // "live" or "cached"
-	Timeout time.Duration
-}
+// Values that are fixed rather than configured: they describe controller cadence
+// and probe mechanics, not what the verdict trusts.
+const (
+	// DeadHostGraceFloor is the shortest grace period the policy accepts, so a
+	// configuration mistake cannot make the verdict fire on a signal flap.
+	DeadHostGraceFloor = 5 * time.Minute
 
-type DeadHostBMCPolicy struct {
-	Enabled           bool
-	TrustedPowerTypes []string
-	WhenNotAvailable  string // "require-off-path" or "skip"
-	OnState           string // "unknown" (default) or "alive": what a power controller answering "on" proves
-	Timeout           time.Duration
-	OffSamples        int
-}
+	DeadHostCheckInterval = 30 * time.Second
+	DeadHostMinSamples    = 3
+	DeadHostLXDTimeout    = 10 * time.Second
+	DeadHostBMCTimeout    = 30 * time.Second
+	DeadHostBMCOffSamples = 3
+	DeadHostGuardMinPeers = 1
+	DeadHostGuardMaxPeers = 3
+	DeadHostGuardCacheTTL = time.Minute
+)
 
-type DeadHostUnreachablePolicy struct {
-	HTTPStatuses []int
-}
+// DeadHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";
+// anything else is unknown.
+var DeadHostUnavailableHTTPStatuses = []int{500, 503}
 
-type DeadHostGuardPolicy struct {
-	Enabled  bool
-	Scope    string // "any", "zone" or "pool"
-	MinPeers int
-	MaxPeers int
+// DeadHostChecks selects which evidence the verdict requires. All checks default
+// to on; the node gate is always on and is not configurable.
+type DeadHostChecks struct {
+	LXD     bool
+	BMC     bool
+	PeerLXD bool // cross-check LXD against another host
+	PeerBMC bool // cross-check an unreachable BMC against another host
 }
-
-type DeadHostGuardsPolicy struct {
-	Rack     DeadHostGuardPolicy
-	BMC      DeadHostGuardPolicy
-	CacheTTL time.Duration
-}
-
-type DeadHostGracePolicy struct {
-	Period     time.Duration
-	MinSamples int
-}
-
-// minDeadHostGracePeriod is the shortest grace period the policy accepts, so a
-// configuration mistake cannot make the verdict fire on a signal flap.
-const minDeadHostGracePeriod = 5 * time.Minute
 
 // DeadHostPolicy is the complete configuration for the dead-host verdict.
 type DeadHostPolicy struct {
-	Enabled       bool
-	LXD           DeadHostLXDPolicy
-	BMC           DeadHostBMCPolicy
-	Unreachable   DeadHostUnreachablePolicy
-	Guards        DeadHostGuardsPolicy
-	Grace         DeadHostGracePolicy
-	CheckInterval time.Duration
-
-	// HMC knobs that used to exist only as flags.
-	UnhealthyNoScheduleAfter time.Duration
-	EvacuationTimeout        time.Duration
+	DryRun            bool // true = observe only, publish nothing
+	GracePeriod       time.Duration
+	Checks            DeadHostChecks
+	LXDSource         string // "cached" or "live"
+	TrustBmcPowerOn   bool   // is a BMC "on" proof the host is alive?
+	TrustedPowerTypes []string
+	ComparePeersIn    string // "any", "zone" or "pool"
 }
 
 // DefaultDeadHostPolicy returns conservative defaults for an unknown MAAS.
 func DefaultDeadHostPolicy() DeadHostPolicy {
 	return DeadHostPolicy{
-		Enabled: true,
-		LXD:     DeadHostLXDPolicy{Enabled: true, Source: "cached", Timeout: 10 * time.Second},
-		BMC: DeadHostBMCPolicy{
-			Enabled:           true,
-			TrustedPowerTypes: []string{"ipmi", "redfish"},
-			WhenNotAvailable:  "skip",
-			OnState:           "unknown",
-			Timeout:           30 * time.Second,
-			OffSamples:        3,
-		},
-		Unreachable: DeadHostUnreachablePolicy{HTTPStatuses: []int{500, 503}},
-		Guards: DeadHostGuardsPolicy{
-			Rack:     DeadHostGuardPolicy{Enabled: true, Scope: "pool", MinPeers: 1, MaxPeers: 3},
-			BMC:      DeadHostGuardPolicy{Enabled: true, Scope: "pool", MinPeers: 1, MaxPeers: 3},
-			CacheTTL: time.Minute,
-		},
-		Grace:                    DeadHostGracePolicy{Period: 10 * time.Minute, MinSamples: 3},
-		CheckInterval:            30 * time.Second,
-		UnhealthyNoScheduleAfter: 5 * time.Minute,
-		EvacuationTimeout:        120 * time.Minute,
+		DryRun:            false,
+		GracePeriod:       10 * time.Minute,
+		Checks:            DeadHostChecks{LXD: true, BMC: true, PeerLXD: true, PeerBMC: true},
+		LXDSource:         "cached",
+		TrustBmcPowerOn:   false,
+		TrustedPowerTypes: []string{"ipmi", "redfish"},
+		ComparePeersIn:    "pool",
 	}
 }
 
@@ -124,8 +97,8 @@ func LoadDeadHostPolicy(ctx context.Context, c client.Client, namespace string) 
 	return ParseDeadHostPolicy([]byte(raw))
 }
 
-// ParseDeadHostPolicy merges a YAML document onto the defaults. Invalid fields keep
-// their default and are reported; a malformed document returns the defaults.
+// ParseDeadHostPolicy merges a YAML document onto the defaults. Invalid or unknown
+// fields keep their default and are reported; a malformed document returns defaults.
 func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	p := DefaultDeadHostPolicy()
 	doc := map[string]any{}
@@ -166,16 +139,6 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 			*dst = d
 		}
 	}
-	getInt := func(path string, dst *int) {
-		if v, ok := lookupPath(doc, path); ok {
-			f, ok := v.(float64)
-			if !ok || f != float64(int(f)) {
-				warns = append(warns, path+": expected integer")
-				return
-			}
-			*dst = int(f)
-		}
-	}
 	getStrings := func(path string, dst *[]string) {
 		if v, ok := lookupPath(doc, path); ok {
 			list, ok := v.([]any)
@@ -186,8 +149,8 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 			out := make([]string, 0, len(list))
 			for _, item := range list {
 				s, ok := item.(string)
-				if !ok {
-					warns = append(warns, path+": expected list of strings")
+				if !ok || strings.TrimSpace(s) == "" {
+					warns = append(warns, path+": expected list of non-empty strings")
 					return
 				}
 				out = append(out, s)
@@ -195,118 +158,70 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 			*dst = out
 		}
 	}
-	getInts := func(path string, dst *[]int) {
-		if v, ok := lookupPath(doc, path); ok {
-			list, ok := v.([]any)
-			if !ok {
-				warns = append(warns, path+": expected list of integers")
-				return
-			}
-			out := make([]int, 0, len(list))
-			for _, item := range list {
-				f, ok := item.(float64)
-				if !ok || f != float64(int(f)) {
-					warns = append(warns, path+": expected list of integers")
-					return
-				}
-				out = append(out, int(f))
-			}
-			*dst = out
-		}
-	}
 
-	getBool("enabled", &p.Enabled)
-	getBool("lxd.enabled", &p.LXD.Enabled)
-	getString("lxd.source", &p.LXD.Source)
-	getDuration("lxd.timeout", &p.LXD.Timeout)
-	getBool("bmc.enabled", &p.BMC.Enabled)
-	getStrings("bmc.trustedPowerTypes", &p.BMC.TrustedPowerTypes)
-	getString("bmc.whenNotAvailable", &p.BMC.WhenNotAvailable)
-	getString("bmc.onState", &p.BMC.OnState)
-	getDuration("bmc.timeout", &p.BMC.Timeout)
-	getInt("bmc.offSamples", &p.BMC.OffSamples)
-	getInts("unreachable.httpStatuses", &p.Unreachable.HTTPStatuses)
-	getBool("guards.rack.enabled", &p.Guards.Rack.Enabled)
-	getString("guards.rack.scope", &p.Guards.Rack.Scope)
-	getInt("guards.rack.minPeers", &p.Guards.Rack.MinPeers)
-	getInt("guards.rack.maxPeers", &p.Guards.Rack.MaxPeers)
-	getBool("guards.bmc.enabled", &p.Guards.BMC.Enabled)
-	getString("guards.bmc.scope", &p.Guards.BMC.Scope)
-	getInt("guards.bmc.minPeers", &p.Guards.BMC.MinPeers)
-	getInt("guards.bmc.maxPeers", &p.Guards.BMC.MaxPeers)
-	getDuration("guards.cacheTTL", &p.Guards.CacheTTL)
-	getDuration("grace.period", &p.Grace.Period)
-	getInt("grace.minSamples", &p.Grace.MinSamples)
-	getDuration("checkInterval", &p.CheckInterval)
-	getDuration("unhealthyNoScheduleAfter", &p.UnhealthyNoScheduleAfter)
-	getDuration("evacuationTimeout", &p.EvacuationTimeout)
+	getBool("dryRun", &p.DryRun)
+	getDuration("gracePeriod", &p.GracePeriod)
+	getBool("checks.lxd", &p.Checks.LXD)
+	getBool("checks.bmc", &p.Checks.BMC)
+	getBool("checks.peerLxd", &p.Checks.PeerLXD)
+	getBool("checks.peerBmc", &p.Checks.PeerBMC)
+	getString("lxdSource", &p.LXDSource)
+	getBool("trustBmcPowerOn", &p.TrustBmcPowerOn)
+	getStrings("trustedPowerTypes", &p.TrustedPowerTypes)
+	getString("comparePeersIn", &p.ComparePeersIn)
 
+	warns = append(warns, unknownDeadHostPolicyFields(doc)...)
 	warns = append(warns, validateDeadHostPolicy(&p, DefaultDeadHostPolicy())...)
+	sort.Strings(warns)
 	return p, warns
 }
 
 func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	var w []string
-	if p.LXD.Source != "live" && p.LXD.Source != "cached" {
-		w = append(w, fmt.Sprintf("lxd.source: %q is not one of [live cached]", p.LXD.Source))
-		p.LXD.Source = def.LXD.Source
+	if p.LXDSource != "live" && p.LXDSource != "cached" {
+		w = append(w, fmt.Sprintf("lxdSource: %q is not one of [live cached]", p.LXDSource))
+		p.LXDSource = def.LXDSource
 	}
-	if p.BMC.WhenNotAvailable != "require-off-path" && p.BMC.WhenNotAvailable != "skip" {
-		w = append(w, fmt.Sprintf("bmc.whenNotAvailable: %q is not one of [require-off-path skip]", p.BMC.WhenNotAvailable))
-		p.BMC.WhenNotAvailable = def.BMC.WhenNotAvailable
-	}
-	if p.BMC.OnState != "unknown" && p.BMC.OnState != "alive" {
-		w = append(w, fmt.Sprintf("bmc.onState: %q is not one of [unknown alive]", p.BMC.OnState))
-		p.BMC.OnState = def.BMC.OnState
-	}
-	if p.BMC.OffSamples < 1 {
-		w = append(w, "bmc.offSamples: must be >= 1")
-		p.BMC.OffSamples = def.BMC.OffSamples
-	}
-	if p.Grace.MinSamples < 1 {
-		w = append(w, "grace.minSamples: must be >= 1")
-		p.Grace.MinSamples = def.Grace.MinSamples
+	if p.ComparePeersIn != "any" && p.ComparePeersIn != "zone" && p.ComparePeersIn != "pool" {
+		w = append(w, fmt.Sprintf("comparePeersIn: %q is not one of [any zone pool]", p.ComparePeersIn))
+		p.ComparePeersIn = def.ComparePeersIn
 	}
 	// A floor rather than a reset: the period may be tuned, but not below the point
 	// where one signal flap could publish a verdict.
-	if p.Grace.Period < minDeadHostGracePeriod {
-		w = append(w, fmt.Sprintf("grace.period: clamped to the %s floor", minDeadHostGracePeriod))
-		p.Grace.Period = minDeadHostGracePeriod
-	}
-	if p.UnhealthyNoScheduleAfter <= 0 {
-		w = append(w, "unhealthyNoScheduleAfter: must be > 0")
-		p.UnhealthyNoScheduleAfter = def.UnhealthyNoScheduleAfter
-	}
-	if p.EvacuationTimeout <= 0 {
-		w = append(w, "evacuationTimeout: must be > 0")
-		p.EvacuationTimeout = def.EvacuationTimeout
-	}
-	for name, g := range map[string]*DeadHostGuardPolicy{"guards.rack": &p.Guards.Rack, "guards.bmc": &p.Guards.BMC} {
-		if g.Scope != "any" && g.Scope != "zone" && g.Scope != "pool" {
-			w = append(w, fmt.Sprintf("%s.scope: %q is not one of [any zone pool]", name, g.Scope))
-			g.Scope = def.Guards.Rack.Scope
-		}
-		if g.MinPeers < 0 {
-			w = append(w, fmt.Sprintf("%s.minPeers: must be >= 0", name))
-			g.MinPeers = def.Guards.Rack.MinPeers
-		}
-		if g.MaxPeers < 1 {
-			w = append(w, fmt.Sprintf("%s.maxPeers: must be >= 1", name))
-			g.MaxPeers = def.Guards.Rack.MaxPeers
-		}
-		if g.MinPeers > g.MaxPeers {
-			w = append(w, fmt.Sprintf("%s.minPeers must not exceed maxPeers", name))
-			g.MinPeers = def.Guards.Rack.MinPeers
-		}
-	}
-	for _, s := range p.Unreachable.HTTPStatuses {
-		if s < 100 || s > 599 {
-			w = append(w, fmt.Sprintf("unreachable.httpStatuses: %d is not an HTTP status", s))
-			p.Unreachable.HTTPStatuses = def.Unreachable.HTTPStatuses
-			break
-		}
+	if p.GracePeriod < DeadHostGraceFloor {
+		w = append(w, fmt.Sprintf("gracePeriod: clamped to the %s floor", DeadHostGraceFloor))
+		p.GracePeriod = DeadHostGraceFloor
 	}
 	return w
+}
+
+// unknownDeadHostPolicyFields reports keys the policy does not understand, so a
+// typo or a key from an older schema is visible instead of silently ignored.
+func unknownDeadHostPolicyFields(doc map[string]any) []string {
+	allowed := map[string]struct{}{
+		"dryRun": {}, "gracePeriod": {}, "lxdSource": {}, "trustBmcPowerOn": {},
+		"trustedPowerTypes": {}, "comparePeersIn": {},
+		"checks.lxd": {}, "checks.bmc": {}, "checks.peerLxd": {}, "checks.peerBmc": {},
+	}
+	var warns []string
+	var walk func(prefix string, m map[string]any)
+	walk = func(prefix string, m map[string]any) {
+		for k, v := range m {
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			if child, ok := v.(map[string]any); ok {
+				walk(path, child)
+				continue
+			}
+			if _, ok := allowed[path]; !ok {
+				warns = append(warns, path+": unknown field")
+			}
+		}
+	}
+	walk("", doc)
+	return warns
 }
 
 func lookupPath(doc map[string]any, path string) (any, bool) {
