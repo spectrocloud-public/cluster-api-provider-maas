@@ -65,7 +65,7 @@ jobs:
       -
         name: Build Image
         env:
-          GO_VERSION: 1.26.11
+          GO_VERSION: 1.26.12
           BUILDER_GOLANG_VERSION: 1.26.12
           REGISTRY: ${{ env.LEGACY_REGISTRY }}
         run: |
@@ -77,8 +77,8 @@ jobs:
         name: Build Image - FIPS Mode
         env:
           FIPS_ENABLE: yes
-          GO_VERSION: 1.26.11
-          BUILDER_GOLANG_VERSION: 1.26.11
+          GO_VERSION: 1.26.12
+          BUILDER_GOLANG_VERSION: 1.26.12
           REGISTRY: ${{ env.FIPS_REGISTRY }}
         run: |
           make docker-build-all STAGE=release VERSION=${{ env.SPECTRO_VERSION }}
