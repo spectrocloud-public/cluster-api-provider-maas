@@ -576,7 +576,7 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 	if len(warns) > 0 {
 		signature := strings.Join(warns, "; ")
 		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|dead-host-policy", signature, time.Hour) {
-			log.Info("Dead-host policy: invalid fields use their defaults", "warnings", signature)
+			log.Info("Dead-host policy: invalid or unknown fields use their defaults", "warnings", signature)
 		}
 	}
 	return policy
