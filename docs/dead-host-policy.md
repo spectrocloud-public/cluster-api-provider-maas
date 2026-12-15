@@ -32,6 +32,19 @@ are reported in the controller log, so typos and keys from older schemas are vis
 | `trustedPowerTypes` | `[ipmi, redfish]` | MAAS power drivers whose power query is trusted. Hosts on other drivers skip the BMC evidence. |
 | `comparePeersIn` | `pool` | Where peer hosts are looked up for `peerLxd`/`peerBmc`: same MAAS resource pool, same failure domain (`zone`), or anywhere (`any`). A host without placement information falls back to `any`. |
 
+### Choosing lxdSource
+
+Can the MAAS rack controller reach every host's LXD API on 8443, and is it acceptable
+for MAAS to reconcile VM records when it does?
+
+- **yes:** use `live`. It is the mode that can actually observe a dead LXD.
+- **no:** keep `cached`. It is safe but its VM power states can lag while the host is
+  unreachable, so the LXD signal may not fire.
+
+Verify with `dryRun: true` and a test Machine deletion: `"lxd":"fail (cached)"` means
+cached is producing the signal; `"lxd":"pass (cached)"` on a host you know is
+unreachable means cached is lagging and `live` is worth testing.
+
 The node gate (`NodeHealthy`) is always on and not configurable. A missing
 condition holds the verdict rather than being read as death.
 
