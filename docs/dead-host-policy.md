@@ -75,6 +75,21 @@ Verify with `dryRun: true`: `"lxd":"fail (cached)"` means `vmPowerState` is prod
 the signal; `"lxd":"pass (cached)"` on a host you know is unreachable means it is
 lagging and `refreshHost` is worth testing.
 
+## How you are notified
+
+Events are recorded on the host `MaasMachine` and appear in the cluster's Events in
+Palette. Palette shows the message but not the event reason or the object, so each
+message names the host, the machine and what to change.
+
+| Event (reason) | Type | When | What to do |
+|---|---|---|---|
+| `HostDead` | Warning | The verdict is published. | The host is left allocated for repair; follow the dead-host runbook. |
+| `DeadHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really dead. |
+| `DeadHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.deadHostPolicy`; defaults are used until then. |
+
+Normal clears (a healthy node, reachable LXD) send no event. In a dry run the
+outcome is only in `maas.lxd.io/dead-host-evaluation`.
+
 ## Fixed behaviour (not configurable)
 
 | Value | Setting |

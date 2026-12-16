@@ -140,7 +140,12 @@ const (
 	EvacuationTimedOutEvent      = "EvacuationTimedOut"
 	SkipEvacuationRequestedEvent = "SkipEvacuationRequested"
 	HostDeadEvent                = "HostDead"
-	HostUnhealthyNoScheduleEvent = "HostUnhealthyNoSchedule"
+	// DeadHostVerdictWithheldEvent: a check stopped the verdict after the node
+	// and LXD evidence already pointed to a dead host.
+	DeadHostVerdictWithheldEvent = "DeadHostVerdictWithheld"
+	// DeadHostPolicyIgnoredFieldsEvent: the policy has unknown or invalid keys.
+	DeadHostPolicyIgnoredFieldsEvent = "DeadHostPolicyIgnoredFields"
+	HostUnhealthyNoScheduleEvent     = "HostUnhealthyNoSchedule"
 )
 
 const (
@@ -588,6 +593,12 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 		signature := strings.Join(warns, "; ")
 		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|dead-host-policy", signature, time.Hour) {
 			log.Info("Dead-host policy: invalid or unknown fields use their defaults", "warnings", signature)
+			if r.Recorder != nil {
+				// Palette shows only the message, so it names the source and the fix.
+				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, DeadHostPolicyIgnoredFieldsEvent,
+					"Dead-host policy (cluster.deadHostPolicy, ConfigMap %s/%s): ignored: %s. Defaults are used for these keys.",
+					namespace, maint.DeadHostPolicyConfigMap, signature)
+			}
 		}
 	}
 	return policy
@@ -607,6 +618,36 @@ func guardOptionsFor(scope string, maasMachine *infrav1beta1.MaasMachine) GuardO
 		opts.Scope = "any"
 	}
 	return opts
+}
+
+// peerScopeText describes where peers were looked up, for user-facing messages.
+func peerScopeText(opts GuardOptions) string {
+	switch {
+	case opts.Scope == "pool" && opts.Pool != "":
+		return "resource pool " + opts.Pool
+	case opts.Scope == "zone" && opts.Zone != "":
+		return "zone " + opts.Zone
+	default:
+		return "any pool or zone"
+	}
+}
+
+// emitVerdictWithheld tells the user that a check stopped a verdict the node and
+// LXD evidence pointed to. Only for publishing mode: a dry run reports through the
+// evaluation record. Palette shows the message but neither the reason nor the
+// object, so the message names the host, the machine, the cause and the fix. It
+// is sent at most once an hour per host and cause.
+func (r *HMCMaintenanceReconciler) emitVerdictWithheld(maasMachine *infrav1beta1.MaasMachine, hostSystemID string,
+	verdictEnabled bool, nodeReason, lxdNote, cause, fix string) {
+	if !verdictEnabled || r.Recorder == nil {
+		return
+	}
+	if !r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|dead-host-withheld", cause, time.Hour) {
+		return
+	}
+	r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, DeadHostVerdictWithheldEvent,
+		"Dead-host verdict withheld for host %s (MaasMachine %s): the node is not healthy (NodeHealthy reason %q) and %s, but %s. The release keeps retrying. %s",
+		hostSystemID, maasMachine.Name, nodeReason, lxdNote, cause, fix)
 }
 
 // previousEvaluation returns the record written by the last evaluation, if any.
@@ -756,6 +797,11 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		eval.LXD = "disabled"
 	}
 
+	lxdNote := "LXD unreachable"
+	if !policy.LXD.Enable {
+		lxdNote = "the LXD check is disabled"
+	}
+
 	bmcEvidence := ""
 	// The flag forces the BMC gate on; the policy may turn it off.
 	bmcGate := r.DeadHostBMCProbe || policy.BMC.Enable
@@ -794,6 +840,9 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld",
 					"hint", "if this host is dead, set bmc.enable: false")
 				eval.Outcome = "clear: BMC reports on"
+				r.emitVerdictWithheld(maasMachine, hostSystemID, verdictEnabled, nodeReason, lxdNote,
+					"the BMC reports the host powered on",
+					"If this host is dead, set cluster.deadHostPolicy.bmc.enable: false in the Kubernetes pack values.")
 				return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on", holdExisting, eval)
 			case bmcOff:
 				// The power controller answered "off": the host is not running. That is
@@ -841,6 +890,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 				if !guardOK {
 					eval.BMCGuard = "fail"
 					eval.Outcome = "clear: BMC guard not met"
+					r.emitVerdictWithheld(maasMachine, hostSystemID, verdictEnabled, nodeReason, lxdNote,
+						"its BMC is unreachable and no other host's BMC in "+peerScopeText(guardOptionsFor(policy.ComparePeersIn, maasMachine))+
+							" answered, so the management network may be down",
+						"If the other hosts are in another pool or zone, set cluster.deadHostPolicy.comparePeersIn: any in the Kubernetes pack values.")
 					return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "BMC guard not met", holdExisting, eval)
 				}
 				eval.BMCGuard = "pass"
@@ -865,6 +918,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		if !guardOK {
 			eval.RackGuard = "fail"
 			eval.Outcome = "clear: rack guard not met"
+			r.emitVerdictWithheld(maasMachine, hostSystemID, verdictEnabled, nodeReason, lxdNote,
+				"no other host's LXD in "+peerScopeText(opts)+
+					" answered, which looks like a site-wide LXD or rack outage rather than one dead host",
+				"For a single-host site, set cluster.deadHostPolicy.lxd.peerLxd: false in the Kubernetes pack values.")
 			return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "rack guard not met", holdExisting, eval)
 		}
 		eval.RackGuard = "pass"
@@ -955,7 +1012,8 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		log.Info("Dead-host verdict published", "host", hostSystemID, "opID", opID, "nodeReason", nodeReason, "evidence", evidence)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostDeadEvent,
-				"Host %s is dead (opID %s; node reason=%s, %s); left allocated", hostSystemID, opID, nodeReason, evidence)
+				"Host %s (MaasMachine %s) is dead (opID %s; node reason=%s, %s); left allocated",
+				hostSystemID, maasMachine.Name, opID, nodeReason, evidence)
 		}
 	}
 	return true, false, opID, since, nil
