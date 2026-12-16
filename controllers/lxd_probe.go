@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,8 +77,12 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		// MAAS itself did not answer: that says nothing about the host, so this is
-		// unknown rather than evidence that LXD is unreachable.
+		// No answer is unknown, not evidence that LXD is unreachable. A timeout
+		// is told apart from a connection failure: MAAS holds the refresh open
+		// while it contacts the host, so a hanging host LXD times out with MAAS up.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return false, fmt.Errorf("vm-host refresh timed out after %s (MAAS or the host's LXD did not answer in time): %w", timeout, err)
+		}
 		return false, fmt.Errorf("MAAS unreachable while refreshing vm-host: %w", err)
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()

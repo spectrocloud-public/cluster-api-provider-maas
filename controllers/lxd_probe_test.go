@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -184,5 +185,24 @@ func TestBMCProbeGatewayErrorClassification(t *testing.T) {
 	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 502, 503})
 	if err != nil || state != bmcUnreachable {
 		t.Fatalf("502 configured as unreachable must be bmcUnreachable: state=%v err=%v", state, err)
+	}
+}
+
+// A refresh MAAS holds open past the timeout (the host's LXD hanging) is unknown
+// and must not be reported as MAAS being unreachable.
+func TestLXDProbeRefreshTimeoutIsNotMAASUnreachable(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/2.0/vm-hosts/" {
+			_, _ = w.Write([]byte(`[{"id":1042,"host":{"system_id":"dmeten"}}]`))
+			return
+		}
+		<-req.Context().Done()
+	})
+	_, err := r.lxdReachable(context.Background(), "ns", "dmeten", 300*time.Millisecond, []int{500, 503})
+	if err == nil {
+		t.Fatal("a refresh timeout must be unknown, not a verdict either way")
+	}
+	if !strings.Contains(err.Error(), "vm-host refresh timed out after 300ms") || strings.Contains(err.Error(), "MAAS unreachable") {
+		t.Fatalf("unexpected timeout error: %v", err)
 	}
 }

@@ -596,7 +596,7 @@ func (r *HMCMaintenanceReconciler) deadHostPolicyFor(ctx context.Context, namesp
 			if r.Recorder != nil {
 				// Palette shows only the message, so it names the source and the fix.
 				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, DeadHostPolicyIgnoredFieldsEvent,
-					"Dead-host policy (cluster.deadHostPolicy, ConfigMap %s/%s): ignored: %s. Defaults are used for these keys.",
+					"Dead-host policy (cluster.deadHostPolicy, ConfigMap %s/%s): ignored: %s. Unknown or invalid keys use their defaults; clamped keys use the stated limit.",
 					namespace, maint.DeadHostPolicyConfigMap, signature)
 			}
 		}
@@ -646,7 +646,7 @@ func (r *HMCMaintenanceReconciler) emitVerdictWithheld(maasMachine *infrav1beta1
 		return
 	}
 	r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, DeadHostVerdictWithheldEvent,
-		"Dead-host verdict withheld for host %s (MaasMachine %s): the node is not healthy (NodeHealthy reason %q) and %s, but %s. The release keeps retrying. %s",
+		"Dead-host verdict withheld for host %s (MaasMachine %s): the node is not healthy (NodeHealthy reason %q) and %s, but %s. The verdict is not published and the normal release path runs. %s",
 		hostSystemID, maasMachine.Name, nodeReason, lxdNote, cause, fix)
 }
 
