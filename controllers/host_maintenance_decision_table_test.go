@@ -22,24 +22,23 @@ import (
 type verdictRow struct {
 	name string
 
-	node       string // "dead", "healthy", "missing"
-	lxdEnabled bool
-	lxdProbe   bool // probe reachable?
-	lxdCached  string
-	bmcEnabled bool
-	powerType  string
-	bmc        bmcState
-	bmcOnState string
-	bmcUnknown bool
-	offSamples int
-	priorOff   bool
-	rackOn     bool
-	rackPeers  int
-	rackMin    int
-	bmcGuardOn bool
-	bmcPeers   int
-	enabled    bool
-	minSamples int
+	node        string // "dead", "healthy", "missing"
+	lxdEnabled  bool
+	lxdProbe    bool // probe reachable?
+	lxdCached   string
+	bmcEnabled  bool
+	powerType   string
+	bmc         bmcState
+	peerLxdDown bool
+	bmcUnknown  bool
+	offSamples  int
+	priorOff    bool
+	rackOn      bool
+	rackPeers   int
+	rackMin     int
+	bmcPeers    int
+	enabled     bool
+	minSamples  int
 
 	wantDead    bool
 	wantPending bool
@@ -51,7 +50,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		node: "dead", lxdEnabled: true, lxdProbe: false, lxdCached: "on",
 		bmcEnabled: true, powerType: "ipmi",
 		bmc: bmcOff, offSamples: 1, rackOn: true, rackPeers: 1, rackMin: 1,
-		bmcGuardOn: true, bmcPeers: 1, enabled: true, minSamples: 1,
+		bmcPeers: 1, enabled: true, minSamples: 1,
 	}
 	rows := []verdictRow{
 		func() verdictRow {
@@ -93,18 +92,18 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		}(),
 		func() verdictRow {
 			r := base
-			r.name = "bmc on holds by default"
+			r.name = "bmc on clears: the host is alive"
 			r.bmc = bmcOn
-			r.wantPending = true
-			r.wantOutcome = "pending: BMC reports on (unknown)"
+			r.wantOutcome = "clear: BMC reports on"
 			return r
 		}(),
 		func() verdictRow {
 			r := base
-			r.name = "bmc on trusted as alive clears"
+			r.name = "bmc check off: an on BMC is not consulted"
 			r.bmc = bmcOn
-			r.bmcOnState = "alive"
-			r.wantOutcome = "clear: BMC reports on"
+			r.bmcEnabled = false
+			r.wantDead = true
+			r.wantOutcome = "publish"
 			return r
 		}(),
 		func() verdictRow {
@@ -121,15 +120,6 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.bmc = bmcUnreachable
 			r.bmcPeers = 0
 			r.wantOutcome = "clear: BMC guard not met"
-			return r
-		}(),
-		func() verdictRow {
-			r := base
-			r.name = "bmc unreachable, guard disabled"
-			r.bmc = bmcUnreachable
-			r.bmcGuardOn = false
-			r.wantDead = true
-			r.wantOutcome = "publish"
 			return r
 		}(),
 		func() verdictRow {
@@ -187,6 +177,13 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.rackPeers = 0
 			r.wantDead = true
 			r.wantOutcome = "publish"
+			return r
+		}(),
+		func() verdictRow {
+			r := base
+			r.name = "peer lxd does not answer live: clears"
+			r.peerLxdDown = true
+			r.wantOutcome = "clear: rack guard not met"
 			return r
 		}(),
 		func() verdictRow {
@@ -251,7 +248,7 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 	c := builder.Build()
 	r := &HMCMaintenanceReconciler{
 		Client: c, Log: logr.Discard(), DeadHostGracePeriod: time.Minute,
-		EvacuationTimeout: time.Hour, DeadHostBMCProbe: true,
+		EvacuationTimeout: time.Hour, DeadHostBMCProbe: row.bmcEnabled,
 		newTagService: func(string) (maintenance.TagService, error) { return tags, nil },
 	}
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
@@ -259,16 +256,15 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		p.DryRun = !row.enabled
 		p.Checks.LXD = row.lxdEnabled
 		if row.lxdEnabled {
-			p.LXDSource = "live"
+			p.LXDRefreshOp = maintenance.LXDOpRefreshHost
 		} else {
-			p.LXDSource = "cached"
+			p.LXDRefreshOp = maintenance.LXDOpVMPowerState
 		}
 		p.Checks.BMC = row.bmcEnabled
-		p.TrustBmcPowerOn = row.bmcOnState == "alive"
 		p.Checks.PeerLXD = row.rackOn
-		p.Checks.PeerBMC = row.bmcGuardOn
 		return p, nil
 	}
+	r.peerLXDProbe = func(context.Context, string) (bool, error) { return !row.peerLxdDown, nil }
 	r.DeadHostOffSamples = row.offSamples
 	r.DeadHostMinSamples = row.minSamples
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: row.powerType}}

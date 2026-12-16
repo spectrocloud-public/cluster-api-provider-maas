@@ -163,7 +163,11 @@ type GuardOptions struct {
 // RackGuardOK reports whether enough VMs on other HCP hosts report a definite
 // on/off power state in the same check. If too few do, the rack or power monitor is
 // failing, not this host, and the LXD signal is not trusted.
-func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string, opts GuardOptions) (bool, error) {
+// PeerLXDProbe asks a peer's LXD, through one of its VMs, whether it answers.
+// It reports true when the VM's power state came back on or off.
+type PeerLXDProbe func(ctx context.Context, vmSystemID string) (bool, error)
+
+func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string, opts GuardOptions, probe PeerLXDProbe) (bool, error) {
 	if opts.MinPeers <= 0 {
 		return true, nil
 	}
@@ -182,11 +186,22 @@ func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost st
 			}
 			continue
 		}
+		// One live answer per peer is enough; a peer without VMs cannot answer.
 		for _, vm := range vms {
-			if vm.PowerState == "on" || vm.PowerState == "off" {
-				answered++
+			if vm.SystemID == "" {
+				continue
+			}
+			ok, perr := probe(ctx, vm.SystemID)
+			if perr != nil {
+				if firstErr == nil {
+					firstErr = perr
+				}
 				break
 			}
+			if ok {
+				answered++
+			}
+			break
 		}
 		if answered >= opts.MinPeers {
 			return true, nil

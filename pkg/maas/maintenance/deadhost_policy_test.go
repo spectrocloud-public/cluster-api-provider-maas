@@ -17,17 +17,14 @@ func TestDefaultDeadHostPolicy(t *testing.T) {
 	if p.DryRun {
 		t.Fatal("the default must publish; dry run is opt-in")
 	}
-	if !p.Checks.LXD || !p.Checks.BMC || !p.Checks.PeerLXD || !p.Checks.PeerBMC {
+	if !p.Checks.LXD || !p.Checks.BMC || !p.Checks.PeerLXD {
 		t.Fatalf("all checks must default on: %+v", p.Checks)
 	}
 	if p.GracePeriod != 10*time.Minute {
 		t.Fatalf("gracePeriod = %s, want 10m", p.GracePeriod)
 	}
-	if p.LXDSource != "cached" || p.TrustBmcPowerOn {
-		t.Fatalf("unexpected probe defaults: source=%q trustOn=%v", p.LXDSource, p.TrustBmcPowerOn)
-	}
-	if len(p.TrustedPowerTypes) != 2 || p.TrustedPowerTypes[0] != "ipmi" || p.TrustedPowerTypes[1] != "redfish" {
-		t.Fatalf("unexpected power types: %v", p.TrustedPowerTypes)
+	if p.LXDRefreshOp != LXDOpVMPowerState {
+		t.Fatalf("lxdRefreshOp = %q, want %s", p.LXDRefreshOp, LXDOpVMPowerState)
 	}
 	if p.ComparePeersIn != "pool" {
 		t.Fatalf("comparePeersIn = %q, want pool", p.ComparePeersIn)
@@ -40,12 +37,9 @@ dryRun: true
 gracePeriod: 15m
 checks:
   lxd: false
-  bmc: true
+  bmc: false
   peerLxd: false
-  peerBmc: true
-lxdSource: live
-trustBmcPowerOn: true
-trustedPowerTypes: [ipmi, webhook]
+lxdRefreshOp: refreshHost
 comparePeersIn: zone
 `)
 	p, warns := ParseDeadHostPolicy(raw)
@@ -55,14 +49,11 @@ comparePeersIn: zone
 	if !p.DryRun || p.GracePeriod != 15*time.Minute {
 		t.Fatalf("top-level defaults not applied: %+v", p)
 	}
-	if p.Checks.LXD || !p.Checks.BMC || p.Checks.PeerLXD || !p.Checks.PeerBMC {
+	if p.Checks.LXD || p.Checks.BMC || p.Checks.PeerLXD {
 		t.Fatalf("checks not applied: %+v", p.Checks)
 	}
-	if p.LXDSource != "live" || !p.TrustBmcPowerOn || p.ComparePeersIn != "zone" {
-		t.Fatalf("probe settings not applied: %+v", p)
-	}
-	if len(p.TrustedPowerTypes) != 2 || p.TrustedPowerTypes[1] != "webhook" {
-		t.Fatalf("power types not applied: %v", p.TrustedPowerTypes)
+	if p.LXDRefreshOp != LXDOpRefreshHost || p.ComparePeersIn != "zone" {
+		t.Fatalf("operation settings not applied: %+v", p)
 	}
 }
 
@@ -71,10 +62,10 @@ func TestParseDeadHostPolicyPartial(t *testing.T) {
 	if len(warns) != 0 {
 		t.Fatalf("unexpected warnings: %v", warns)
 	}
-	if p.Checks.BMC || !p.Checks.LXD || !p.Checks.PeerLXD || !p.Checks.PeerBMC {
+	if p.Checks.BMC || !p.Checks.LXD || !p.Checks.PeerLXD {
 		t.Fatalf("partial document must keep the other checks on: %+v", p.Checks)
 	}
-	if p.GracePeriod != 10*time.Minute || p.LXDSource != "cached" {
+	if p.GracePeriod != 10*time.Minute || p.LXDRefreshOp != LXDOpVMPowerState {
 		t.Fatalf("partial document must keep defaults: %+v", p)
 	}
 }
@@ -97,12 +88,22 @@ func TestParseDeadHostPolicyValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid lxd source",
-			raw:  "lxdSource: probe\n",
-			want: "lxdSource",
+			name: "invalid lxd operation",
+			raw:  "lxdRefreshOp: live\n",
+			want: "lxdRefreshOp",
 			check: func(t *testing.T, p DeadHostPolicy) {
-				if p.LXDSource != "cached" {
-					t.Fatalf("source = %q, want cached", p.LXDSource)
+				if p.LXDRefreshOp != LXDOpVMPowerState {
+					t.Fatalf("op = %q, want %s", p.LXDRefreshOp, LXDOpVMPowerState)
+				}
+			},
+		},
+		{
+			name: "retired keys are reported",
+			raw:  "lxdSource: live\ntrustBmcPowerOn: true\ntrustedPowerTypes: [ipmi]\nchecks:\n  peerBmc: false\n",
+			want: "unknown field",
+			check: func(t *testing.T, p DeadHostPolicy) {
+				if p.LXDRefreshOp != LXDOpVMPowerState || !p.Checks.BMC {
+					t.Fatal("retired keys must not change the policy")
 				}
 			},
 		},
@@ -193,5 +194,18 @@ func TestLoadDeadHostPolicy(t *testing.T) {
 	def2 := DefaultDeadHostPolicy()
 	if len(warns2) != 0 || p2.DryRun != def2.DryRun || p2.Checks != def2.Checks {
 		t.Fatalf("missing configmap must mean defaults: %+v %v", p2, warns2)
+	}
+}
+
+func TestQueryablePowerType(t *testing.T) {
+	for _, pt := range []string{"ipmi", "IPMI", " redfish ", "amt", "virsh"} {
+		if !QueryablePowerType(pt) {
+			t.Errorf("%q should be queryable", pt)
+		}
+	}
+	for _, pt := range []string{"manual", "webhook", "lxd", ""} {
+		if QueryablePowerType(pt) {
+			t.Errorf("%q should not be queryable", pt)
+		}
 	}
 }

@@ -15,38 +15,61 @@ The policy is optional: with no ConfigMap the code defaults apply.
   every evaluation, so changes need no restart.
 
 Only what you set is needed; omitted fields fall back to defaults. Unknown fields
-are reported in the controller log, so typos and keys from older schemas are visible.
+(including keys from earlier schemas) are reported in the controller log.
 
 ## Keys
 
+```yaml
+dryRun: false
+gracePeriod: 10m
+checks:
+  lxd: true
+  bmc: true
+  peerLxd: true
+lxdRefreshOp: vmPowerState
+comparePeersIn: pool
+```
+
 | Key | Default | Meaning |
 |---|---|---|
-| `dryRun` | `false` | `true` runs every enabled check and records them in `maas.lxd.io/dead-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
+| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/dead-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
 | `gracePeriod` | `10m` (floor `5m`) | How long the evidence must hold before publishing. Shorter values are clamped to 5m with a warning. |
-| `checks.lxd` | `true` | Require the LXD signal. |
-| `checks.bmc` | `true` | Require the out-of-band BMC power query. If the host's power driver is not in `trustedPowerTypes`, the BMC evidence is skipped for that host. |
-| `checks.peerLxd` | `true` | When LXD is unreachable, require a peer host's VM to be observable, so a rack-wide LXD outage is not read as one host's death. |
-| `checks.peerBmc` | `true` | When the BMC is unreachable, require another host's BMC to answer, so a management-network outage is not read as death. |
-| `lxdSource` | `cached` | `cached` reads MAAS VM power states (not refreshed while the host is unreachable). `live` asks MAAS to contact the host's LXD API; stronger evidence, but it runs MAAS's registration sync. |
-| `trustBmcPowerOn` | `false` | Whether a BMC answering `on` proves the host is alive. `false` holds the verdict (a host can be dead to the network while powered); `true` clears it and lets the normal release path repair the host. |
-| `trustedPowerTypes` | `[ipmi, redfish]` | MAAS power drivers whose power query is trusted. Hosts on other drivers skip the BMC evidence. |
-| `comparePeersIn` | `pool` | Where peer hosts are looked up for `peerLxd`/`peerBmc`: same MAAS resource pool, same failure domain (`zone`), or anywhere (`any`). A host without placement information falls back to `any`. |
-
-### Choosing lxdSource
-
-Can the MAAS rack controller reach every host's LXD API on 8443, and is it acceptable
-for MAAS to reconcile VM records when it does?
-
-- **yes:** use `live`. It is the mode that can actually observe a dead LXD.
-- **no:** keep `cached`. It is safe but its VM power states can lag while the host is
-  unreachable, so the LXD signal may not fire.
-
-Verify with `dryRun: true` and a test Machine deletion: `"lxd":"fail (cached)"` means
-cached is producing the signal; `"lxd":"pass (cached)"` on a host you know is
-unreachable means cached is lagging and `live` is worth testing.
+| `checks.lxd` | `true` | Require the host's LXD to be unreachable (see `lxdRefreshOp`). |
+| `checks.bmc` | `true` | Use the host's BMC. `on` means the host is alive and clears the verdict; `off` is evidence of death; an unreachable BMC counts only when another host's BMC answers. Set `false` when you do not want a verdict from the BMC. |
+| `checks.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host's death. The peer is asked live, through a power query on one of its VMs. |
+| `lxdRefreshOp` | `vmPowerState` | How the host's LXD is observed. `vmPowerState` reads the power states MAAS stores for the host's VMs and never contacts the host, but MAAS does not refresh them while the host is unreachable. `refreshHost` asks MAAS to refresh the vm-host, which contacts the host's LXD API; stronger, but it runs MAAS's registration sync for that host. |
+| `comparePeersIn` | `pool` | Where peer hosts are looked up for the peer checks: same MAAS resource pool, same failure domain (`zone`), or anywhere (`any`). A host without placement information falls back to `any`. |
 
 The node gate (`NodeHealthy`) is always on and not configurable. A missing
 condition holds the verdict rather than being read as death.
+
+### Deciding on the BMC
+
+Start with `dryRun: true` and delete a test Machine on a host you know is dead.
+
+- `"bmc":"off"` or `"bmc":"unreachable"` with `"bmcGuard":"pass"` → the BMC is
+  giving useful evidence; keep `checks.bmc: true`.
+- `"outcome":"clear: BMC reports on"` on a host whose OS and LXD are gone → your
+  BMCs report power, not health. Set `checks.bmc: false` so the verdict is
+  decided on node, LXD and peer evidence.
+- `"bmc":"not-applicable (skipped)"` → the host's power driver has no power query
+  (for example `manual` or `webhook`); BMC evidence is skipped for that host.
+
+Power drivers with a power query: `ipmi`, `redfish`, `amt`, `virsh`, `vmware`,
+`ucsm`, `mscm`, `hmc`, `nova`, `rsd`, `sm15k`.
+
+### Choosing lxdRefreshOp
+
+Can the MAAS rack controller reach every host's LXD API on 8443, and is it
+acceptable for MAAS to reconcile VM records when it does?
+
+- **yes:** use `refreshHost`. It is the operation that can actually observe a dead LXD.
+- **no:** keep `vmPowerState`. It is safe but its stored states can lag while the
+  host is unreachable, so the LXD signal may not fire.
+
+Verify with `dryRun: true`: `"lxd":"fail (cached)"` means `vmPowerState` is producing
+the signal; `"lxd":"pass (cached)"` on a host you know is unreachable means it is
+lagging and `refreshHost` is worth testing.
 
 ## Fixed behaviour (not configurable)
 
@@ -57,7 +80,7 @@ condition holds the verdict rather than being read as death.
 | BMC off samples | 3 consecutive `off` readings |
 | LXD / BMC probe timeouts | 10s / 30s |
 | Unreachable responses | 500, 503 (502/504 are unknown) |
-| Guard peers | 1–3 per check, negative cache 1m |
+| Peer sampling | 1–3 peers per check, negative cache 1m |
 | Early noschedule | 5m of a not-True node |
 | Evacuation halt | 120m |
 
@@ -67,53 +90,43 @@ them for lab/ops use.
 
 ## Examples
 
-No usable BMC and no peer BMCs:
+Dead hosts may still report BMC `on`:
 
 ```yaml
 checks:
   bmc: false
-  peerBmc: false
 ```
 
-Single-host site with no peer hosts at all:
+Single-host site with no peers:
 
 ```yaml
 checks:
   peerLxd: false
-  peerBmc: false
-  comparePeersIn: any
+comparePeersIn: any
 ```
 
-Stricter evidence, live probe, zone peers:
-
-```yaml
-gracePeriod: 15m
-lxdSource: live
-comparePeersIn: zone
-trustedPowerTypes: [ipmi, redfish]
-```
-
-Dry run:
+Stricter evidence, live LXD refresh, zone peers, dry run first:
 
 ```yaml
 dryRun: true
+gracePeriod: 15m
+lxdRefreshOp: refreshHost
+comparePeersIn: zone
 ```
 
 ## Flags versus the policy
 
 - `--hmc-dead-host-verdict=false` is the global kill switch and has the same effect
   as `dryRun: true`.
-- `--hmc-dead-host-lxd-probe` forces the live LXD probe; the policy can still turn
-  the LXD check off.
-- `--hmc-dead-host-bmc-probe` forces the BMC check on; the policy can still turn it
-  off.
+- `--hmc-dead-host-lxd-probe` forces `lxdRefreshOp: refreshHost`; the policy can still
+  turn the LXD check off.
+- `--hmc-dead-host-bmc-probe` forces the BMC check on.
 - `--hmc-dead-host-grace-period`, `--hmc-evacuation-timeout` and
-  `--hmc-unhealthy-noschedule-after` apply only when the operator passes them, so
-  their defaults never mask the policy.
+  `--hmc-unhealthy-noschedule-after` apply only when the operator passes them.
 
 ## Rollout
 
 1. Deploy with `dryRun: true`; delete a Machine on a non-production host and read
    `maas.lxd.io/dead-host-evaluation`.
-2. Confirm each enabled check reports the expected result for your MAAS.
+2. Adjust `checks.bmc` and `lxdRefreshOp` from what the record shows.
 3. Set `dryRun: false`. No restart is needed.

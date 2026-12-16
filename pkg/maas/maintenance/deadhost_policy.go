@@ -42,36 +42,56 @@ const (
 // anything else is unknown.
 var DeadHostUnavailableHTTPStatuses = []int{500, 503}
 
-// DeadHostChecks selects which evidence the verdict requires. All checks default
-// to on; the node gate is always on and is not configurable.
+// LXD operations the verdict can use to observe a host's LXD.
+const (
+	// LXDOpVMPowerState reads the power states MAAS stores for the host's VMs.
+	// It never contacts the host, but MAAS does not refresh those states while
+	// the host is unreachable.
+	LXDOpVMPowerState = "vmPowerState"
+	// LXDOpRefreshHost asks MAAS to refresh the vm-host, which contacts the
+	// host's LXD API. It also runs MAAS's registration sync for that host.
+	LXDOpRefreshHost = "refreshHost"
+)
+
+// DeadHostQueryablePowerTypes are the MAAS power drivers that implement a power
+// query, from the MAAS power-driver reference. A host on any other driver (for
+// example manual or webhook) has no BMC evidence: its BMC check is skipped, never
+// read as an unreachable BMC.
+var DeadHostQueryablePowerTypes = []string{
+	"ipmi", "redfish", "amt", "virsh", "vmware", "ucsm", "mscm", "hmc", "nova", "rsd", "sm15k",
+}
+
+// DeadHostChecks selects which evidence the verdict uses. All checks default to
+// on; the node gate is always on and is not configurable.
 type DeadHostChecks struct {
-	LXD     bool
-	BMC     bool
-	PeerLXD bool // cross-check LXD against another host
-	PeerBMC bool // cross-check an unreachable BMC against another host
+	// LXD requires the host's LXD to be unreachable.
+	LXD bool
+	// BMC uses the host's BMC: "on" means alive and clears the verdict, "off"
+	// is evidence of death, and an unreachable BMC counts only when another
+	// host's BMC answers.
+	BMC bool
+	// PeerLXD requires another host's LXD to answer, so a site-wide LXD outage
+	// is not read as one host's death.
+	PeerLXD bool
 }
 
 // DeadHostPolicy is the complete configuration for the dead-host verdict.
 type DeadHostPolicy struct {
-	DryRun            bool // true = observe only, publish nothing
-	GracePeriod       time.Duration
-	Checks            DeadHostChecks
-	LXDSource         string // "cached" or "live"
-	TrustBmcPowerOn   bool   // is a BMC "on" proof the host is alive?
-	TrustedPowerTypes []string
-	ComparePeersIn    string // "any", "zone" or "pool"
+	DryRun         bool // true = observe only, publish nothing
+	GracePeriod    time.Duration
+	Checks         DeadHostChecks
+	LXDRefreshOp   string // LXDOpVMPowerState or LXDOpRefreshHost
+	ComparePeersIn string // "any", "zone" or "pool"
 }
 
 // DefaultDeadHostPolicy returns conservative defaults for an unknown MAAS.
 func DefaultDeadHostPolicy() DeadHostPolicy {
 	return DeadHostPolicy{
-		DryRun:            false,
-		GracePeriod:       10 * time.Minute,
-		Checks:            DeadHostChecks{LXD: true, BMC: true, PeerLXD: true, PeerBMC: true},
-		LXDSource:         "cached",
-		TrustBmcPowerOn:   false,
-		TrustedPowerTypes: []string{"ipmi", "redfish"},
-		ComparePeersIn:    "pool",
+		DryRun:         false,
+		GracePeriod:    10 * time.Minute,
+		Checks:         DeadHostChecks{LXD: true, BMC: true, PeerLXD: true},
+		LXDRefreshOp:   LXDOpVMPowerState,
+		ComparePeersIn: "pool",
 	}
 }
 
@@ -139,35 +159,12 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 			*dst = d
 		}
 	}
-	getStrings := func(path string, dst *[]string) {
-		if v, ok := lookupPath(doc, path); ok {
-			list, ok := v.([]any)
-			if !ok {
-				warns = append(warns, path+": expected list of strings")
-				return
-			}
-			out := make([]string, 0, len(list))
-			for _, item := range list {
-				s, ok := item.(string)
-				if !ok || strings.TrimSpace(s) == "" {
-					warns = append(warns, path+": expected list of non-empty strings")
-					return
-				}
-				out = append(out, s)
-			}
-			*dst = out
-		}
-	}
-
 	getBool("dryRun", &p.DryRun)
 	getDuration("gracePeriod", &p.GracePeriod)
 	getBool("checks.lxd", &p.Checks.LXD)
 	getBool("checks.bmc", &p.Checks.BMC)
 	getBool("checks.peerLxd", &p.Checks.PeerLXD)
-	getBool("checks.peerBmc", &p.Checks.PeerBMC)
-	getString("lxdSource", &p.LXDSource)
-	getBool("trustBmcPowerOn", &p.TrustBmcPowerOn)
-	getStrings("trustedPowerTypes", &p.TrustedPowerTypes)
+	getString("lxdRefreshOp", &p.LXDRefreshOp)
 	getString("comparePeersIn", &p.ComparePeersIn)
 
 	warns = append(warns, unknownDeadHostPolicyFields(doc)...)
@@ -178,9 +175,9 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 
 func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	var w []string
-	if p.LXDSource != "live" && p.LXDSource != "cached" {
-		w = append(w, fmt.Sprintf("lxdSource: %q is not one of [live cached]", p.LXDSource))
-		p.LXDSource = def.LXDSource
+	if p.LXDRefreshOp != LXDOpVMPowerState && p.LXDRefreshOp != LXDOpRefreshHost {
+		w = append(w, fmt.Sprintf("lxdRefreshOp: %q is not one of [%s %s]", p.LXDRefreshOp, LXDOpVMPowerState, LXDOpRefreshHost))
+		p.LXDRefreshOp = def.LXDRefreshOp
 	}
 	if p.ComparePeersIn != "any" && p.ComparePeersIn != "zone" && p.ComparePeersIn != "pool" {
 		w = append(w, fmt.Sprintf("comparePeersIn: %q is not one of [any zone pool]", p.ComparePeersIn))
@@ -199,9 +196,8 @@ func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 // typo or a key from an older schema is visible instead of silently ignored.
 func unknownDeadHostPolicyFields(doc map[string]any) []string {
 	allowed := map[string]struct{}{
-		"dryRun": {}, "gracePeriod": {}, "lxdSource": {}, "trustBmcPowerOn": {},
-		"trustedPowerTypes": {}, "comparePeersIn": {},
-		"checks.lxd": {}, "checks.bmc": {}, "checks.peerLxd": {}, "checks.peerBmc": {},
+		"dryRun": {}, "gracePeriod": {}, "lxdRefreshOp": {}, "comparePeersIn": {},
+		"checks.lxd": {}, "checks.bmc": {}, "checks.peerLxd": {},
 	}
 	var warns []string
 	var walk func(prefix string, m map[string]any)
@@ -237,4 +233,15 @@ func lookupPath(doc map[string]any, path string) (any, bool) {
 		}
 	}
 	return cur, true
+}
+
+// QueryablePowerType reports whether a MAAS power driver implements a power query.
+func QueryablePowerType(powerType string) bool {
+	powerType = strings.ToLower(strings.TrimSpace(powerType))
+	for _, t := range DeadHostQueryablePowerTypes {
+		if t == powerType {
+			return true
+		}
+	}
+	return false
 }

@@ -1,7 +1,7 @@
 # Example: capmaas-dead-host-policy (ConfigMap in the controller namespace).
 # Every field is optional: omitted fields use the code defaults, which are all
-# gates on, gracePeriod 10m (5m floor), lxdSource cached, trustBmcPowerOn false,
-# trustedPowerTypes [ipmi, redfish] and comparePeersIn pool.
+# checks on, gracePeriod 10m (5m floor), lxdRefreshOp vmPowerState and
+# comparePeersIn pool.
 #
 # The Palette path is preferred: set cluster.deadHostPolicy in the Kubernetes pack
 # values and Palette writes this ConfigMap for you.
@@ -11,7 +11,7 @@ metadata:
   name: capmaas-dead-host-policy
 data:
   policy: |
-    # A MAAS with no usable BMC and no peer BMCs to compare against.
+    # A MAAS where dead hosts can still report "on" from their BMC: decide on
+    # node, LXD and peer evidence instead.
     checks:
       bmc: false
-      peerBmc: false

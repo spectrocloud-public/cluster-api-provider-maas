@@ -323,11 +323,11 @@ func initFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&hmcUnhealthyNoScheduleAfter, "hmc-unhealthy-noschedule-after", 5*time.Minute,
 		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
 	fs.BoolVar(&hmcDeadHostLXDProbe, "hmc-dead-host-lxd-probe", false,
-		"(Override) Force the live LXD reachability probe; otherwise the ConfigMap lxdSource decides (default cached).")
+		"(Override) Force lxdRefreshOp=refreshHost (the vm-host refresh that contacts the host's LXD API); otherwise the ConfigMap lxdRefreshOp decides (default vmPowerState).")
 	fs.BoolVar(&hmcDeadHostVerdict, "hmc-dead-host-verdict", true,
 		"Publish the dead-host verdict. false is a dry run: gates still run and are recorded in the dead-host-evaluation annotation, nothing is published, and a host that would have been declared dead is held pending instead of released.")
 	fs.BoolVar(&hmcDeadHostBMCProbe, "hmc-dead-host-bmc-probe", false,
-		"(Override) Force the BMC gate on; otherwise the ConfigMap checks.bmc decides (default on). The gate requires the host's BMC to fail a live power query, and another host's BMC to answer one.")
+		"(Override) Force the BMC check on; otherwise the ConfigMap checks.bmc decides (default on). With the check on, a BMC reporting on clears the verdict, off is evidence of death, and an unreachable BMC counts only when another host's BMC answers.")
 	fs.DurationVar(&hmcDeadHostGracePeriod, "hmc-dead-host-grace-period", 10*time.Minute,
 		"(Override) How long the dead-host signals must hold before HMC publishes the verdict; the ConfigMap gracePeriod is used unless this flag is set.")
 
