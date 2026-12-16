@@ -254,14 +254,14 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
 		p.DryRun = !row.enabled
-		p.Checks.LXD = row.lxdEnabled
+		p.LXD.Enable = row.lxdEnabled
 		if row.lxdEnabled {
-			p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+			p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 		} else {
-			p.LXDRefreshOp = maintenance.LXDOpVMPowerState
+			p.LXD.HealthCheckMethod = maintenance.LXDCheckVMPowerState
 		}
-		p.Checks.BMC = row.bmcEnabled
-		p.Checks.PeerLXD = row.rackOn
+		p.BMC.Enable = row.bmcEnabled
+		p.LXD.PeerLXD = row.rackOn
 		return p, nil
 	}
 	r.peerLXDProbe = func(context.Context, string) (bool, error) { return !row.peerLxdDown, nil }

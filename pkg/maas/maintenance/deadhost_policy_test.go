@@ -17,14 +17,14 @@ func TestDefaultDeadHostPolicy(t *testing.T) {
 	if p.DryRun {
 		t.Fatal("the default must publish; dry run is opt-in")
 	}
-	if !p.Checks.LXD || !p.Checks.BMC || !p.Checks.PeerLXD {
-		t.Fatalf("all checks must default on: %+v", p.Checks)
+	if !p.LXD.Enable || !p.BMC.Enable || !p.LXD.PeerLXD {
+		t.Fatalf("all checks must default on: %+v", p)
 	}
 	if p.GracePeriod != 10*time.Minute {
 		t.Fatalf("gracePeriod = %s, want 10m", p.GracePeriod)
 	}
-	if p.LXDRefreshOp != LXDOpVMPowerState {
-		t.Fatalf("lxdRefreshOp = %q, want %s", p.LXDRefreshOp, LXDOpVMPowerState)
+	if p.LXD.HealthCheckMethod != LXDCheckVMPowerState {
+		t.Fatalf("lxd.lxdHealthCheckMethod = %q, want %s", p.LXD.HealthCheckMethod, LXDCheckVMPowerState)
 	}
 	if p.ComparePeersIn != "pool" {
 		t.Fatalf("comparePeersIn = %q, want pool", p.ComparePeersIn)
@@ -35,11 +35,12 @@ func TestParseDeadHostPolicyOverrides(t *testing.T) {
 	raw := []byte(`
 dryRun: true
 gracePeriod: 15m
-checks:
-  lxd: false
-  bmc: false
+lxd:
+  enable: false
   peerLxd: false
-lxdRefreshOp: refreshHost
+  lxdHealthCheckMethod: refreshHost
+bmc:
+  enable: false
 comparePeersIn: zone
 `)
 	p, warns := ParseDeadHostPolicy(raw)
@@ -49,23 +50,23 @@ comparePeersIn: zone
 	if !p.DryRun || p.GracePeriod != 15*time.Minute {
 		t.Fatalf("top-level defaults not applied: %+v", p)
 	}
-	if p.Checks.LXD || p.Checks.BMC || p.Checks.PeerLXD {
-		t.Fatalf("checks not applied: %+v", p.Checks)
+	if p.LXD.Enable || p.BMC.Enable || p.LXD.PeerLXD {
+		t.Fatalf("checks not applied: %+v", p)
 	}
-	if p.LXDRefreshOp != LXDOpRefreshHost || p.ComparePeersIn != "zone" {
+	if p.LXD.HealthCheckMethod != LXDCheckRefreshHost || p.ComparePeersIn != "zone" {
 		t.Fatalf("operation settings not applied: %+v", p)
 	}
 }
 
 func TestParseDeadHostPolicyPartial(t *testing.T) {
-	p, warns := ParseDeadHostPolicy([]byte("checks:\n  bmc: false\n"))
+	p, warns := ParseDeadHostPolicy([]byte("bmc:\n  enable: false\n"))
 	if len(warns) != 0 {
 		t.Fatalf("unexpected warnings: %v", warns)
 	}
-	if p.Checks.BMC || !p.Checks.LXD || !p.Checks.PeerLXD {
-		t.Fatalf("partial document must keep the other checks on: %+v", p.Checks)
+	if p.BMC.Enable || !p.LXD.Enable || !p.LXD.PeerLXD {
+		t.Fatalf("partial document must keep the other checks on: %+v", p)
 	}
-	if p.GracePeriod != 10*time.Minute || p.LXDRefreshOp != LXDOpVMPowerState {
+	if p.GracePeriod != 10*time.Minute || p.LXD.HealthCheckMethod != LXDCheckVMPowerState {
 		t.Fatalf("partial document must keep defaults: %+v", p)
 	}
 }
@@ -89,20 +90,20 @@ func TestParseDeadHostPolicyValidation(t *testing.T) {
 		},
 		{
 			name: "invalid lxd operation",
-			raw:  "lxdRefreshOp: live\n",
-			want: "lxdRefreshOp",
+			raw:  "lxd:\n  lxdHealthCheckMethod: live\n",
+			want: "lxd.lxdHealthCheckMethod",
 			check: func(t *testing.T, p DeadHostPolicy) {
-				if p.LXDRefreshOp != LXDOpVMPowerState {
-					t.Fatalf("op = %q, want %s", p.LXDRefreshOp, LXDOpVMPowerState)
+				if p.LXD.HealthCheckMethod != LXDCheckVMPowerState {
+					t.Fatalf("op = %q, want %s", p.LXD.HealthCheckMethod, LXDCheckVMPowerState)
 				}
 			},
 		},
 		{
 			name: "retired keys are reported",
-			raw:  "lxdSource: live\ntrustBmcPowerOn: true\ntrustedPowerTypes: [ipmi]\nchecks:\n  peerBmc: false\n",
+			raw:  "lxdRefreshOp: refreshHost\nlxdSource: live\ntrustBmcPowerOn: true\ntrustedPowerTypes: [ipmi]\nchecks:\n  bmc: false\n  peerLxd: false\n",
 			want: "unknown field",
 			check: func(t *testing.T, p DeadHostPolicy) {
-				if p.LXDRefreshOp != LXDOpVMPowerState || !p.Checks.BMC {
+				if p.LXD.HealthCheckMethod != LXDCheckVMPowerState || !p.BMC.Enable || !p.LXD.PeerLXD {
 					t.Fatal("retired keys must not change the policy")
 				}
 			},
@@ -122,17 +123,17 @@ func TestParseDeadHostPolicyValidation(t *testing.T) {
 			raw:  "gates:\n  bmc: false\n",
 			want: "unknown field",
 			check: func(t *testing.T, p DeadHostPolicy) {
-				if !p.Checks.BMC {
+				if !p.BMC.Enable {
 					t.Fatal("unknown fields must not change defaults")
 				}
 			},
 		},
 		{
 			name: "wrong type",
-			raw:  "checks:\n  bmc: nope\n",
+			raw:  "bmc:\n  enable: nope\n",
 			want: "expected boolean",
 			check: func(t *testing.T, p DeadHostPolicy) {
-				if !p.Checks.BMC {
+				if !p.BMC.Enable {
 					t.Fatal("invalid values must keep the default")
 				}
 			},
@@ -157,11 +158,11 @@ func TestParseDeadHostPolicyGraceAboveFloor(t *testing.T) {
 }
 
 func TestParseDeadHostPolicyMalformed(t *testing.T) {
-	p, warns := ParseDeadHostPolicy([]byte("checks: [unterminated"))
+	p, warns := ParseDeadHostPolicy([]byte("lxd: [unterminated"))
 	if len(warns) != 1 || !strings.Contains(warns[0], "policy") {
 		t.Fatalf("expected one parse warning, got %v", warns)
 	}
-	if !p.Checks.LXD || p.DryRun {
+	if !p.LXD.Enable || p.DryRun {
 		t.Fatal("malformed input must leave the defaults")
 	}
 }
@@ -169,7 +170,7 @@ func TestParseDeadHostPolicyMalformed(t *testing.T) {
 func TestParseDeadHostPolicyEmpty(t *testing.T) {
 	p, warns := ParseDeadHostPolicy([]byte(""))
 	def := DefaultDeadHostPolicy()
-	if len(warns) != 0 || p.DryRun != def.DryRun || p.GracePeriod != def.GracePeriod || p.Checks != def.Checks {
+	if len(warns) != 0 || p.DryRun != def.DryRun || p.GracePeriod != def.GracePeriod || p.LXD != def.LXD || p.BMC != def.BMC {
 		t.Fatalf("empty document must equal defaults: %+v %v", p, warns)
 	}
 }
@@ -181,18 +182,18 @@ func TestLoadDeadHostPolicy(t *testing.T) {
 	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: DeadHostPolicyConfigMap, Namespace: "ns"},
-		Data:       map[string]string{DeadHostPolicyDataKey: "dryRun: true\ngracePeriod: 8m\nchecks:\n  bmc: false\n"},
+		Data:       map[string]string{DeadHostPolicyDataKey: "dryRun: true\ngracePeriod: 8m\nbmc:\n  enable: false\n"},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
 	p, warns := LoadDeadHostPolicy(context.Background(), c, "ns")
-	if len(warns) != 0 || !p.DryRun || p.GracePeriod != 8*time.Minute || p.Checks.BMC {
+	if len(warns) != 0 || !p.DryRun || p.GracePeriod != 8*time.Minute || p.BMC.Enable {
 		t.Fatalf("configmap not applied: %+v %v", p, warns)
 	}
 
 	empty := fake.NewClientBuilder().WithScheme(scheme).Build()
 	p2, warns2 := LoadDeadHostPolicy(context.Background(), empty, "ns")
 	def2 := DefaultDeadHostPolicy()
-	if len(warns2) != 0 || p2.DryRun != def2.DryRun || p2.Checks != def2.Checks {
+	if len(warns2) != 0 || p2.DryRun != def2.DryRun || p2.LXD != def2.LXD || p2.BMC != def2.BMC {
 		t.Fatalf("missing configmap must mean defaults: %+v %v", p2, warns2)
 	}
 }

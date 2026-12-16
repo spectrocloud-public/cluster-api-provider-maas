@@ -2,8 +2,8 @@
 # MaasMachine objects it governs (the cluster namespace in Palette deployments);
 # the policy is looked up in the evaluated MaasMachine's namespace.
 # Every field is optional: omitted fields use the code defaults, which are all
-# checks on, gracePeriod 10m (5m floor), lxdRefreshOp vmPowerState and
-# comparePeersIn pool.
+# checks on, gracePeriod 10m (5m floor), lxd.lxdHealthCheckMethod
+# vmPowerState and comparePeersIn pool.
 #
 # The Palette path is preferred: set cluster.deadHostPolicy in the Kubernetes pack
 # values and Palette writes this ConfigMap for you.
@@ -15,5 +15,5 @@ data:
   policy: |
     # A MAAS where dead hosts can still report "on" from their BMC: decide on
     # node, LXD and peer evidence instead.
-    checks:
-      bmc: false
+    bmc:
+      enable: false

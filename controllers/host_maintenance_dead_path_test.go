@@ -118,8 +118,8 @@ func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv mainte
 		p := maintenance.DefaultDeadHostPolicy()
 		// Tests without an explicit probe seam use the cached LXD signal and skip
 		// the BMC gate; tests that exercise them opt in with a seam or a flag.
-		p.LXDRefreshOp = maintenance.LXDOpVMPowerState
-		p.Checks.BMC = false
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckVMPowerState
+		p.BMC.Enable = false
 		return p, nil
 	}
 	// Peer LXD answers whenever the fake inventory lists the VM as on or off.
@@ -452,7 +452,7 @@ func bmcVerdictFixture(t *testing.T) (*HMCMaintenanceReconciler, *HostMaintenanc
 	}}
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDRefreshOp = maintenance.LXDOpRefreshHost })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
 	return r, svc, mm, tags
 }
@@ -484,13 +484,13 @@ func TestEvaluateDeadHostBMCOnClears(t *testing.T) {
 	}
 }
 
-// checks.bmc: false is how a site where dead hosts still report "on" gets a verdict.
+// bmc.enable: false is how a site where dead hosts still report "on" gets a verdict.
 func TestEvaluateDeadHostBMCCheckOffIgnoresOn(t *testing.T) {
 	r, svc, mm, tags := bmcVerdictFixture(t)
 	r.DeadHostBMCProbe = false
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
-		p.Checks.BMC = false
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
+		p.BMC.Enable = false
 	})
 	bmcCalls := 0
 	r.bmcProbe = func(_ context.Context, _, sys string) (bmcState, error) {
@@ -630,7 +630,7 @@ func TestEvaluateDeadHostBMCGuardErrorPends(t *testing.T) {
 // clears the verdict before the BMC is even asked.
 func TestEvaluateDeadHostBMCModeUsesLiveLXDProbe(t *testing.T) {
 	r, svc, mm, _ := bmcVerdictFixture(t)
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDRefreshOp = maintenance.LXDOpRefreshHost })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return true, nil }
 	bmcCalls := 0
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcUnreachable, nil }
@@ -664,7 +664,7 @@ func TestEvaluateDeadHostDisabledIsDryRun(t *testing.T) {
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	probes := 0
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDRefreshOp = maintenance.LXDOpRefreshHost })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { probes++; return bmcOff, nil }
 	r.DeadHostVerdictDisabled = true
@@ -711,7 +711,7 @@ func TestEvaluateDeadHostPolicyDisabledIsDryRun(t *testing.T) {
 	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
 		p := maintenance.DefaultDeadHostPolicy()
 		p.DryRun = true
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 		return p, nil
 	}
 
@@ -747,7 +747,7 @@ func verdictFixtureWith(t *testing.T, inv *fakeInventory) (*HMCMaintenanceReconc
 	tags := &deadPathTags{}
 	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
 	r.DeadHostBMCProbe = true
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXDRefreshOp = maintenance.LXDOpRefreshHost })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost })
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return false, nil }
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
 	return r, svc, mm, tags
@@ -766,7 +766,7 @@ func TestEvaluateDeadHostUntrustedPowerTypeSkipPublishes(t *testing.T) {
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "webhook"}}
 	r, svc, mm, tags := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 	})
 	bmcCalls := 0
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { bmcCalls++; return bmcOff, nil }
@@ -788,7 +788,7 @@ func TestEvaluateDeadHostOffSamples(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
 	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 	})
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
@@ -810,7 +810,7 @@ func TestEvaluateDeadHostGraceMinSamples(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
 	r.DeadHostMinSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 	})
 
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
@@ -828,7 +828,7 @@ func TestEvaluateDeadHostOffSamplesResetOnOn(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
 	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 	})
 
 	if _, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !pending {
@@ -837,7 +837,7 @@ func TestEvaluateDeadHostOffSamplesResetOnOn(t *testing.T) {
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
 	r.DeadHostOffSamples = 2
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 	})
 	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
 	if err != nil || dead || pending {
@@ -867,10 +867,10 @@ func TestEvaluateDeadHostMissingNodeConditionHolds(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 
-// lxd.enabled=false removes the gate; its probe must not run.
+// lxd.enable: false removes the gate; its probe must not run.
 func TestEvaluateDeadHostLXDDisabled(t *testing.T) {
 	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.Checks.LXD = false })
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.LXD.Enable = false })
 	lxdCalls := 0
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { lxdCalls++; return true, nil }
 
@@ -897,8 +897,8 @@ func TestEvaluateDeadHostLXDCachedSource(t *testing.T) {
 	}}
 	r, svc, mm, _ := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpVMPowerState
-		p.Checks.BMC = false
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckVMPowerState
+		p.BMC.Enable = false
 	})
 	lxdCalls := 0
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { lxdCalls++; return false, nil }
@@ -917,8 +917,8 @@ func TestEvaluateDeadHostRackGuardDisabled(t *testing.T) {
 	inv := &fakeInventory{vms: map[string][]maintenance.Machine{"host": {{SystemID: "vm1", PowerState: "on"}}}}
 	r, svc, mm, tags := verdictFixtureWith(t, inv)
 	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
-		p.LXDRefreshOp = maintenance.LXDOpRefreshHost
-		p.Checks.PeerLXD = false
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
+		p.LXD.PeerLXD = false
 	})
 
 	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())

@@ -721,8 +721,8 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	// The live probe is chosen by the policy (default cached) or forced on by the
 	// flag. The cached signal is not refreshed while the host is unreachable, so a
 	// verdict on it alone is weaker evidence.
-	useLXDProbe := policy.Checks.LXD && (r.DeadHostLXDProbe || policy.LXDRefreshOp == maint.LXDOpRefreshHost)
-	if !policy.Checks.LXD {
+	useLXDProbe := policy.LXD.Enable && (r.DeadHostLXDProbe || policy.LXD.HealthCheckMethod == maint.LXDCheckRefreshHost)
+	if !policy.LXD.Enable {
 		eval.LXD = "disabled"
 	} else if useLXDProbe {
 		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID, maint.DeadHostLXDTimeout, maint.DeadHostUnavailableHTTPStatuses)
@@ -747,7 +747,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 	// Local evidence first: if this host's VMs are visibly on/off again, the
 	// verdict is invalid regardless of what the other hosts report, and an
 	// unrelated rack-guard read failure must not preserve it.
-	if policy.Checks.LXD {
+	if policy.LXD.Enable {
 		if !lxdDead {
 			eval.Outcome = "clear: LXD reachable"
 			return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "LXD signal not met", holdExisting, eval)
@@ -758,7 +758,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 
 	bmcEvidence := ""
 	// The flag forces the BMC gate on; the policy may turn it off.
-	bmcGate := r.DeadHostBMCProbe || policy.Checks.BMC
+	bmcGate := r.DeadHostBMCProbe || policy.BMC.Enable
 	if bmcGate {
 		host, herr := hmcService.HostDetails(hostSystemID)
 		if herr != nil {
@@ -773,7 +773,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 			// Its errors must never be read as an unreachable BMC.
 			eval.BMC = "not-applicable (skipped)"
 			bmcEvidence = fmt.Sprintf("BMC not available for power type %q (skipped)", powerType)
-			log.Info("Dead-host BMC check skipped: power type has no power query; set checks.bmc: false to stop querying",
+			log.Info("Dead-host BMC check skipped: power type has no power query; set bmc.enable: false to stop querying",
 				"host", hostSystemID, "powerType", powerType)
 		} else {
 			state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID, maint.DeadHostBMCTimeout, maint.DeadHostUnavailableHTTPStatuses)
@@ -789,10 +789,10 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 				// With the BMC check on, its answer is taken as-is: powered on means the
 				// host is alive and its OS or LXD is what is broken, so the normal
 				// release path runs. A site where dead hosts still report "on" sees this
-				// in a dry run and sets checks.bmc: false. Log it: the withheld verdict
+				// in a dry run and sets bmc.enable: false. Log it: the withheld verdict
 				// is otherwise only visible as an absence.
 				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "verdict", "withheld",
-					"hint", "if this host is dead, set checks.bmc: false")
+					"hint", "if this host is dead, set bmc.enable: false")
 				eval.Outcome = "clear: BMC reports on"
 				return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "BMC reports the host powered on", holdExisting, eval)
 			case bmcOff:
@@ -825,7 +825,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 				var guardErr error
 				// The peer BMC check is part of the BMC check: an unreachable BMC only
 				// counts when another host's BMC answers.
-				if policy.Checks.BMC {
+				if policy.BMC.Enable {
 					guardOK, guardErr = r.bmcGuard(ctx, maasMachine, hostSystemID, maint.DeadHostBMCTimeout, maint.DeadHostUnavailableHTTPStatuses,
 						guardOptionsFor(policy.ComparePeersIn, maasMachine), maint.DeadHostGuardCacheTTL)
 				} else {
@@ -853,7 +853,7 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		}
 	}
 
-	if policy.Checks.PeerLXD {
+	if policy.LXD.PeerLXD {
 		opts := guardOptionsFor(policy.ComparePeersIn, maasMachine)
 		guardOK, guardErr := r.rackGuard(ctx, hmcService, maasMachine.Namespace, hostSystemID, opts, maint.DeadHostGuardCacheTTL)
 		if guardErr != nil {

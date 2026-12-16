@@ -44,13 +44,13 @@ var DeadHostUnavailableHTTPStatuses = []int{500, 503}
 
 // LXD operations the verdict can use to observe a host's LXD.
 const (
-	// LXDOpVMPowerState reads the power states MAAS stores for the host's VMs.
+	// LXDCheckVMPowerState reads the power states MAAS stores for the host's VMs.
 	// It never contacts the host, but MAAS does not refresh those states while
 	// the host is unreachable.
-	LXDOpVMPowerState = "vmPowerState"
-	// LXDOpRefreshHost asks MAAS to refresh the vm-host, which contacts the
+	LXDCheckVMPowerState = "vmPowerState"
+	// LXDCheckRefreshHost asks MAAS to refresh the vm-host, which contacts the
 	// host's LXD API. It also runs MAAS's registration sync for that host.
-	LXDOpRefreshHost = "refreshHost"
+	LXDCheckRefreshHost = "refreshHost"
 )
 
 // DeadHostQueryablePowerTypes are the MAAS power drivers that implement a power
@@ -61,27 +61,34 @@ var DeadHostQueryablePowerTypes = []string{
 	"ipmi", "redfish", "amt", "virsh", "vmware", "ucsm", "mscm", "hmc", "nova", "rsd", "sm15k",
 }
 
-// DeadHostChecks selects which evidence the verdict uses. All checks default to
-// on; the node gate is always on and is not configurable.
-type DeadHostChecks struct {
-	// LXD requires the host's LXD to be unreachable.
-	LXD bool
-	// BMC uses the host's BMC: "on" means alive and clears the verdict, "off"
-	// is evidence of death, and an unreachable BMC counts only when another
-	// host's BMC answers.
-	BMC bool
+// DeadHostLXDCheck configures the LXD evidence. The node gate is always on and
+// is not configurable.
+type DeadHostLXDCheck struct {
+	// Enable requires the host's LXD to be unreachable.
+	Enable bool
 	// PeerLXD requires another host's LXD to answer, so a site-wide LXD outage
 	// is not read as one host's death.
 	PeerLXD bool
+	// HealthCheckMethod is LXDCheckVMPowerState or LXDCheckRefreshHost.
+	HealthCheckMethod string
+}
+
+// DeadHostBMCCheck configures the BMC evidence: "on" means alive and clears the
+// verdict, "off" is evidence of death, and an unreachable BMC counts only when
+// another host's BMC answers.
+type DeadHostBMCCheck struct {
+	Enable bool
 }
 
 // DeadHostPolicy is the complete configuration for the dead-host verdict.
 type DeadHostPolicy struct {
-	DryRun         bool // true = observe only, publish nothing
-	GracePeriod    time.Duration
-	Checks         DeadHostChecks
-	LXDRefreshOp   string // LXDOpVMPowerState or LXDOpRefreshHost
-	ComparePeersIn string // "any", "zone" or "pool"
+	DryRun      bool // true = observe only, publish nothing
+	GracePeriod time.Duration
+	LXD         DeadHostLXDCheck
+	BMC         DeadHostBMCCheck
+	// ComparePeersIn scopes the peer hosts used by both the peer LXD check and
+	// the peer BMC check: "any", "zone" or "pool".
+	ComparePeersIn string
 }
 
 // DefaultDeadHostPolicy returns conservative defaults for an unknown MAAS.
@@ -89,8 +96,8 @@ func DefaultDeadHostPolicy() DeadHostPolicy {
 	return DeadHostPolicy{
 		DryRun:         false,
 		GracePeriod:    10 * time.Minute,
-		Checks:         DeadHostChecks{LXD: true, BMC: true, PeerLXD: true},
-		LXDRefreshOp:   LXDOpVMPowerState,
+		LXD:            DeadHostLXDCheck{Enable: true, PeerLXD: true, HealthCheckMethod: LXDCheckVMPowerState},
+		BMC:            DeadHostBMCCheck{Enable: true},
 		ComparePeersIn: "pool",
 	}
 }
@@ -161,10 +168,10 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	}
 	getBool("dryRun", &p.DryRun)
 	getDuration("gracePeriod", &p.GracePeriod)
-	getBool("checks.lxd", &p.Checks.LXD)
-	getBool("checks.bmc", &p.Checks.BMC)
-	getBool("checks.peerLxd", &p.Checks.PeerLXD)
-	getString("lxdRefreshOp", &p.LXDRefreshOp)
+	getBool("lxd.enable", &p.LXD.Enable)
+	getBool("lxd.peerLxd", &p.LXD.PeerLXD)
+	getString("lxd.lxdHealthCheckMethod", &p.LXD.HealthCheckMethod)
+	getBool("bmc.enable", &p.BMC.Enable)
 	getString("comparePeersIn", &p.ComparePeersIn)
 
 	warns = append(warns, unknownDeadHostPolicyFields(doc)...)
@@ -175,9 +182,9 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 
 func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	var w []string
-	if p.LXDRefreshOp != LXDOpVMPowerState && p.LXDRefreshOp != LXDOpRefreshHost {
-		w = append(w, fmt.Sprintf("lxdRefreshOp: %q is not one of [%s %s]", p.LXDRefreshOp, LXDOpVMPowerState, LXDOpRefreshHost))
-		p.LXDRefreshOp = def.LXDRefreshOp
+	if m := p.LXD.HealthCheckMethod; m != LXDCheckVMPowerState && m != LXDCheckRefreshHost {
+		w = append(w, fmt.Sprintf("lxd.lxdHealthCheckMethod: %q is not one of [%s %s]", m, LXDCheckVMPowerState, LXDCheckRefreshHost))
+		p.LXD.HealthCheckMethod = def.LXD.HealthCheckMethod
 	}
 	if p.ComparePeersIn != "any" && p.ComparePeersIn != "zone" && p.ComparePeersIn != "pool" {
 		w = append(w, fmt.Sprintf("comparePeersIn: %q is not one of [any zone pool]", p.ComparePeersIn))
@@ -196,8 +203,9 @@ func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 // typo or a key from an older schema is visible instead of silently ignored.
 func unknownDeadHostPolicyFields(doc map[string]any) []string {
 	allowed := map[string]struct{}{
-		"dryRun": {}, "gracePeriod": {}, "lxdRefreshOp": {}, "comparePeersIn": {},
-		"checks.lxd": {}, "checks.bmc": {}, "checks.peerLxd": {},
+		"dryRun": {}, "gracePeriod": {}, "comparePeersIn": {},
+		"lxd.enable": {}, "lxd.peerLxd": {}, "lxd.lxdHealthCheckMethod": {},
+		"bmc.enable": {},
 	}
 	var warns []string
 	var walk func(prefix string, m map[string]any)
