@@ -78,7 +78,6 @@ func (r *MaasMachineReconciler) setAnnotation(ctx context.Context, mm *infrav1be
 	return r.Patch(ctx, mm, patch)
 }
 
-
 // TagCleanupPendingAnnotation records that a freshly deployed host still owes the
 // one-time cleanup of tags left by a previous occupant. Scoping the cleanup to the
 // deployment transition keeps it from stripping tags an operator set later, while
@@ -1020,7 +1019,27 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	// and a dead host left allocated carries host-dead plus maintenance and
 	// noschedule. Removing those here would fight HMC and strip the tag within
 	// one reconcile. Only tags with no current owner are stale.
-	skip := staleTagExemptions(machineScope.MaasMachine, machine.Tags)
+	skip := staleTagExemptions(machineScope.MaasMachine)
+
+	// Try every removal, but report failures: the caller keeps the one-time
+	// cleanup marker until all of them succeed, so a transient MAAS error cannot
+	// leave stale tags behind permanently.
+	var failed []string
+	var firstErr error
+	remove := func(tag, kind string) {
+		if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
+			if maintenance.IsTagNotFound(err) {
+				return
+			}
+			machineScope.Error(err, "failed to remove stale tag", "kind", kind, "tag", tag, "systemID", systemID)
+			failed = append(failed, tag)
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
+		}
+		machineScope.Info("Cleaned up stale tag", "kind", kind, "tag", tag, "systemID", systemID)
+	}
 
 	// Remove any existing static maintenance tags
 	for _, tag := range maintenanceTags {
@@ -1031,43 +1050,24 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 		if !containsTag(machine.Tags, tag) {
 			continue
 		}
-		if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-			machineScope.Error(err, "failed to remove stale maintenance tag", "tag", tag, "systemID", systemID)
-			// Continue with other tags even if one fails
-		} else {
-			machineScope.Info("Cleaned up stale maintenance tag", "tag", tag, "systemID", systemID)
-		}
+		remove(tag, "maintenance")
 	}
 
 	// Remove any dynamic tags with prefixes (operation ID tags, VM cluster tags, VM ready tags)
 	for _, tag := range machine.Tags {
-		if strings.HasPrefix(tag, maintenance.TagHostOpPrefix) {
-			// Remove operation ID tags (maas-lxd-hcp-op-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove operation ID tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up operation ID tag", "tag", tag, "systemID", systemID)
-			}
-		} else if strings.HasPrefix(tag, maintenance.TagVMClusterPrefix) {
-			// Remove VM cluster tags (maas-lxd-wlc-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove VM cluster tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up VM cluster tag", "tag", tag, "systemID", systemID)
-			}
-		} else if strings.HasPrefix(tag, maintenance.TagVMReadyOpPrefix) {
-			// Remove VM ready operation tags (maas-lxd-ready-op-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove VM ready operation tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up VM ready operation tag", "tag", tag, "systemID", systemID)
-			}
+		switch {
+		case strings.HasPrefix(tag, maintenance.TagHostOpPrefix):
+			remove(tag, "operation")
+		case strings.HasPrefix(tag, maintenance.TagVMClusterPrefix):
+			remove(tag, "vm-cluster")
+		case strings.HasPrefix(tag, maintenance.TagVMReadyOpPrefix):
+			remove(tag, "vm-ready-op")
 		}
 	}
 
+	if firstErr != nil {
+		return fmt.Errorf("failed to remove %d stale tag(s) %v: %w", len(failed), failed, firstErr)
+	}
 	return nil
 }
 
@@ -1077,14 +1077,19 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 // A tag is owned when:
 //   - the host is under a dead-host verdict (HostDeadAnnotation): host-dead,
 //     maintenance and noschedule all belong to that verdict;
-//   - HMC added noschedule because the node was unhealthy
-//     (NoScheduleUnhealthyAnnotation): noschedule belongs to that signal;
-//   - the host carries a maintenance session op tag: maintenance and
-//     noschedule belong to the in-flight session.
+//   - HMC itself added noschedule because the node was unhealthy
+//     (NoScheduleUnhealthyOwnedAnnotation). The observation clock alone is not
+//     ownership: it starts before HMC adds the tag.
+//
+// Operation tags are not ownership here. This cleanup runs only after a
+// deployment while the owner Machine is not deleting, so an operation tag on
+// the host belongs to a previous occupant and is removed below; keeping
+// maintenance and noschedule because of it would exclude the host from
+// placement permanently.
 //
 // Anything else is a leftover from a previous occupant, which is what this
 // cleanup exists to remove.
-func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine, hostTags []string) map[string]bool {
+func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine) map[string]bool {
 	skip := map[string]bool{}
 	if maasMachine == nil {
 		return skip
@@ -1096,15 +1101,8 @@ func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine, hostTags []string
 		skip[maintenance.TagHostMaintenance] = true
 		skip[maintenance.TagHostNoSchedule] = true
 	}
-	if ann[NoScheduleUnhealthyAnnotation] != "" {
+	if ann[NoScheduleUnhealthyOwnedAnnotation] != "" {
 		skip[maintenance.TagHostNoSchedule] = true
-	}
-	for _, t := range hostTags {
-		if strings.HasPrefix(t, maintenance.TagHostOpPrefix) {
-			skip[maintenance.TagHostMaintenance] = true
-			skip[maintenance.TagHostNoSchedule] = true
-			break
-		}
 	}
 	return skip
 }

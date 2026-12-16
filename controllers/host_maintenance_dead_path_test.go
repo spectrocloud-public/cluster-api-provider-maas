@@ -11,8 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
-	conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -107,7 +107,10 @@ func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv mainte
 		EvacuationTimeout:   time.Hour,
 		DeadHostMinSamples:  1,
 		DeadHostOffSamples:  1,
-		newTagService:       func(string) (maintenance.TagService, error) { return tags, nil },
+		// Tests evaluate back to back; the per-host throttle has its own test.
+		deadHostEvalInterval: -1,
+		Recorder:             record.NewFakeRecorder(100),
+		newTagService:        func(string) (maintenance.TagService, error) { return tags, nil },
 	}
 	// Single-shot policy by default so existing tests need one evaluation. The
 	// sampling defaults are covered by their own tests.
@@ -526,9 +529,10 @@ func TestEvaluateDeadHostBMCPoweredOffPublishes(t *testing.T) {
 	if !addedTag(tags.added, "host/"+maintenance.TagHostDead) {
 		t.Fatalf("host-dead not published: %v", tags.added)
 	}
-	cond := conditions.Get(mm, infrav1beta1.HostEvacuationReadyCondition)
-	if cond == nil || !strings.Contains(cond.Message, "BMC reports off") {
-		t.Fatalf("the condition must name the powered-off evidence: %+v", cond)
+	// The evaluator names the evidence in the HostDead event; the condition is
+	// written by reconcileDeadHost.
+	if ev := drainEvents(r); !strings.Contains(ev, "BMC reports off") {
+		t.Fatalf("the HostDead event must name the powered-off evidence: %s", ev)
 	}
 }
 
@@ -565,9 +569,10 @@ func TestEvaluateDeadHostBMCUnreachableWithGuardPublishes(t *testing.T) {
 	if !addedTag(tags.added, "host/"+maintenance.TagHostDead) {
 		t.Fatalf("host-dead not published: %v", tags.added)
 	}
-	cond := conditions.Get(mm, infrav1beta1.HostEvacuationReadyCondition)
-	if cond == nil || !strings.Contains(cond.Message, "BMC unreachable") {
-		t.Fatalf("the condition must name the BMC evidence: %+v", cond)
+	// The evaluator names the evidence in the HostDead event; the condition is
+	// written by reconcileDeadHost.
+	if ev := drainEvents(r); !strings.Contains(ev, "BMC unreachable") {
+		t.Fatalf("the HostDead event must name the BMC evidence: %s", ev)
 	}
 }
 
@@ -1103,4 +1108,85 @@ func names(ms []*infrav1beta1.MaasMachine) []string {
 		out = append(out, m.Name)
 	}
 	return out
+}
+
+func drainEvents(r *HMCMaintenanceReconciler) string {
+	fr, ok := r.Recorder.(*record.FakeRecorder)
+	if !ok {
+		return ""
+	}
+	var out []string
+	for {
+		select {
+		case e := <-fr.Events:
+			out = append(out, e)
+		default:
+			return strings.Join(out, "\n")
+		}
+	}
+}
+
+// A pending evaluation is not repeated within the check interval, so writing the
+// record (which re-enqueues the host) does not turn back-to-back reconciles into
+// consecutive samples.
+func TestEvaluateDeadHostThrottlesWithinInterval(t *testing.T) {
+	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.deadHostEvalInterval = time.Hour
+	r.DeadHostMinSamples = 3
+	probes := 0
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
+
+	if _, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !pending {
+		t.Fatalf("first evaluation must pend: err=%v", err)
+	}
+	first := mm.Annotations[DeadHostEvaluationAnnotation]
+	for i := 0; i < 3; i++ {
+		if _, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !pending {
+			t.Fatalf("throttled evaluation must stay pending: err=%v", err)
+		}
+	}
+	if probes != 1 {
+		t.Fatalf("throttled evaluations must not probe again, probes=%d", probes)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; got != first {
+		t.Fatalf("throttled evaluations must not rewrite the record:\n%s\n%s", first, got)
+	}
+}
+
+// Sample counters stop growing once satisfied, so unchanged evidence keeps the
+// record stable.
+func TestEvaluateDeadHostSampleCountersAreCapped(t *testing.T) {
+	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+	r.DeadHostMinSamples = 2
+	r.DeadHostGracePeriod = time.Hour
+	for i := 0; i < 5; i++ {
+		if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := previousEvaluation(mm); got.GraceSamples != 2 {
+		t.Fatalf("grace samples = %d, want capped at 2", got.GraceSamples)
+	}
+}
+
+// With publication disabled, an existing verdict is neither published nor
+// cleared: recovering evidence must not strip leave-allocated protection.
+func TestEvaluateDeadHostDryRunKeepsExistingVerdict(t *testing.T) {
+	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
+	mm.Annotations[HostDeadAnnotation] = "op-existing"
+	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) { p.DryRun = true })
+
+	dead, pending, _, _, err := r.evaluateDeadHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard())
+	if err != nil || dead || !pending {
+		t.Fatalf("dry run must hold an existing verdict pending: dead=%v pending=%v err=%v", dead, pending, err)
+	}
+	if mm.Annotations[HostDeadAnnotation] != "op-existing" {
+		t.Fatal("dry run must not clear the existing verdict")
+	}
+	if len(tags.removed) != 0 {
+		t.Fatalf("dry run must not remove tags: %v", tags.removed)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; !strings.Contains(got, "held: node healthy") {
+		t.Fatalf("record must show the hold: %s", got)
+	}
 }

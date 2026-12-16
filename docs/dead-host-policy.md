@@ -11,8 +11,11 @@ The policy is optional: with no ConfigMap the code defaults apply.
   namespace, labelled `app.kubernetes.io/managed-by: palette` and owned by the
   `SpectroCluster`. Removing the key deletes the ConfigMap; a ConfigMap Palette does
   not own is left alone.
-- **Manual:** create the same ConfigMap beside the CAPMAAS controller. It is read on
-  every evaluation, so changes need no restart.
+- **Manual:** create the same ConfigMap in the namespace of the host `MaasMachine`
+  objects it should govern (the cluster namespace in Palette deployments). The
+  policy is looked up in the evaluated MaasMachine's namespace, not the controller's;
+  a ConfigMap elsewhere is ignored, including its `dryRun`. It is read on every
+  evaluation, so changes need no restart.
 
 Only what you set is needed; omitted fields fall back to defaults. Unknown fields
 (including keys from earlier schemas) are reported in the controller log.
