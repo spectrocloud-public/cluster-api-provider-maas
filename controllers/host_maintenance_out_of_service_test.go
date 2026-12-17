@@ -28,11 +28,11 @@ func TestNodeUnreachableSignal(t *testing.T) {
 	}{
 		{name: "missing condition proves nothing", want: false},
 		{name: "healthy", cond: &metav1.Condition{Status: metav1.ConditionTrue}, want: false},
-		{name: "connection down is not an unreachable signal", cond: &metav1.Condition{
+		{name: "connection down is not an out-of-service signal", cond: &metav1.Condition{
 			Status: metav1.ConditionFalse, Reason: clusterv1.MachineNodeConnectionDownReason,
 		}, want: false},
-		{name: "false is an unreachable signal", cond: &metav1.Condition{Status: metav1.ConditionFalse}, want: true},
-		{name: "unknown is an unreachable signal", cond: &metav1.Condition{Status: metav1.ConditionUnknown}, want: true},
+		{name: "false is an out-of-service signal", cond: &metav1.Condition{Status: metav1.ConditionFalse}, want: true},
+		{name: "unknown is an out-of-service signal", cond: &metav1.Condition{Status: metav1.ConditionUnknown}, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,7 +75,7 @@ func TestLXDUnreachableSignal(t *testing.T) {
 	}
 }
 
-func TestReconcileDeleteLeavesUnreachableHostAllocated(t *testing.T) {
+func TestReconcileDeleteLeavesOutOfServiceHostAllocated(t *testing.T) {
 	g := NewGomegaWithT(t)
 	scheme := hmcTestScheme(t)
 	mm := &infrav1beta1.MaasMachine{
@@ -83,7 +83,7 @@ func TestReconcileDeleteLeavesUnreachableHostAllocated(t *testing.T) {
 			Name:        "host",
 			Namespace:   "default",
 			Finalizers:  []string{infrav1beta1.MachineFinalizer},
-			Annotations: map[string]string{HostUnreachableAnnotation: "unreachable-op"},
+			Annotations: map[string]string{HostOutOfServiceAnnotation: "out-of-service-op"},
 		},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
 	}
@@ -111,9 +111,9 @@ func TestReconcileDeleteLeavesUnreachableHostAllocated(t *testing.T) {
 	g.Expect(cond.Message).To(ContainSubstring("host-1"))
 	select {
 	case event := <-recorder.Events:
-		g.Expect(event).To(ContainSubstring(HostUnreachableEvent))
+		g.Expect(event).To(ContainSubstring(HostOutOfServiceEvent))
 	default:
-		t.Fatal("expected a HostUnreachable event")
+		t.Fatal("expected a HostOutOfService event")
 	}
 }
 

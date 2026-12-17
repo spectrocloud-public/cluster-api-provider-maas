@@ -33,7 +33,7 @@ const bmcProbeTimeout = 30 * time.Second
 // that host's LXD REST API. A 2xx proves the API is reachable; a 5xx, timeout or
 // connection failure proves it is not.
 //
-// This replaces reading cached machine power states for the unreachable-host LXD
+// This replaces reading cached machine power states for the out-of-service host LXD
 // signal: MAAS reports the last value it saw, so a stopped or unreachable LXD
 // does not change power_state at all.
 func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, systemID string, timeout time.Duration, unavailable []int) (bool, error) {
@@ -53,7 +53,7 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 
 	// The vm-host API is keyed by the pod's numeric id, not by the host machine's
 	// system id. Resolve it first; a host without a vm-host record has no LXD API
-	// to be unreachable, which must not produce an unreachable verdict.
+	// to be unreachable, which must not produce an out-of-service verdict.
 	podID, isVMHost, err := resolveVMHostPodID(ctx, endpoint, apiKey, systemID)
 	if err != nil {
 		return false, err
@@ -92,7 +92,7 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 		return true, nil
 	case resp.StatusCode == http.StatusNotFound:
 		// No vm-host record for this machine, so there is no LXD API to be
-		// unreachable. Do not turn that into an unreachable verdict.
+		// unreachable. Do not turn that into an out-of-service verdict.
 		return true, nil
 	case statusIn(unavailable, resp.StatusCode):
 		return false, nil
@@ -155,7 +155,7 @@ const (
 	// bmcOn means the power controller answered "on": the hardware is alive.
 	bmcOn
 	// bmcOff means the power controller answered "off": the host is not running.
-	// That is unreachable-host evidence, and because the power controller answered, the
+	// That is out-of-service host evidence, and because the power controller answered, the
 	// management path itself is healthy.
 	bmcOff
 	// bmcUnreachable means MAAS reported that the power query failed.

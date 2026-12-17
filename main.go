@@ -64,19 +64,19 @@ var (
 	watchNamespace       string
 	clusterRole          string
 
-	hmcEvacuationTimeout          time.Duration
-	hmcUnhealthyNoScheduleAfter   time.Duration
-	hmcUnreachableHostGracePeriod time.Duration
+	hmcEvacuationTimeout           time.Duration
+	hmcUnhealthyNoScheduleAfter    time.Duration
+	hmcOutOfServiceHostGracePeriod time.Duration
 
-	hmcUnreachableHostLXDProbe bool
-	hmcUnreachableHostBMCProbe bool
-	hmcUnreachableHostVerdict  bool
+	hmcOutOfServiceHostLXDProbe bool
+	hmcOutOfServiceHostBMCProbe bool
+	hmcOutOfServiceHostVerdict  bool
 
-	releaseAPITimeout             time.Duration
-	releaseRetryBudget            time.Duration
-	orphanOnUnreachableHost       bool
-	unreachableParentReleaseGrace time.Duration
-	markUnreachableHostBroken     bool
+	releaseAPITimeout              time.Duration
+	releaseRetryBudget             time.Duration
+	orphanOnOutOfServiceHost       bool
+	outOfServiceParentReleaseGrace time.Duration
+	markOutOfServiceHostBroken     bool
 )
 
 const (
@@ -101,11 +101,11 @@ func main() {
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.Parse()
 
-	// The unreachable-host policy ConfigMap is the primary configuration surface. These
+	// The out-of-service host policy ConfigMap is the primary configuration surface. These
 	// flags are explicit per-process overrides, so a defaulted flag must not mask
 	// the ConfigMap: keep them only when the operator actually passed them.
-	if !pflag.CommandLine.Changed("hmc-unreachable-host-grace-period") {
-		hmcUnreachableHostGracePeriod = 0
+	if !pflag.CommandLine.Changed("hmc-out-of-service-host-grace-period") {
+		hmcOutOfServiceHostGracePeriod = 0
 	}
 	if !pflag.CommandLine.Changed("hmc-evacuation-timeout") {
 		hmcEvacuationTimeout = 0
@@ -220,11 +220,11 @@ func main() {
 			Recorder: mgr.GetEventRecorderFor("maasmachine-controller"),
 			Tracker:  clusterCache,
 
-			ReleaseAPITimeout:             releaseAPITimeout,
-			ReleaseRetryBudget:            releaseRetryBudget,
-			OrphanOnUnreachableHost:       orphanOnUnreachableHost,
-			UnreachableParentReleaseGrace: unreachableParentReleaseGrace,
-			MarkUnreachableHostBroken:     markUnreachableHostBroken,
+			ReleaseAPITimeout:              releaseAPITimeout,
+			ReleaseRetryBudget:             releaseRetryBudget,
+			OrphanOnOutOfServiceHost:       orphanOnOutOfServiceHost,
+			OutOfServiceParentReleaseGrace: outOfServiceParentReleaseGrace,
+			MarkOutOfServiceHostBroken:     markOutOfServiceHostBroken,
 		}).SetupWithManager(ctx, mgr, concurrency(machineConcurrency)); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "MaasMachine")
 			os.Exit(1)
@@ -256,15 +256,15 @@ func main() {
 		// PCP-5336: Wire HMC controller when cluster-role is set to hcp
 		if clusterRole == HCPClusterRoleValue {
 			if err := (&controllers.HMCMaintenanceReconciler{
-				Client:                         mgr.GetClient(),
-				Log:                            ctrl.Log.WithName("controllers").WithName("HMC"),
-				Scheme:                         mgr.GetScheme(),
-				EvacuationTimeout:              hmcEvacuationTimeout,
-				UnhealthyNoScheduleAfter:       hmcUnhealthyNoScheduleAfter,
-				UnreachableHostGracePeriod:     hmcUnreachableHostGracePeriod,
-				UnreachableHostLXDProbe:        hmcUnreachableHostLXDProbe,
-				UnreachableHostBMCProbe:        hmcUnreachableHostBMCProbe,
-				UnreachableHostVerdictDisabled: !hmcUnreachableHostVerdict,
+				Client:                          mgr.GetClient(),
+				Log:                             ctrl.Log.WithName("controllers").WithName("HMC"),
+				Scheme:                          mgr.GetScheme(),
+				EvacuationTimeout:               hmcEvacuationTimeout,
+				UnhealthyNoScheduleAfter:        hmcUnhealthyNoScheduleAfter,
+				OutOfServiceHostGracePeriod:     hmcOutOfServiceHostGracePeriod,
+				OutOfServiceHostLXDProbe:        hmcOutOfServiceHostLXDProbe,
+				OutOfServiceHostBMCProbe:        hmcOutOfServiceHostBMCProbe,
+				OutOfServiceHostVerdictDisabled: !hmcOutOfServiceHostVerdict,
 			}).SetupWithManager(ctx, mgr, concurrency(1)); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "HMC")
 				os.Exit(1)
@@ -324,25 +324,25 @@ func initFlags(fs *pflag.FlagSet) {
 		"How long HMC waits for evacuation gates before halting with EvacuationTimedOut.")
 	fs.DurationVar(&hmcUnhealthyNoScheduleAfter, "hmc-unhealthy-noschedule-after", 5*time.Minute,
 		"How long NodeHealthy may be False or Unknown before HMC adds maas-lxd-host-noschedule.")
-	fs.BoolVar(&hmcUnreachableHostLXDProbe, "hmc-unreachable-host-lxd-probe", false,
+	fs.BoolVar(&hmcOutOfServiceHostLXDProbe, "hmc-out-of-service-host-lxd-probe", false,
 		"(Override) Force lxd.lxdHealthCheckMethod=refreshHost (the vm-host refresh that contacts the host's LXD API); otherwise the ConfigMap lxd.lxdHealthCheckMethod decides (default vmPowerState).")
-	fs.BoolVar(&hmcUnreachableHostVerdict, "hmc-unreachable-host-verdict", true,
-		"Publish the unreachable-host verdict. false is a dry run: gates still run and are recorded in the unreachable-host-evaluation annotation, nothing is published, and a host that would have been declared unreachable is held pending instead of released.")
-	fs.BoolVar(&hmcUnreachableHostBMCProbe, "hmc-unreachable-host-bmc-probe", false,
+	fs.BoolVar(&hmcOutOfServiceHostVerdict, "hmc-out-of-service-host-verdict", true,
+		"Publish the out-of-service host verdict. false is a dry run: gates still run and are recorded in the out-of-service-host-evaluation annotation, nothing is published, and a host that would have been declared out of service is held pending instead of released.")
+	fs.BoolVar(&hmcOutOfServiceHostBMCProbe, "hmc-out-of-service-host-bmc-probe", false,
 		"(Override) Force the BMC check on; otherwise the ConfigMap bmc.enable decides (default on). With the check on, a BMC reporting on clears the verdict, off is evidence the host is down, and an unreachable BMC counts only when another host's BMC answers.")
-	fs.DurationVar(&hmcUnreachableHostGracePeriod, "hmc-unreachable-host-grace-period", 10*time.Minute,
-		"(Override) How long the unreachable-host signals must hold before HMC publishes the verdict; the ConfigMap gracePeriod is used unless this flag is set.")
+	fs.DurationVar(&hmcOutOfServiceHostGracePeriod, "hmc-out-of-service-host-grace-period", 10*time.Minute,
+		"(Override) How long the out-of-service host signals must hold before HMC publishes the verdict; the ConfigMap gracePeriod is used unless this flag is set.")
 
 	fs.DurationVar(&releaseAPITimeout, "maas-api-timeout", 2*time.Minute,
 		"Per-call MAAS API timeout for release, reads, lists and deletes.")
 	fs.DurationVar(&releaseRetryBudget, "release-retry-budget", 30*time.Minute,
 		"After this, release moves to severity Error and emits ReleaseStuck once.")
-	fs.BoolVar(&orphanOnUnreachableHost, "lxd-orphan-on-unreachable-host", true,
-		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on an unreachable parent.")
-	fs.DurationVar(&unreachableParentReleaseGrace, "unreachable-parent-release-grace", 10*time.Minute,
-		"How long a release must keep failing on an unreachable parent before it is orphaned. The orphan happens at the first release poll after this time.")
-	fs.BoolVar(&markUnreachableHostBroken, "hmc-unreachable-host-mark-broken", true,
-		"Mark an unreachable host Broken in MAAS when its evacuation completes, with the opID in the MAAS comment. MAAS releases and powers off a Deployed machine it marks Broken. Set false to leave the host allocated and untouched.")
+	fs.BoolVar(&orphanOnOutOfServiceHost, "lxd-orphan-on-out-of-service-host", true,
+		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on an out-of-service parent.")
+	fs.DurationVar(&outOfServiceParentReleaseGrace, "out-of-service-parent-release-grace", 10*time.Minute,
+		"How long a release must keep failing on an out-of-service parent before it is orphaned. The orphan happens at the first release poll after this time.")
+	fs.BoolVar(&markOutOfServiceHostBroken, "hmc-out-of-service-host-mark-broken", true,
+		"Mark an out-of-service host Broken in MAAS when its evacuation completes, with the opID in the MAAS comment. MAAS releases and powers off a Deployed machine it marks Broken. Set false to leave the host allocated and untouched.")
 
 	feature.MutableGates.AddFlag(fs)
 }

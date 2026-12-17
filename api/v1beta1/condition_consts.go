@@ -115,7 +115,7 @@ const (
 // PCP-7843 only wires the reasons the current HMC can determine:
 // VMsRemaining, WaitingForReplacement, EvacuationCheckFailed and
 // EvacuationComplete. The remaining reasons are defined now so later slices
-// (session ownership, unreachable-host verdict, timeout, skip-evacuation) share one
+// (session ownership, out-of-service host verdict, timeout, skip-evacuation) share one
 // vocabulary; they are not set by this change.
 const (
 	// HostEvacuationReadyCondition reports whether the host is ready to be released.
@@ -136,7 +136,7 @@ const (
 
 	// Reserved for later slices.
 	HostEvacuationWaitingForSessionReason = "WaitingForSession"
-	HostEvacuationHostUnreachableReason   = "HostUnreachable"
+	HostEvacuationHostOutOfServiceReason  = "HostOutOfService"
 	HostEvacuationTimedOutReason          = "EvacuationTimedOut"
 	HostEvacuationSkipRequestedReason     = "SkipEvacuationRequested"
 )
@@ -161,15 +161,15 @@ const (
 	// ReleaseCompleteReason means the VM was released or its record was removed.
 	ReleaseCompleteReason = "ReleaseComplete"
 
-	// OrphanedOnUnreachableParentReason means the finalizer was released and the MAAS
-	// record was left behind because release kept failing on an unreachable parent.
-	OrphanedOnUnreachableParentReason = "OrphanedOnUnreachableParent"
+	// OrphanedOnOutOfServiceParentReason means the finalizer was released and the MAAS
+	// record was left behind because release kept failing on an out-of-service parent.
+	OrphanedOnOutOfServiceParentReason = "OrphanedOnOutOfServiceParent"
 
-	// HostLeftAllocatedReason means an unreachable HCP host was left Deployed and owned
+	// HostLeftAllocatedReason means an out-of-service HCP host was left Deployed and owned
 	// instead of being released or marked Broken.
 	HostLeftAllocatedReason = "HostLeftAllocated"
 
-	// HostMarkedBrokenReason means an unreachable HCP host was marked Broken in
+	// HostMarkedBrokenReason means an out-of-service HCP host was marked Broken in
 	// MAAS when its evacuation completed. MAAS releases a Deployed machine it marks
 	// Broken, which powers it off; the message says whether power-off was confirmed.
 	HostMarkedBrokenReason = "HostMarkedBroken"

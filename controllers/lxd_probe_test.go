@@ -111,7 +111,7 @@ func TestBMCProbeReachable(t *testing.T) {
 }
 
 // A host that lost power still has a BMC answering "off" on standby: that is
-// unreachable-host evidence, not "host alive".
+// out-of-service host evidence, not "host alive".
 func TestBMCProbePoweredOff(t *testing.T) {
 	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
 		_, _ = w.Write([]byte(`{"state":"off"}`))

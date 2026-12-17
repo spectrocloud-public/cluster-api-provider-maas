@@ -18,7 +18,7 @@ import (
 )
 
 // verdictRow is one line of the decision table: the gate configuration and the
-// expected outcome. Every row runs the real evaluateUnreachableHost.
+// expected outcome. Every row runs the real evaluateOutOfServiceHost.
 type verdictRow struct {
 	name string
 
@@ -40,12 +40,12 @@ type verdictRow struct {
 	enabled     bool
 	minSamples  int
 
-	wantUnreachable bool
-	wantPending     bool
-	wantOutcome     string
+	wantOutOfService bool
+	wantPending      bool
+	wantOutcome      string
 }
 
-func TestUnreachableHostDecisionTable(t *testing.T) {
+func TestOutOfServiceHostDecisionTable(t *testing.T) {
 	base := verdictRow{
 		node: "unreachable", lxdEnabled: true, lxdProbe: false, lxdCached: "on",
 		bmcEnabled: true, powerType: "ipmi",
@@ -56,7 +56,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 		func() verdictRow {
 			r := base
 			r.name = "all gates pass, bmc off"
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -86,7 +86,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "lxd disabled publishes on the rest"
 			r.lxdEnabled = false
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -102,7 +102,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r.name = "bmc check off: an on BMC is not consulted"
 			r.bmc = bmcOn
 			r.bmcEnabled = false
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -110,7 +110,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "bmc unreachable, guard met"
 			r.bmc = bmcUnreachable
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -134,7 +134,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "untrusted power type skipped"
 			r.powerType = "manual"
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -151,7 +151,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r.name = "off samples accumulated publishes"
 			r.offSamples = 2
 			r.priorOff = true
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -175,7 +175,7 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 			r.name = "rack guard disabled publishes"
 			r.rackOn = false
 			r.rackPeers = 0
-			r.wantUnreachable = true
+			r.wantOutOfService = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -198,13 +198,13 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			unreachable, pending, outcome, err := runVerdictRow(t, row)
+			outOfService, pending, outcome, err := runVerdictRow(t, row)
 			// An unknown probe is an error by design; the row still expects pending.
 			if err != nil && !(row.bmcUnknown && row.wantPending) {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if unreachable != row.wantUnreachable || pending != row.wantPending {
-				t.Fatalf("unreachable=%v pending=%v, want unreachable=%v pending=%v (outcome=%q)", unreachable, pending, row.wantUnreachable, row.wantPending, outcome)
+			if outOfService != row.wantOutOfService || pending != row.wantPending {
+				t.Fatalf("outOfService=%v pending=%v, want outOfService=%v pending=%v (outcome=%q)", outOfService, pending, row.wantOutOfService, row.wantPending, outcome)
 			}
 			if row.wantOutcome != "" && !strings.Contains(outcome, row.wantOutcome) {
 				t.Fatalf("outcome %q does not contain %q", outcome, row.wantOutcome)
@@ -214,17 +214,17 @@ func TestUnreachableHostDecisionTable(t *testing.T) {
 }
 
 // runVerdictRow builds the world for one row and runs the evaluator once.
-func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, outcome string, err error) {
+func runVerdictRow(t *testing.T, row verdictRow) (outOfService, pending bool, outcome string, err error) {
 	t.Helper()
 	sys := "host"
 	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
 	mm := &infrav1beta1.MaasMachine{
 		ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "ns",
-			Annotations: map[string]string{HostUnreachableSinceAnnotation: old}},
+			Annotations: map[string]string{HostOutOfServiceSinceAnnotation: old}},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys},
 	}
 	if row.priorOff {
-		mm.Annotations[UnreachableHostEvaluationAnnotation] = fmt.Sprintf(`{"bmc":"off","bmcOffSamples":%d,"since":%q,"outcome":"pending: BMC off samples"}`, 1, old)
+		mm.Annotations[OutOfServiceHostEvaluationAnnotation] = fmt.Sprintf(`{"bmc":"off","bmcOffSamples":%d,"since":%q,"outcome":"pending: BMC off samples"}`, 1, old)
 	}
 	objects := []*infrav1beta1.MaasMachine{mm}
 
@@ -244,15 +244,15 @@ func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, out
 		builder = builder.WithObjects(o)
 	}
 	inv := &fakeInventory{vms: vms}
-	tags := &unreachablePathTags{}
+	tags := &outOfServicePathTags{}
 	c := builder.Build()
 	r := &HMCMaintenanceReconciler{
-		Client: c, Log: logr.Discard(), UnreachableHostGracePeriod: time.Minute,
-		EvacuationTimeout: time.Hour, UnreachableHostBMCProbe: row.bmcEnabled,
+		Client: c, Log: logr.Discard(), OutOfServiceHostGracePeriod: time.Minute,
+		EvacuationTimeout: time.Hour, OutOfServiceHostBMCProbe: row.bmcEnabled,
 		newTagService: func(string) (maintenance.TagService, error) { return tags, nil },
 	}
-	r.unreachableHostPolicy = func(context.Context, string) (maintenance.UnreachableHostPolicy, []string) {
-		p := maintenance.DefaultUnreachableHostPolicy()
+	r.outOfServiceHostPolicy = func(context.Context, string) (maintenance.OutOfServiceHostPolicy, []string) {
+		p := maintenance.DefaultOutOfServiceHostPolicy()
 		p.DryRun = !row.enabled
 		p.LXD.Enable = row.lxdEnabled
 		if row.lxdEnabled {
@@ -265,8 +265,8 @@ func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, out
 		return p, nil
 	}
 	r.peerLXDProbe = func(context.Context, string) (bool, error) { return !row.peerLxdDown, nil }
-	r.UnreachableHostOffSamples = row.offSamples
-	r.UnreachableHostMinSamples = row.minSamples
+	r.OutOfServiceHostOffSamples = row.offSamples
+	r.OutOfServiceHostMinSamples = row.minSamples
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: row.powerType}}
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return row.lxdProbe, nil }
 	r.bmcProbe = func(_ context.Context, _, sid string) (bmcState, error) {
@@ -282,7 +282,7 @@ func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, out
 		return row.bmc, nil
 	}
 
-	machine := unreachableNodeMachine()
+	machine := outOfServiceNodeMachine()
 	switch row.node {
 	case "healthy":
 		machine = healthyMachine()
@@ -290,10 +290,10 @@ func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, out
 		machine = &clusterv1.Machine{}
 	}
 	svc := &HostMaintenanceService{client: c, namespace: "ns", tagService: tags, inventoryService: inv}
-	unreachable, pending, _, _, err = r.evaluateUnreachableHost(context.Background(), mm, machine, svc, "host", logr.Discard())
+	outOfService, pending, _, _, err = r.evaluateOutOfServiceHost(context.Background(), mm, machine, svc, "host", logr.Discard())
 	outcome = ""
-	if raw, ok := mm.Annotations[UnreachableHostEvaluationAnnotation]; ok {
+	if raw, ok := mm.Annotations[OutOfServiceHostEvaluationAnnotation]; ok {
 		outcome = raw
 	}
-	return unreachable, pending, outcome, err
+	return outOfService, pending, outcome, err
 }

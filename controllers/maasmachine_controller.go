@@ -97,14 +97,14 @@ type MaasMachineReconciler struct {
 	evacuationState evacuationStateTracker
 
 	// Release policy. Zero values fall back to maint.DefaultReleaseConfig.
-	ReleaseAPITimeout             time.Duration
-	ReleaseRetryBudget            time.Duration
-	OrphanOnUnreachableHost       bool
-	UnreachableParentReleaseGrace time.Duration
+	ReleaseAPITimeout              time.Duration
+	ReleaseRetryBudget             time.Duration
+	OrphanOnOutOfServiceHost       bool
+	OutOfServiceParentReleaseGrace time.Duration
 
-	// MarkUnreachableHostBroken marks an unreachable host Broken in MAAS when its
+	// MarkOutOfServiceHostBroken marks an out-of-service host Broken in MAAS when its
 	// evacuation completes. MAAS then releases and powers it off.
-	MarkUnreachableHostBroken bool
+	MarkOutOfServiceHostBroken bool
 	// brokenMarker is the test seam for marking a host Broken; nil uses MAAS.
 	brokenMarker func(*scope.MachineScope) hostBrokenMarker
 
@@ -229,7 +229,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	// Once this controller has released its own finalizer it must stop acting on
 	// the machine, even when another finalizer keeps the object around. A later
 	// reconcile would otherwise release the VM and delete the MAAS record that
-	// orphaning (OrphanedOnUnreachableParent) promises to preserve.
+	// orphaning (OrphanedOnOutOfServiceParent) promises to preserve.
 	if !controllerutil.ContainsFinalizer(maasMachine, infrav1beta1.MachineFinalizer) {
 		return ctrl.Result{}, nil
 	}
@@ -269,19 +269,19 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	// An unreachable HCP host is never released through the normal path. With
-	// MarkUnreachableHostBroken it is marked Broken in MAAS (which releases and
+	// An out-of-service HCP host is never released through the normal path. With
+	// MarkOutOfServiceHostBroken it is marked Broken in MAAS (which releases and
 	// powers it off); otherwise it is left allocated. Either way the admin retires
 	// it through the runbook.
-	if hostUnreachableOp := maasMachine.Annotations[HostUnreachableAnnotation]; hostUnreachableOp != "" {
+	if hostOutOfServiceOp := maasMachine.Annotations[HostOutOfServiceAnnotation]; hostOutOfServiceOp != "" {
 		systemID := ""
 		if maasMachine.Spec.SystemID != nil {
 			systemID = *maasMachine.Spec.SystemID
 		}
 		reason := infrav1beta1.HostLeftAllocatedReason
-		msg := fmt.Sprintf("unreachable host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostUnreachableOp)
-		if r.MarkUnreachableHostBroken && systemID != "" {
-			wait, done, outcome := r.markUnreachableHostBroken(ctx, machineScope, systemID, hostUnreachableOp)
+		msg := fmt.Sprintf("out-of-service host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostOutOfServiceOp)
+		if r.MarkOutOfServiceHostBroken && systemID != "" {
+			wait, done, outcome := r.markOutOfServiceHostBroken(ctx, machineScope, systemID, hostOutOfServiceOp)
 			if !done {
 				return ctrl.Result{RequeueAfter: wait}, nil
 			}
@@ -295,12 +295,12 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 		if r.Recorder != nil {
-			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostUnreachable", "%s", msg)
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostOutOfService", "%s", msg)
 		}
 		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
 		controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
 		if err := r.Patch(ctx, maasMachine, finalizerPatch); err != nil {
-			machineScope.Error(err, "failed to remove Machine finalizer for unreachable host")
+			machineScope.Error(err, "failed to remove Machine finalizer for out-of-service host")
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
@@ -541,13 +541,13 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
-	// A host under an unreachable-host verdict is left allocated for an operator. Normal
+	// A host under an out-of-service host verdict is left allocated for an operator. Normal
 	// reconciliation must not power it on, deploy to it or rewrite its tags; the
 	// deletion path owns finalizer removal. HMC can publish the verdict while the
 	// owner Machine is already deleting but this MaasMachine is not yet, so this
 	// cannot key off a deletionTimestamp.
-	if maasMachine.Annotations[HostUnreachableAnnotation] != "" {
-		machineScope.Info("Host is under an unreachable-host verdict; leaving it allocated")
+	if maasMachine.Annotations[HostOutOfServiceAnnotation] != "" {
+		machineScope.Info("Host is under an out-of-service host verdict; leaving it allocated")
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
@@ -1026,13 +1026,13 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	maintenanceTags := []string{
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
-		maintenance.TagHostUnreachable,
+		maintenance.TagHostOutOfService,
 		maintenance.TagVMControlPlane, // VM control plane tag
 	}
 
 	// A Deployed host is not automatically a clean one. HMC deliberately holds
 	// tags on hosts that stay Deployed: an unhealthy host carries noschedule,
-	// and an unreachable host left allocated carries host-unreachable plus maintenance and
+	// and an out-of-service host left allocated carries host-out-of-service plus maintenance and
 	// noschedule. Removing those here would fight HMC and strip the tag within
 	// one reconcile. Only tags with no current owner are stale.
 	skip := staleTagExemptions(machineScope.MaasMachine)
@@ -1091,7 +1091,7 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 // owner and so must not be treated as stale leftovers.
 //
 // A tag is owned when:
-//   - the host is under an unreachable-host verdict (HostUnreachableAnnotation): host-unreachable,
+//   - the host is under an out-of-service host verdict (HostOutOfServiceAnnotation): host-out-of-service,
 //     maintenance and noschedule all belong to that verdict;
 //   - HMC itself added noschedule because the node was unhealthy
 //     (NoScheduleUnhealthyOwnedAnnotation). The observation clock alone is not
@@ -1112,8 +1112,8 @@ func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine) map[string]bool {
 	}
 	ann := maasMachine.Annotations
 
-	if ann[HostUnreachableAnnotation] != "" {
-		skip[maintenance.TagHostUnreachable] = true
+	if ann[HostOutOfServiceAnnotation] != "" {
+		skip[maintenance.TagHostOutOfService] = true
 		skip[maintenance.TagHostMaintenance] = true
 		skip[maintenance.TagHostNoSchedule] = true
 	}

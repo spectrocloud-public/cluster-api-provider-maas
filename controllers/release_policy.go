@@ -50,7 +50,7 @@ const (
 	// ReleaseStuckEvent is emitted once when the retry budget is exhausted.
 	ReleaseStuckEvent = "ReleaseStuck"
 	// VMRecordOrphanedEvent marks a VM whose finalizer was released but whose
-	// MAAS record was left behind on an unreachable parent.
+	// MAAS record was left behind on an out-of-service parent.
 	VMRecordOrphanedEvent = "VMRecordOrphaned"
 )
 
@@ -105,16 +105,16 @@ func (r *MaasMachineReconciler) releaseConfig() maint.ReleaseConfig {
 	if r.ReleaseRetryBudget > 0 {
 		cfg.RetryBudget = r.ReleaseRetryBudget
 	}
-	if r.UnreachableParentReleaseGrace > 0 {
-		cfg.UnreachableParentReleaseGrace = r.UnreachableParentReleaseGrace
+	if r.OutOfServiceParentReleaseGrace > 0 {
+		cfg.OutOfServiceParentReleaseGrace = r.OutOfServiceParentReleaseGrace
 	}
-	cfg.OrphanOnUnreachableHost = r.OrphanOnUnreachableHost
+	cfg.OrphanOnOutOfServiceHost = r.OrphanOnOutOfServiceHost
 	return cfg
 }
 
 // releaseMachineWithPolicy submits at most one release per reconcile, then
 // polls state, applies jittered retries, raises a stuck alert, and orphans a
-// VM on an unreachable parent.
+// VM on an out-of-service parent.
 // The bool result reports that the finalizer was released with the MAAS record
 // intentionally left behind.
 func (r *MaasMachineReconciler) releaseMachineWithPolicy(
@@ -253,7 +253,7 @@ func (r *MaasMachineReconciler) handleReleaseResult(
 
 	state := r.recordReleaseAttempt(ctx, mm, class)
 	if r.orphanEligible(machineScope, cfg, state) {
-		if orphaned := r.orphanOnUnreachableParent(ctx, machineScope, machineSvc, m, state, cfg, err); orphaned {
+		if orphaned := r.orphanOnOutOfServiceParent(ctx, machineScope, machineSvc, m, state, cfg, err); orphaned {
 			return ctrl.Result{}, true, nil
 		}
 	}
@@ -302,23 +302,23 @@ func (r *MaasMachineReconciler) orphanEligible(
 	cfg maint.ReleaseConfig,
 	state releaseAttempts,
 ) bool {
-	if !cfg.OrphanOnUnreachableHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
+	if !cfg.OrphanOnOutOfServiceHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
 		return false
 	}
 	if !eligibleReleaseClass(state.Class) || state.EligibleSince == "" {
 		return false
 	}
 	first, err := time.Parse(time.RFC3339, state.EligibleSince)
-	if err != nil || time.Since(first) < cfg.UnreachableParentReleaseGrace {
+	if err != nil || time.Since(first) < cfg.OutOfServiceParentReleaseGrace {
 		return false
 	}
 	return true
 }
 
-// orphanOnUnreachableParent releases the finalizer and leaves the MAAS record when
+// orphanOnOutOfServiceParent releases the finalizer and leaves the MAAS record when
 // release has kept failing for the grace period and the parent has a second
 // signal: noschedule or a power state other than on.
-func (r *MaasMachineReconciler) orphanOnUnreachableParent(
+func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 	ctx context.Context,
 	machineScope *scope.MachineScope,
 	machineSvc releaseService,
@@ -356,10 +356,10 @@ func (r *MaasMachineReconciler) orphanOnUnreachableParent(
 		tagState = fmt.Sprintf("orphan tag failed: %v", err)
 		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
 	}
-	message := fmt.Sprintf("orphaned VM %s (%s) on unreachable parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
+	message := fmt.Sprintf("orphaned VM %s (%s) on out-of-service parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
 		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
 		tagState, state.Class, state.Count, cause)
-	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnUnreachableParentReason,
+	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnOutOfServiceParentReason,
 		clusterv1.ConditionSeverityWarning, message)
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mm, corev1.EventTypeWarning, VMRecordOrphanedEvent,
@@ -457,7 +457,7 @@ func (r *MaasMachineReconciler) retryPollFailure(
 	cause error,
 ) (ctrl.Result, bool, error) {
 	if r.orphanEligible(machineScope, cfg, state) {
-		if r.orphanOnUnreachableParent(ctx, machineScope, machineSvc, m, state, cfg, cause) {
+		if r.orphanOnOutOfServiceParent(ctx, machineScope, machineSvc, m, state, cfg, cause) {
 			return ctrl.Result{}, true, nil
 		}
 	}

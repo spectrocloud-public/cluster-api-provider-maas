@@ -84,7 +84,7 @@ func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan
 	return &MaasMachineReconciler{
 		Client: c, Log: logr.Discard(), Recorder: record.NewFakeRecorder(20),
 		ReleaseAPITimeout: 2 * time.Minute, ReleaseRetryBudget: 30 * time.Minute,
-		OrphanOnUnreachableHost: orphan, UnreachableParentReleaseGrace: 30 * time.Minute,
+		OrphanOnOutOfServiceHost: orphan, OutOfServiceParentReleaseGrace: 30 * time.Minute,
 	}, mm
 }
 
@@ -208,7 +208,7 @@ func TestReleaseServerErrorRetries(t *testing.T) {
 	}
 }
 
-func TestReleaseOrphanOnUnreachableParent(t *testing.T) {
+func TestReleaseOrphanOnOutOfServiceParent(t *testing.T) {
 	mm := deletingVM("orphan", 31*time.Minute)
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
@@ -230,7 +230,7 @@ func TestReleaseOrphanOnUnreachableParent(t *testing.T) {
 		t.Fatal("finalizer was not removed")
 	}
 	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
-	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnUnreachableParentReason {
+	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnOutOfServiceParentReason {
 		t.Fatalf("condition=%+v", cond)
 	}
 	if svc.tagCalls != 1 || svc.lastTag != maint.TagVMOrphaned {
@@ -367,7 +367,7 @@ func TestReleaseAnnotationWakeHonoursDeadline(t *testing.T) {
 	}
 }
 
-func TestReleaseTimeoutOrphansOnUnreachableParent(t *testing.T) {
+func TestReleaseTimeoutOrphansOnOutOfServiceParent(t *testing.T) {
 	mm := deletingVM("timeout-orphan", 31*time.Minute)
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
@@ -389,7 +389,7 @@ func TestReleaseTimeoutOrphansOnUnreachableParent(t *testing.T) {
 		t.Fatal("finalizer was not removed")
 	}
 	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
-	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnUnreachableParentReason ||
+	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnOutOfServiceParentReason ||
 		!strings.Contains(cond.Message, "timeout") ||
 		!strings.Contains(cond.Message, maint.TagVMOrphaned) {
 		t.Fatalf("condition=%+v", cond)
@@ -572,7 +572,7 @@ func TestReleaseStuckKeepsErrorWhileStillReleasing(t *testing.T) {
 	}
 }
 
-func TestReleaseSubmittedPollOrphansOnUnreachableParent(t *testing.T) {
+func TestReleaseSubmittedPollOrphansOnOutOfServiceParent(t *testing.T) {
 	first := time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
 	mm := deletingVM("poll-orphan", 31*time.Minute)
 	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(

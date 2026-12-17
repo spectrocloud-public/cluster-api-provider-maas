@@ -13,9 +13,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// UnreachableHostMarkBrokenAnnotation records progress of marking an unreachable
+// OutOfServiceHostMarkBrokenAnnotation records progress of marking an out-of-service
 // host Broken in MAAS, so a controller restart resumes instead of starting over.
-const UnreachableHostMarkBrokenAnnotation = "maas.lxd.io/unreachable-host-mark-broken"
+const OutOfServiceHostMarkBrokenAnnotation = "maas.lxd.io/out-of-service-host-mark-broken"
 
 const (
 	// markBrokenRetryWindow bounds how long a failing MarkBroken call is retried
@@ -28,7 +28,7 @@ const (
 	markBrokenPoll        = 15 * time.Second
 )
 
-// hostBrokenMarker is the MAAS surface used to mark an unreachable host Broken.
+// hostBrokenMarker is the MAAS surface used to mark an out-of-service host Broken.
 type hostBrokenMarker interface {
 	MarkBroken(ctx context.Context, systemID, comment string, timeout time.Duration) error
 	PowerAndState(ctx context.Context, systemID string, timeout time.Duration) (string, infrav1beta1.MachineState, error)
@@ -36,7 +36,7 @@ type hostBrokenMarker interface {
 
 var _ hostBrokenMarker = (*maasmachine.Service)(nil)
 
-// markBrokenState is stored in UnreachableHostMarkBrokenAnnotation.
+// markBrokenState is stored in OutOfServiceHostMarkBrokenAnnotation.
 type markBrokenState struct {
 	FirstAttempt string `json:"firstAttempt,omitempty"`
 	MarkedAt     string `json:"markedAt,omitempty"`
@@ -56,7 +56,7 @@ func (r *MaasMachineReconciler) brokenMarkerFor(machineScope *scope.MachineScope
 	return maasmachine.NewService(machineScope)
 }
 
-// markUnreachableHostBroken marks an unreachable host Broken in MAAS once its
+// markOutOfServiceHostBroken marks an out-of-service host Broken in MAAS once its
 // evacuation is complete, then waits briefly for MAAS to confirm power-off.
 // It returns done=false with a requeue while work remains. With done=true the
 // outcome says what to report; the caller then removes the finalizer.
@@ -65,13 +65,13 @@ func (r *MaasMachineReconciler) brokenMarkerFor(machineScope *scope.MachineScope
 // the point: a host that is off cannot rejoin the cluster or restart its orphaned
 // VMs. A Broken status without a confirmed power-off is reported as such, since
 // the host may still be running (for example when only its BMC is unreachable).
-func (r *MaasMachineReconciler) markUnreachableHostBroken(ctx context.Context, machineScope *scope.MachineScope, systemID, opID string) (time.Duration, bool, markBrokenOutcome) {
+func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, machineScope *scope.MachineScope, systemID, opID string) (time.Duration, bool, markBrokenOutcome) {
 	mm := machineScope.MaasMachine
 	cfg := r.releaseConfig()
 	marker := r.brokenMarkerFor(machineScope)
 
 	var state markBrokenState
-	if raw := mm.Annotations[UnreachableHostMarkBrokenAnnotation]; raw != "" {
+	if raw := mm.Annotations[OutOfServiceHostMarkBrokenAnnotation]; raw != "" {
 		_ = json.Unmarshal([]byte(raw), &state)
 	}
 	now := time.Now().UTC()
@@ -87,26 +87,26 @@ func (r *MaasMachineReconciler) markUnreachableHostBroken(ctx context.Context, m
 			first, _ := time.Parse(time.RFC3339, state.FirstAttempt)
 			if time.Since(first) < markBrokenRetryWindow {
 				r.saveMarkBrokenState(ctx, machineScope, state)
-				machineScope.Error(err, "failed to mark unreachable host Broken; retrying", "systemID", systemID, "opID", opID)
+				machineScope.Error(err, "failed to mark out-of-service host Broken; retrying", "systemID", systemID, "opID", opID)
 				return markBrokenPoll, false, markBrokenOutcome{}
 			}
 			return 0, true, markBrokenOutcome{
 				reason: infrav1beta1.HostLeftAllocatedReason,
-				message: fmt.Sprintf("unreachable host %s left allocated (opID %s): marking it Broken in MAAS failed: %s; mark it Broken or release it through the runbook after inspection",
+				message: fmt.Sprintf("out-of-service host %s left allocated (opID %s): marking it Broken in MAAS failed: %s; mark it Broken or release it through the runbook after inspection",
 					systemID, opID, truncateError(state.LastError)),
 			}
 		}
 		state.MarkedAt = now.Format(time.RFC3339)
 		state.LastError = ""
 		r.saveMarkBrokenState(ctx, machineScope, state)
-		machineScope.Info("Marked unreachable host Broken in MAAS", "systemID", systemID, "opID", opID)
+		machineScope.Info("Marked out-of-service host Broken in MAAS", "systemID", systemID, "opID", opID)
 	}
 
 	power, status, err := marker.PowerAndState(ctx, systemID, cfg.APITimeout)
 	if err == nil && strings.EqualFold(power, "off") {
 		return 0, true, markBrokenOutcome{
 			reason: infrav1beta1.HostMarkedBrokenReason,
-			message: fmt.Sprintf("unreachable host %s marked Broken in MAAS and powered off (opID %s); inspect it before releasing it through the runbook",
+			message: fmt.Sprintf("out-of-service host %s marked Broken in MAAS and powered off (opID %s); inspect it before releasing it through the runbook",
 				systemID, opID),
 		}
 	}
@@ -120,7 +120,7 @@ func (r *MaasMachineReconciler) markUnreachableHostBroken(ctx context.Context, m
 	}
 	return 0, true, markBrokenOutcome{
 		reason: infrav1beta1.HostMarkedBrokenReason,
-		message: fmt.Sprintf("unreachable host %s marked Broken in MAAS, but power-off was not confirmed (%s) (opID %s); the host may still be running: check it before starting LXD or kubelet on it, then release it through the runbook",
+		message: fmt.Sprintf("out-of-service host %s marked Broken in MAAS, but power-off was not confirmed (%s) (opID %s); the host may still be running: check it before starting LXD or kubelet on it, then release it through the runbook",
 			systemID, observed, opID),
 	}
 }
@@ -131,14 +131,14 @@ func (r *MaasMachineReconciler) saveMarkBrokenState(ctx context.Context, machine
 		return
 	}
 	mm := machineScope.MaasMachine
-	if mm.Annotations[UnreachableHostMarkBrokenAnnotation] == string(raw) {
+	if mm.Annotations[OutOfServiceHostMarkBrokenAnnotation] == string(raw) {
 		return
 	}
 	patch := client.MergeFrom(mm.DeepCopy())
 	if mm.Annotations == nil {
 		mm.Annotations = map[string]string{}
 	}
-	mm.Annotations[UnreachableHostMarkBrokenAnnotation] = string(raw)
+	mm.Annotations[OutOfServiceHostMarkBrokenAnnotation] = string(raw)
 	if err := r.Patch(ctx, mm, patch); err != nil {
 		machineScope.Error(err, "failed to record mark-Broken progress")
 	}

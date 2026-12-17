@@ -40,9 +40,9 @@ func (f *fakeBrokenMarker) PowerAndState(context.Context, string, time.Duration)
 	return f.power, f.state, f.readErr
 }
 
-// unreachableDeleteFixture is a deleting MaasMachine whose evacuation finished
-// on an unreachable host: only the MaasMachine finalizer is left.
-func unreachableDeleteFixture(t *testing.T, markBroken bool, marker *fakeBrokenMarker) (*MaasMachineReconciler, *scope.MachineScope, *record.FakeRecorder, func() *infrav1beta1.MaasMachine) {
+// outOfServiceDeleteFixture is a deleting MaasMachine whose evacuation finished
+// on an out-of-service host: only the MaasMachine finalizer is left.
+func outOfServiceDeleteFixture(t *testing.T, markBroken bool, marker *fakeBrokenMarker) (*MaasMachineReconciler, *scope.MachineScope, *record.FakeRecorder, func() *infrav1beta1.MaasMachine) {
 	t.Helper()
 	now := metav1.Now()
 	mm := &infrav1beta1.MaasMachine{
@@ -51,7 +51,7 @@ func unreachableDeleteFixture(t *testing.T, markBroken bool, marker *fakeBrokenM
 			Namespace:         "default",
 			Finalizers:        []string{infrav1beta1.MachineFinalizer},
 			DeletionTimestamp: &now,
-			Annotations:       map[string]string{HostUnreachableAnnotation: "op-1"},
+			Annotations:       map[string]string{HostOutOfServiceAnnotation: "op-1"},
 		},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
 	}
@@ -62,7 +62,7 @@ func unreachableDeleteFixture(t *testing.T, markBroken bool, marker *fakeBrokenM
 		t.Fatal(err)
 	}
 	recorder := record.NewFakeRecorder(10)
-	r := &MaasMachineReconciler{Client: c, Log: logr.Discard(), Recorder: recorder, MarkUnreachableHostBroken: markBroken}
+	r := &MaasMachineReconciler{Client: c, Log: logr.Discard(), Recorder: recorder, MarkOutOfServiceHostBroken: markBroken}
 	r.brokenMarker = func(*scope.MachineScope) hostBrokenMarker { return marker }
 	ms := &scope.MachineScope{Logger: logr.Discard(), MaasMachine: stored, Machine: &clusterv1.Machine{}}
 	return r, ms, recorder, func() *infrav1beta1.MaasMachine { return stored }
@@ -71,7 +71,7 @@ func unreachableDeleteFixture(t *testing.T, markBroken bool, marker *fakeBrokenM
 func backdateMarkBroken(t *testing.T, mm *infrav1beta1.MaasMachine, field string, by time.Duration) {
 	t.Helper()
 	var st markBrokenState
-	_ = json.Unmarshal([]byte(mm.Annotations[UnreachableHostMarkBrokenAnnotation]), &st)
+	_ = json.Unmarshal([]byte(mm.Annotations[OutOfServiceHostMarkBrokenAnnotation]), &st)
 	old := time.Now().UTC().Add(-by).Format(time.RFC3339)
 	switch field {
 	case "first":
@@ -80,7 +80,7 @@ func backdateMarkBroken(t *testing.T, mm *infrav1beta1.MaasMachine, field string
 		st.MarkedAt = old
 	}
 	raw, _ := json.Marshal(st)
-	mm.Annotations[UnreachableHostMarkBrokenAnnotation] = string(raw)
+	mm.Annotations[OutOfServiceHostMarkBrokenAnnotation] = string(raw)
 }
 
 func releaseReady(mm *infrav1beta1.MaasMachine) (string, string) {
@@ -105,7 +105,7 @@ func drainRecorder(rec *record.FakeRecorder) string {
 
 func TestMarkBrokenPoweredOff(t *testing.T) {
 	marker := &fakeBrokenMarker{power: "off", state: "Broken"}
-	r, ms, rec, mm := unreachableDeleteFixture(t, true, marker)
+	r, ms, rec, mm := outOfServiceDeleteFixture(t, true, marker)
 
 	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
 		t.Fatal(err)
@@ -120,14 +120,14 @@ func TestMarkBrokenPoweredOff(t *testing.T) {
 	if reason != infrav1beta1.HostMarkedBrokenReason || !strings.Contains(msg, "marked Broken in MAAS and powered off") {
 		t.Fatalf("condition = %s %q", reason, msg)
 	}
-	if ev := drainRecorder(rec); !strings.Contains(ev, HostUnreachableEvent) || !strings.Contains(ev, "powered off") {
+	if ev := drainRecorder(rec); !strings.Contains(ev, HostOutOfServiceEvent) || !strings.Contains(ev, "powered off") {
 		t.Fatalf("event: %s", ev)
 	}
 }
 
 func TestMarkBrokenWaitsForPowerOffThenWarns(t *testing.T) {
 	marker := &fakeBrokenMarker{power: "on", state: "Broken"}
-	r, ms, rec, mm := unreachableDeleteFixture(t, true, marker)
+	r, ms, rec, mm := outOfServiceDeleteFixture(t, true, marker)
 
 	res, err := r.reconcileDelete(context.Background(), ms, nil)
 	if err != nil || res.RequeueAfter == 0 {
@@ -163,7 +163,7 @@ func TestMarkBrokenWaitsForPowerOffThenWarns(t *testing.T) {
 
 func TestMarkBrokenFailureLeavesHostAllocated(t *testing.T) {
 	marker := &fakeBrokenMarker{markErr: errors.New("status: 400, VM hosts must be removed first")}
-	r, ms, _, mm := unreachableDeleteFixture(t, true, marker)
+	r, ms, _, mm := outOfServiceDeleteFixture(t, true, marker)
 
 	res, err := r.reconcileDelete(context.Background(), ms, nil)
 	if err != nil || res.RequeueAfter == 0 {
@@ -189,7 +189,7 @@ func TestMarkBrokenFailureLeavesHostAllocated(t *testing.T) {
 
 func TestMarkBrokenDisabledLeavesHostAllocated(t *testing.T) {
 	marker := &fakeBrokenMarker{power: "off"}
-	r, ms, _, mm := unreachableDeleteFixture(t, false, marker)
+	r, ms, _, mm := outOfServiceDeleteFixture(t, false, marker)
 
 	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
 		t.Fatal(err)

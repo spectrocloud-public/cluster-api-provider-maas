@@ -14,33 +14,33 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// UnreachableHostPolicyConfigMap holds the optional unreachable-host verdict policy. Every field
+// OutOfServiceHostPolicyConfigMap holds the optional out-of-service host verdict policy. Every field
 // is optional; an omitted or invalid field falls back to its built-in default.
 const (
-	UnreachableHostPolicyConfigMap = "capmaas-unreachable-host-policy"
-	UnreachableHostPolicyDataKey   = "policy"
+	OutOfServiceHostPolicyConfigMap = "capmaas-out-of-service-host-policy"
+	OutOfServiceHostPolicyDataKey   = "policy"
 )
 
 // Values that are fixed rather than configured: they describe controller cadence
 // and probe mechanics, not what the verdict trusts.
 const (
-	// UnreachableHostGraceFloor is the shortest grace period the policy accepts, so a
+	// OutOfServiceHostGraceFloor is the shortest grace period the policy accepts, so a
 	// configuration mistake cannot make the verdict fire on a signal flap.
-	UnreachableHostGraceFloor = 5 * time.Minute
+	OutOfServiceHostGraceFloor = 5 * time.Minute
 
-	UnreachableHostCheckInterval = 30 * time.Second
-	UnreachableHostMinSamples    = 3
-	UnreachableHostLXDTimeout    = 10 * time.Second
-	UnreachableHostBMCTimeout    = 30 * time.Second
-	UnreachableHostBMCOffSamples = 3
-	UnreachableHostGuardMinPeers = 1
-	UnreachableHostGuardMaxPeers = 3
-	UnreachableHostGuardCacheTTL = time.Minute
+	OutOfServiceHostCheckInterval = 30 * time.Second
+	OutOfServiceHostMinSamples    = 3
+	OutOfServiceHostLXDTimeout    = 10 * time.Second
+	OutOfServiceHostBMCTimeout    = 30 * time.Second
+	OutOfServiceHostBMCOffSamples = 3
+	OutOfServiceHostGuardMinPeers = 1
+	OutOfServiceHostGuardMaxPeers = 3
+	OutOfServiceHostGuardCacheTTL = time.Minute
 )
 
-// UnreachableHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";
+// OutOfServiceHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";
 // anything else is unknown.
-var UnreachableHostUnavailableHTTPStatuses = []int{500, 503}
+var OutOfServiceHostUnavailableHTTPStatuses = []int{500, 503}
 
 // LXD operations the verdict can use to observe a host's LXD.
 const (
@@ -53,17 +53,17 @@ const (
 	LXDCheckRefreshHost = "refreshHost"
 )
 
-// UnreachableHostQueryablePowerTypes are the MAAS power drivers that implement a power
+// OutOfServiceHostQueryablePowerTypes are the MAAS power drivers that implement a power
 // query, from the MAAS power-driver reference. A host on any other driver (for
 // example manual or webhook) has no BMC evidence: its BMC check is skipped, never
 // read as an unreachable BMC.
-var UnreachableHostQueryablePowerTypes = []string{
+var OutOfServiceHostQueryablePowerTypes = []string{
 	"ipmi", "redfish", "amt", "virsh", "vmware", "ucsm", "mscm", "hmc", "nova", "rsd", "sm15k",
 }
 
-// UnreachableHostLXDCheck configures the LXD evidence. The node gate is always on and
+// OutOfServiceHostLXDCheck configures the LXD evidence. The node gate is always on and
 // is not configurable.
-type UnreachableHostLXDCheck struct {
+type OutOfServiceHostLXDCheck struct {
 	// Enable requires the host's LXD to be unreachable.
 	Enable bool
 	// PeerLXD requires another host's LXD to answer, so a site-wide LXD outage
@@ -73,64 +73,64 @@ type UnreachableHostLXDCheck struct {
 	HealthCheckMethod string
 }
 
-// UnreachableHostBMCCheck configures the BMC evidence: "on" means alive and clears the
+// OutOfServiceHostBMCCheck configures the BMC evidence: "on" means alive and clears the
 // verdict, "off" is evidence the host is down, and an unreachable BMC counts only when
 // another host's BMC answers.
-type UnreachableHostBMCCheck struct {
+type OutOfServiceHostBMCCheck struct {
 	Enable bool
 }
 
-// UnreachableHostPolicy is the complete configuration for the unreachable-host verdict.
-type UnreachableHostPolicy struct {
+// OutOfServiceHostPolicy is the complete configuration for the out-of-service host verdict.
+type OutOfServiceHostPolicy struct {
 	DryRun      bool // true = observe only, publish nothing
 	GracePeriod time.Duration
-	LXD         UnreachableHostLXDCheck
-	BMC         UnreachableHostBMCCheck
+	LXD         OutOfServiceHostLXDCheck
+	BMC         OutOfServiceHostBMCCheck
 	// ComparePeersIn scopes the peer hosts used by both the peer LXD check and
 	// the peer BMC check: "any", "zone" or "pool".
 	ComparePeersIn string
 }
 
-// DefaultUnreachableHostPolicy returns conservative defaults for an unknown MAAS.
-func DefaultUnreachableHostPolicy() UnreachableHostPolicy {
-	return UnreachableHostPolicy{
+// DefaultOutOfServiceHostPolicy returns conservative defaults for an unknown MAAS.
+func DefaultOutOfServiceHostPolicy() OutOfServiceHostPolicy {
+	return OutOfServiceHostPolicy{
 		DryRun:         false,
 		GracePeriod:    10 * time.Minute,
-		LXD:            UnreachableHostLXDCheck{Enable: true, PeerLXD: true, HealthCheckMethod: LXDCheckVMPowerState},
-		BMC:            UnreachableHostBMCCheck{Enable: true},
+		LXD:            OutOfServiceHostLXDCheck{Enable: true, PeerLXD: true, HealthCheckMethod: LXDCheckVMPowerState},
+		BMC:            OutOfServiceHostBMCCheck{Enable: true},
 		ComparePeersIn: "pool",
 	}
 }
 
-// LoadUnreachableHostPolicy reads the policy ConfigMap for a namespace. A missing ConfigMap
+// LoadOutOfServiceHostPolicy reads the policy ConfigMap for a namespace. A missing ConfigMap
 // means defaults; an unreadable or invalid one also means defaults, with warnings.
-func LoadUnreachableHostPolicy(ctx context.Context, c client.Client, namespace string) (UnreachableHostPolicy, []string) {
-	def := DefaultUnreachableHostPolicy()
+func LoadOutOfServiceHostPolicy(ctx context.Context, c client.Client, namespace string) (OutOfServiceHostPolicy, []string) {
+	def := DefaultOutOfServiceHostPolicy()
 	if c == nil || namespace == "" {
 		return def, nil
 	}
 	cm := &corev1.ConfigMap{}
-	key := types.NamespacedName{Namespace: namespace, Name: UnreachableHostPolicyConfigMap}
+	key := types.NamespacedName{Namespace: namespace, Name: OutOfServiceHostPolicyConfigMap}
 	if err := c.Get(ctx, key, cm); err != nil {
 		if apierrors.IsNotFound(err) {
 			return def, nil
 		}
-		return def, []string{fmt.Sprintf("read %s/%s: %v", namespace, UnreachableHostPolicyConfigMap, err)}
+		return def, []string{fmt.Sprintf("read %s/%s: %v", namespace, OutOfServiceHostPolicyConfigMap, err)}
 	}
-	raw := strings.TrimSpace(cm.Data[UnreachableHostPolicyDataKey])
+	raw := strings.TrimSpace(cm.Data[OutOfServiceHostPolicyDataKey])
 	if raw == "" {
 		return def, nil
 	}
-	return ParseUnreachableHostPolicy([]byte(raw))
+	return ParseOutOfServiceHostPolicy([]byte(raw))
 }
 
-// ParseUnreachableHostPolicy merges a YAML document onto the defaults. Invalid or unknown
+// ParseOutOfServiceHostPolicy merges a YAML document onto the defaults. Invalid or unknown
 // fields keep their default and are reported; a malformed document returns defaults.
-func ParseUnreachableHostPolicy(raw []byte) (UnreachableHostPolicy, []string) {
-	p := DefaultUnreachableHostPolicy()
+func ParseOutOfServiceHostPolicy(raw []byte) (OutOfServiceHostPolicy, []string) {
+	p := DefaultOutOfServiceHostPolicy()
 	doc := map[string]any{}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return p, []string{fmt.Sprintf("%s: %v", UnreachableHostPolicyDataKey, err)}
+		return p, []string{fmt.Sprintf("%s: %v", OutOfServiceHostPolicyDataKey, err)}
 	}
 	var warns []string
 	getBool := func(path string, dst *bool) {
@@ -174,13 +174,13 @@ func ParseUnreachableHostPolicy(raw []byte) (UnreachableHostPolicy, []string) {
 	getBool("bmc.enable", &p.BMC.Enable)
 	getString("comparePeersIn", &p.ComparePeersIn)
 
-	warns = append(warns, unknownUnreachableHostPolicyFields(doc)...)
-	warns = append(warns, validateUnreachableHostPolicy(&p, DefaultUnreachableHostPolicy())...)
+	warns = append(warns, unknownOutOfServiceHostPolicyFields(doc)...)
+	warns = append(warns, validateOutOfServiceHostPolicy(&p, DefaultOutOfServiceHostPolicy())...)
 	sort.Strings(warns)
 	return p, warns
 }
 
-func validateUnreachableHostPolicy(p *UnreachableHostPolicy, def UnreachableHostPolicy) []string {
+func validateOutOfServiceHostPolicy(p *OutOfServiceHostPolicy, def OutOfServiceHostPolicy) []string {
 	var w []string
 	if m := p.LXD.HealthCheckMethod; m != LXDCheckVMPowerState && m != LXDCheckRefreshHost {
 		w = append(w, fmt.Sprintf("lxd.lxdHealthCheckMethod: %q is not one of [%s %s]", m, LXDCheckVMPowerState, LXDCheckRefreshHost))
@@ -192,16 +192,16 @@ func validateUnreachableHostPolicy(p *UnreachableHostPolicy, def UnreachableHost
 	}
 	// A floor rather than a reset: the period may be tuned, but not below the point
 	// where one signal flap could publish a verdict.
-	if p.GracePeriod < UnreachableHostGraceFloor {
-		w = append(w, fmt.Sprintf("gracePeriod: clamped to the %s floor", UnreachableHostGraceFloor))
-		p.GracePeriod = UnreachableHostGraceFloor
+	if p.GracePeriod < OutOfServiceHostGraceFloor {
+		w = append(w, fmt.Sprintf("gracePeriod: clamped to the %s floor", OutOfServiceHostGraceFloor))
+		p.GracePeriod = OutOfServiceHostGraceFloor
 	}
 	return w
 }
 
-// unknownUnreachableHostPolicyFields reports keys the policy does not understand, so a
+// unknownOutOfServiceHostPolicyFields reports keys the policy does not understand, so a
 // typo or a key from an older schema is visible instead of silently ignored.
-func unknownUnreachableHostPolicyFields(doc map[string]any) []string {
+func unknownOutOfServiceHostPolicyFields(doc map[string]any) []string {
 	allowed := map[string]struct{}{
 		"dryRun": {}, "gracePeriod": {}, "comparePeersIn": {},
 		"lxd.enable": {}, "lxd.peerLxd": {}, "lxd.lxdHealthCheckMethod": {},
@@ -246,7 +246,7 @@ func lookupPath(doc map[string]any, path string) (any, bool) {
 // QueryablePowerType reports whether a MAAS power driver implements a power query.
 func QueryablePowerType(powerType string) bool {
 	powerType = strings.ToLower(strings.TrimSpace(powerType))
-	for _, t := range UnreachableHostQueryablePowerTypes {
+	for _, t := range OutOfServiceHostQueryablePowerTypes {
 		if t == powerType {
 			return true
 		}

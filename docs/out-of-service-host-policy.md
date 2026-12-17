@@ -1,13 +1,13 @@
-# Unreachable-host verdict policy
+# Out-of-service host verdict policy
 
-The unreachable-host verdict is evaluated while an HCP host's Machine is deleting. It
-declares the host unreachable only when the required evidence holds for `gracePeriod`.
+The out-of-service host verdict is evaluated while an HCP host's Machine is deleting. It
+declares the host out of service only when the required evidence holds for `gracePeriod`.
 The policy is optional: with no ConfigMap the code defaults apply.
 
 ## Where the policy lives
 
-- **Palette (preferred):** set `cluster.unreachableHostPolicy` in the cluster's Kubernetes
-  pack values. Palette writes `ConfigMap/capmaas-unreachable-host-policy` in the cluster
+- **Palette (preferred):** set `cluster.outOfServiceHostPolicy` in the cluster's Kubernetes
+  pack values. Palette writes `ConfigMap/capmaas-out-of-service-host-policy` in the cluster
   namespace, labelled `app.kubernetes.io/managed-by: palette` and owned by the
   `SpectroCluster`. Removing the key deletes the ConfigMap; a ConfigMap Palette does
   not own is left alone.
@@ -36,7 +36,7 @@ comparePeersIn: pool                   # pool | zone | any
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/unreachable-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
+| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/out-of-service-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
 | `gracePeriod` | `10m` (floor `5m`) | How long the evidence must hold before publishing. Shorter values are clamped to 5m with a warning. |
 | `lxd.enable` | `true` | Require the host's LXD to be unreachable (see `lxd.lxdHealthCheckMethod`). |
 | `lxd.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host being down. The peer is asked live, through a power query on one of its VMs. |
@@ -49,7 +49,7 @@ condition holds the verdict rather than being read as the host being down.
 
 ### Deciding on the BMC
 
-Start with `dryRun: true` and delete a test Machine on a host you know is unreachable.
+Start with `dryRun: true` and delete a test Machine on a host you know is out of service.
 
 - `"bmc":"off"` or `"bmc":"unreachable"` with `"bmcGuard":"pass"` → the BMC is
   giving useful evidence; keep `bmc.enable: true`.
@@ -83,31 +83,31 @@ message names the host, the machine and what to change.
 
 | Event (reason) | Type | When | What to do |
 |---|---|---|---|
-| `HostUnreachable` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | Nothing yet: the host waits for its VMs (see below). |
-| `HostUnreachable` | Warning | The evacuation completed. "marked Broken in MAAS and powered off", "marked Broken in MAAS, but power-off was not confirmed", or "left allocated" (flag off, or MAAS refused). | Follow the runbook below. If power-off was not confirmed, check the host before starting LXD or kubelet on it. |
-| `UnreachableHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really down. |
-| `UnreachableHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.unreachableHostPolicy`; defaults are used until then. |
+| `HostOutOfService` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | Nothing yet: the host waits for its VMs (see below). |
+| `HostOutOfService` | Warning | The evacuation completed. "marked Broken in MAAS and powered off", "marked Broken in MAAS, but power-off was not confirmed", or "left allocated" (flag off, or MAAS refused). | Follow the runbook below. If power-off was not confirmed, check the host before starting LXD or kubelet on it. |
+| `OutOfServiceHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really down. |
+| `OutOfServiceHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.outOfServiceHostPolicy`; defaults are used until then. |
 
 Normal clears (a healthy node, reachable LXD) send no event. In a dry run the
-outcome is only in `maas.lxd.io/unreachable-host-evaluation`.
+outcome is only in `maas.lxd.io/out-of-service-host-evaluation`.
 
 ## When the evacuation completes
 
-An unreachable host never takes the shared maintenance session, and its WLC
+An out-of-service host never takes the shared maintenance session, and its WLC
 replacement gate is skipped. Its MAAS VM records still block completion until
 each VM is gone or orphaned:
 
 1. The WLC's MachineHealthCheck deletes the VM's Machine; KCP or the
-   MachineDeployment builds a replacement on another host. The unreachable host
+   MachineDeployment builds a replacement on another host. The out-of-service host
    is `noschedule`, so it is not chosen.
 2. The VM's release fails while the host's LXD is down. After
-   `--unreachable-parent-release-grace` (10m) of failed releases, at the next
+   `--out-of-service-parent-release-grace` (10m) of failed releases, at the next
    release poll, the VM is orphaned: tagged `maas-lxd-orphaned`, finalizer
    removed, MAAS record left (`VMRecordOrphaned`).
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
    are removed and the MachineSet replaces it.
 
-On completion, with `--hmc-unreachable-host-mark-broken` (default on), the host is
+On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed
 machine it marks Broken, which powers it off and keeps it from being allocated, so
 the host cannot rejoin a cluster or restart its orphaned VMs. The power state is
@@ -120,7 +120,7 @@ Runbook to return the host:
 1. Inspect it with MAAS Rescue mode, which boots MAAS's own image and leaves the
    old OS, kubelet and VMs off.
 2. Delete its orphaned VM records and its vm-host in MAAS, and remove the
-   `maas-lxd-host-unreachable` and `maas-lxd-host-noschedule` tags.
+   `maas-lxd-host-out-of-service` and `maas-lxd-host-noschedule` tags.
 3. Release it with erase. A plain release takes a Broken machine straight to
    Ready; erase makes sure the old VM disks and credentials do not survive.
 4. Never start LXD on a host that still has its old disks without first
@@ -177,19 +177,19 @@ comparePeersIn: zone
 
 ## Flags versus the policy
 
-- `--hmc-unreachable-host-verdict=false` is the global kill switch and has the same effect
+- `--hmc-out-of-service-host-verdict=false` is the global kill switch and has the same effect
   as `dryRun: true`.
-- `--hmc-unreachable-host-lxd-probe` forces `lxd.lxdHealthCheckMethod: refreshHost`; the policy can still
+- `--hmc-out-of-service-host-lxd-probe` forces `lxd.lxdHealthCheckMethod: refreshHost`; the policy can still
   turn the LXD check off.
-- `--hmc-unreachable-host-bmc-probe` forces the BMC check on.
-- `--hmc-unreachable-host-mark-broken=false` leaves a completed unreachable host
+- `--hmc-out-of-service-host-bmc-probe` forces the BMC check on.
+- `--hmc-out-of-service-host-mark-broken=false` leaves a completed out-of-service host
   allocated and untouched instead of marking it Broken.
-- `--hmc-unreachable-host-grace-period`, `--hmc-evacuation-timeout` and
+- `--hmc-out-of-service-host-grace-period`, `--hmc-evacuation-timeout` and
   `--hmc-unhealthy-noschedule-after` apply only when the operator passes them.
 
 ## Rollout
 
 1. Deploy with `dryRun: true`; delete a Machine on a non-production host and read
-   `maas.lxd.io/unreachable-host-evaluation`.
+   `maas.lxd.io/out-of-service-host-evaluation`.
 2. Adjust `bmc.enable` and `lxd.lxdHealthCheckMethod` from what the record shows.
 3. Set `dryRun: false`. No restart is needed.

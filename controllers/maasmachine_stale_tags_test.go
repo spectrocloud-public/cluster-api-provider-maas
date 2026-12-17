@@ -22,34 +22,34 @@ func TestStaleTagExemptionsCleanHostExemptsNothing(t *testing.T) {
 	}
 }
 
-// An unreachable-host verdict owns host-unreachable plus the maintenance and noschedule tags
+// An out-of-service host verdict owns host-out-of-service plus the maintenance and noschedule tags
 // that accompany it. Stripping any of them would undo the verdict.
-func TestStaleTagExemptionsUnreachableHostKeepsItsTags(t *testing.T) {
-	skip := staleTagExemptions(mmWith(map[string]string{HostUnreachableAnnotation: "op-unreachable-1"}))
+func TestStaleTagExemptionsOutOfServiceHostKeepsItsTags(t *testing.T) {
+	skip := staleTagExemptions(mmWith(map[string]string{HostOutOfServiceAnnotation: "op-out-of-service-1"}))
 	for _, tag := range []string{
-		maintenance.TagHostUnreachable,
+		maintenance.TagHostOutOfService,
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
 	} {
 		if !skip[tag] {
-			t.Errorf("unreachable host must keep %s", tag)
+			t.Errorf("out-of-service host must keep %s", tag)
 		}
 	}
 	if skip[maintenance.TagVMControlPlane] {
-		t.Error("wlc-cp is not owned by an unreachable-host verdict")
+		t.Error("wlc-cp is not owned by an out-of-service host verdict")
 	}
 }
 
 // The early-unhealthy signal owns only noschedule, and only once HMC added it.
-// It must not protect host-unreachable, or a stale unreachable tag would survive on a merely
+// It must not protect host-out-of-service, or a stale out-of-service tag would survive on a merely
 // unhealthy host.
 func TestStaleTagExemptionsUnhealthyOwnsOnlyNoSchedule(t *testing.T) {
 	skip := staleTagExemptions(mmWith(map[string]string{NoScheduleUnhealthyOwnedAnnotation: "true"}))
 	if !skip[maintenance.TagHostNoSchedule] {
 		t.Error("unhealthy host must keep noschedule")
 	}
-	if skip[maintenance.TagHostUnreachable] {
-		t.Error("unhealthy is not unreachable; host-unreachable must still be cleanable")
+	if skip[maintenance.TagHostOutOfService] {
+		t.Error("unhealthy is not out of service; host-out-of-service must still be cleanable")
 	}
 	if skip[maintenance.TagHostMaintenance] {
 		t.Error("unhealthy alone does not own the maintenance tag")

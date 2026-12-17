@@ -90,11 +90,11 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	if err != nil {
 		return false, nil, "", fmt.Errorf("failed to get host details: %w", err)
 	}
-	unreachableHost := containsTag(host.Tags, maint.TagHostUnreachable)
+	outOfServiceHost := containsTag(host.Tags, maint.TagHostOutOfService)
 
-	// Gate 1: replacement acknowledgement. An unreachable host skips this gate; its
+	// Gate 1: replacement acknowledgement. An out-of-service host skips this gate; its
 	// VM records are handled by the orphan exemption below.
-	if !unreachableHost {
+	if !outOfServiceHost {
 		ready, err := s.checkWLCReadyTags(ctx, hostSystemID, vms, host, log)
 		if err != nil {
 			return false, vms, "replacement", fmt.Errorf("failed to check WLC ready tags: %w", err)
@@ -105,26 +105,26 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 		}
 	}
 
-	// Gate 2: no VM records left. On an unreachable host, records tagged
+	// Gate 2: no VM records left. On an out-of-service host, records tagged
 	// maas-lxd-orphaned do not block; an untagged record still does. On a live
 	// host the tag is not an exemption.
-	remaining := emptyGateRemaining(vms, unreachableHost)
+	remaining := emptyGateRemaining(vms, outOfServiceHost)
 	if len(remaining) > 0 {
 		log.V(1).Info("Host not empty, evacuation blocked",
-			"host", hostSystemID, "vmCount", len(remaining), "unreachableHost", unreachableHost)
+			"host", hostSystemID, "vmCount", len(remaining), "outOfServiceHost", outOfServiceHost)
 		return false, remaining, "empty", nil
 	}
 
-	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "unreachableHost", unreachableHost)
+	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "outOfServiceHost", outOfServiceHost)
 	return true, vms, "", nil
 }
 
-// emptyGateRemaining applies the D26 orphan exemption: only on an unreachable host do
+// emptyGateRemaining applies the D26 orphan exemption: only on an out-of-service host do
 // records tagged maas-lxd-orphaned stop blocking evacuation.
-func emptyGateRemaining(vms []maint.Machine, unreachableHost bool) []maint.Machine {
+func emptyGateRemaining(vms []maint.Machine, outOfServiceHost bool) []maint.Machine {
 	remaining := make([]maint.Machine, 0, len(vms))
 	for _, vm := range vms {
-		if unreachableHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
+		if outOfServiceHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
 			continue
 		}
 		remaining = append(remaining, vm)
@@ -141,7 +141,7 @@ func containsTag(tags []string, want string) bool {
 	return false
 }
 
-// ListHostVMs exposes the host inventory for the unreachable-host verdict.
+// ListHostVMs exposes the host inventory for the out-of-service host verdict.
 func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machine, error) {
 	return s.inventoryService.ListHostVMs(hostSystemID)
 }
@@ -481,7 +481,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 // clearMaintenanceTags clears maintenance-related tags from the host
 func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID, opID string, log logr.Logger) error {
 	// Clear only the proven current operation. Other op tags may belong to a
-	// parallel unreachable-host operation and must not be erased here.
+	// parallel out-of-service host operation and must not be erased here.
 	for _, tag := range []string{maint.TagHostMaintenance, maint.BuildOpTag(opID)} {
 		if err := s.tagService.RemoveTagFromHost(hostSystemID, tag); err != nil {
 			log.Error(err, "failed to remove maintenance tag", "tag", tag, "host", hostSystemID)
