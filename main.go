@@ -341,6 +341,15 @@ func initFlags(fs *pflag.FlagSet) {
 		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on an out-of-service parent.")
 	fs.DurationVar(&outOfServiceParentReleaseGrace, "out-of-service-parent-release-grace", 10*time.Minute,
 		"How long a release must keep failing on an out-of-service parent before it is orphaned. The orphan happens at the first release poll after this time.")
+	// The two flags below shipped under their old names in v0.9.0-fork-spectro-4.11.0.
+	// They stay as hidden aliases for one release so manifests that still pass
+	// them do not crash-loop on an unknown flag.
+	fs.BoolVar(&orphanOnOutOfServiceHost, "lxd-orphan-on-dead-host", true,
+		"Deprecated: use --lxd-orphan-on-out-of-service-host.")
+	_ = fs.MarkDeprecated("lxd-orphan-on-dead-host", "use --lxd-orphan-on-out-of-service-host instead")
+	fs.DurationVar(&outOfServiceParentReleaseGrace, "dead-parent-release-grace", 10*time.Minute,
+		"Deprecated: use --out-of-service-parent-release-grace.")
+	_ = fs.MarkDeprecated("dead-parent-release-grace", "use --out-of-service-parent-release-grace instead")
 	fs.BoolVar(&markOutOfServiceHostBroken, "hmc-out-of-service-host-mark-broken", true,
 		"Mark an out-of-service host Broken in MAAS when its evacuation completes, with the opID in the MAAS comment. MAAS releases and powers off a Deployed machine it marks Broken. Set false to leave the host allocated and untouched.")
 
