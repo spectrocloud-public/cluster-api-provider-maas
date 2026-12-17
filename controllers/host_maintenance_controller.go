@@ -101,6 +101,8 @@ type HMCMaintenanceReconciler struct {
 	// of one host. Zero uses the check interval; negative disables the throttle
 	// (tests that evaluate back to back).
 	outOfServiceHostEvalInterval time.Duration
+	// outOfServiceHostProbeBudget overrides maint.OutOfServiceHostProbeBudget in tests.
+	outOfServiceHostProbeBudget time.Duration
 	// OutOfServiceHostMinSamples and OutOfServiceHostOffSamples are test seams; zero uses the
 	// fixed defaults.
 	OutOfServiceHostMinSamples int
@@ -773,6 +775,9 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 		(maasMachine.Annotations[HostOutOfServiceAnnotation] != "" || maasMachine.Annotations[HostOutOfServiceSinceAnnotation] != "")
 	eval := &outOfServiceHostEvaluation{At: time.Now().UTC().Format(time.RFC3339)}
 	defer func() { r.recordOutOfServiceHostEvaluation(ctx, maasMachine, eval, log) }()
+	// MAAS probes share one budget per pass; Kubernetes writes keep ctx.
+	probeCtx, cancelProbes := context.WithTimeout(ctx, r.outOfServiceHostProbeBudgetOrDefault())
+	defer cancelProbes()
 
 	nodeUnreachable, nodeApplicable, nodeReason := nodeUnreachableVerdict(machine)
 	if nodeApplicable && !nodeUnreachable {
@@ -809,7 +814,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 	if !policy.LXD.Enable {
 		eval.LXD = "disabled"
 	} else if useLXDProbe {
-		reachable, perr := r.lxdReachable(ctx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostLXDTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
+		reachable, perr := r.lxdReachable(probeCtx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostLXDTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
 		if perr != nil {
 			eval.LXD = "unknown"
 			eval.Outcome = "pending: LXD probe unknown"
@@ -865,7 +870,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 			log.Info("Out-of-service host BMC check skipped: power type has no power query; set bmc.enable: false to stop querying",
 				"host", hostSystemID, "powerType", powerType)
 		} else {
-			state, perr := r.bmcState(ctx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
+			state, perr := r.bmcState(probeCtx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
 			if perr != nil {
 				// Unknown: nothing proven about the host, keep it pending.
 				eval.BMC = "unknown"
@@ -918,7 +923,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 				// The peer BMC check is part of the BMC check: an unreachable BMC only
 				// counts when another host's BMC answers.
 				// It runs whether the policy or the flag turned the BMC check on.
-				guardOK, guardErr = r.bmcGuard(ctx, maasMachine, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses,
+				guardOK, guardErr = r.bmcGuard(probeCtx, maasMachine, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses,
 					guardOptionsFor(policy.ComparePeersIn, maasMachine), maint.OutOfServiceHostGuardCacheTTL)
 				if guardErr != nil {
 					// A management-network read failure is unknown: keep the grace clock.
@@ -947,7 +952,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 
 	if policy.LXD.PeerLXD {
 		opts := guardOptionsFor(policy.ComparePeersIn, maasMachine)
-		guardOK, guardErr := r.rackGuard(ctx, hmcService, maasMachine.Namespace, hostSystemID, opts, maint.OutOfServiceHostGuardCacheTTL)
+		guardOK, guardErr := r.rackGuard(probeCtx, hmcService, maasMachine.Namespace, hostSystemID, opts, maint.OutOfServiceHostGuardCacheTTL)
 		if guardErr != nil {
 			// A read failure is unknown: keep the grace clock and retry.
 			eval.RackGuard = "unknown"
@@ -1560,6 +1565,13 @@ func (r *HMCMaintenanceReconciler) unhealthyNoScheduleAfter() time.Duration {
 		return r.UnhealthyNoScheduleAfter
 	}
 	return maint.DefaultHMCConfig().UnhealthyNoScheduleAfter
+}
+
+func (r *HMCMaintenanceReconciler) outOfServiceHostProbeBudgetOrDefault() time.Duration {
+	if r.outOfServiceHostProbeBudget > 0 {
+		return r.outOfServiceHostProbeBudget
+	}
+	return maint.OutOfServiceHostProbeBudget
 }
 
 // hostReader reads a host's MAAS record.

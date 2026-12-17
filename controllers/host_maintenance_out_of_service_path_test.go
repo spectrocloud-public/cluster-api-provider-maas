@@ -1407,3 +1407,28 @@ func TestReconcileOutOfServiceHostReportsUnmanagedVMs(t *testing.T) {
 		})
 	}
 }
+
+// One pass shares a probe budget. A pass that runs out stays pending with its
+// grace clock, and the evaluation record is still written.
+func TestEvaluateOutOfServiceHostProbeBudget(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.outOfServiceHostProbeBudget = 50 * time.Millisecond
+	r.bmcProbe = func(ctx context.Context, _, _ string) (bmcState, error) {
+		<-ctx.Done()
+		return bmcUnknown, ctx.Err()
+	}
+	start := time.Now()
+	d, p, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the pass must stop at its probe budget, took %s", took)
+	}
+	if err == nil || d || !p {
+		t.Fatalf("a pass out of budget must stay pending: outOfService=%v pending=%v err=%v", d, p, err)
+	}
+	if !strings.Contains(mm.Annotations[OutOfServiceHostEvaluationAnnotation], "pending: BMC unknown") {
+		t.Fatalf("the evaluation record must still be written: %s", mm.Annotations[OutOfServiceHostEvaluationAnnotation])
+	}
+	if mm.Annotations[HostOutOfServiceSinceAnnotation] == "" || len(tags.added) != 0 {
+		t.Fatalf("the grace clock must be kept and nothing published: since=%q added=%v", mm.Annotations[HostOutOfServiceSinceAnnotation], tags.added)
+	}
+}

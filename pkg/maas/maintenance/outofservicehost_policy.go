@@ -36,6 +36,12 @@ const (
 	OutOfServiceHostGuardMinPeers = 1
 	OutOfServiceHostGuardMaxPeers = 3
 	OutOfServiceHostGuardCacheTTL = time.Minute
+	// OutOfServiceHostProbeBudget caps the MAAS probe time of one evaluation
+	// pass. HMC runs one host at a time, so without a cap a multi-host outage
+	// (host BMC, peer BMCs, peer LXDs, each up to its own timeout) would hold
+	// graceful maintenance of healthy hosts for minutes. A pass that runs out is
+	// unknown: it stays pending, keeps its grace clock and retries next interval.
+	OutOfServiceHostProbeBudget = 45 * time.Second
 )
 
 // OutOfServiceHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";

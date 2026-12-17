@@ -137,6 +137,7 @@ Runbook to return the host:
 | Agreeing evaluations | 3 consecutive |
 | BMC off samples | 3 consecutive `off` readings |
 | LXD / BMC probe timeouts | 10s / 30s |
+| Probe time per evaluation | 45s in total; a pass that runs out stays pending and keeps its grace clock |
 | Unreachable responses | 500, 503 (502/504 are unknown) |
 | Peer sampling | 1–3 peers per check, negative cache 1m |
 | Early noschedule | 5m of a not-True node |
