@@ -1001,20 +1001,26 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 		}
 	}
 
-	eval.Outcome = "publish"
+	// The verdict is recorded as published only after every tag is on the host,
+	// so a cached publish never skips a missing tag. Until then it stays pending
+	// and the next pass retries the writes with the same opID.
+	eval.Outcome = "pending: publish tags"
 	tags, err := r.tags(maasMachine.Namespace)
 	if err != nil {
 		return false, true, opID, since, err
 	}
-	if err := maint.EnsureHostMaintenanceTags(tags, hostSystemID, opID); err != nil {
-		return false, true, opID, since, err
-	}
+	// The out-of-service tag goes on first, so VEC sees it before the
+	// maintenance and op tags make the host look like a live evacuation.
 	if err := tags.EnsureTagInInventory(maint.TagHostOutOfService); err != nil {
 		return false, true, opID, since, err
 	}
 	if err := tags.AddTagToHost(hostSystemID, maint.TagHostOutOfService); err != nil {
 		return false, true, opID, since, err
 	}
+	if err := maint.EnsureHostMaintenanceTags(tags, hostSystemID, opID); err != nil {
+		return false, true, opID, since, err
+	}
+	eval.Outcome = "publish"
 
 	var heldFor time.Duration
 	if !since.IsZero() {

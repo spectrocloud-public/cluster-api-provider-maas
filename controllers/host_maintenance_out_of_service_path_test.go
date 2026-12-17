@@ -26,11 +26,16 @@ type outOfServicePathTags struct {
 	added   []string
 	removed []string
 	err     error
+	// failOn fails only writes whose value ends with it.
+	failOn string
 }
 
 func (f *outOfServicePathTags) record(dst *[]string, v string) error {
 	if f.err != nil {
 		return f.err
+	}
+	if f.failOn != "" && strings.HasSuffix(v, f.failOn) {
+		return errors.New("MAAS 503")
 	}
 	*dst = append(*dst, v)
 	return nil
@@ -1336,5 +1341,33 @@ func TestEvaluateOutOfServiceHostFlagForcedBMCRunsPeerGuard(t *testing.T) {
 	}
 	if addedTag(tags.added, "host/"+maintenance.TagHostOutOfService) {
 		t.Fatalf("host-out-of-service must not be published: %v", tags.added)
+	}
+}
+
+// A tag write that fails keeps the verdict pending, even for a reconcile inside
+// the check interval, and the next pass retries it with the same opID. The
+// out-of-service tag is written before the maintenance and op tags.
+func TestEvaluateOutOfServiceHostPublishWaitsForAllTags(t *testing.T) {
+	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
+	tags.failOn = "host/" + maintenance.TagHostMaintenance
+	d, p, opID, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err == nil || d || !p || opID == "" {
+		t.Fatalf("a failed tag write must stay pending: outOfService=%v pending=%v opID=%q err=%v", d, p, opID, err)
+	}
+	if len(tags.added) == 0 || tags.added[0] != "host/"+maintenance.TagHostOutOfService {
+		t.Fatalf("the out-of-service tag must be written first: %v", tags.added)
+	}
+	r.outOfServiceHostEvalInterval = time.Hour
+	if d, p, _, _, _ := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard()); d || !p {
+		t.Fatalf("a cached evaluation must not treat a partial publish as published: outOfService=%v pending=%v", d, p)
+	}
+	tags.failOn = ""
+	r.outOfServiceHostEvalInterval = -1
+	d, _, again, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !d || again != opID {
+		t.Fatalf("the retry must publish with the same opID: outOfService=%v opID=%q want %q err=%v", d, again, opID, err)
+	}
+	if !addedTag(tags.added, "host/"+maintenance.BuildOpTag(opID)) {
+		t.Fatalf("the op tag must be on the host after the retry: %v", tags.added)
 	}
 }
