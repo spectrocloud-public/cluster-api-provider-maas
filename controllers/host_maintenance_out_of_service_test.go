@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	. "github.com/onsi/gomega"
@@ -191,6 +192,75 @@ func TestPendingVerdictRoute(t *testing.T) {
 			mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Annotations: tc.ann}}
 			if got := pendingVerdictRoute(mm); got != tc.want {
 				t.Fatalf("pendingVerdictRoute = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+type noScheduleHost struct{ tags []string }
+
+func (h *noScheduleHost) GetHost(id string) (maint.Machine, error) {
+	return maint.Machine{SystemID: id, Tags: h.tags}, nil
+}
+
+// HMC records its intent before adding noschedule, so ownership survives a
+// failed annotation patch or a restart between the MAAS write and the patch,
+// while a tag an operator set earlier is never claimed.
+func TestUnhealthyNoScheduleOwnership(t *testing.T) {
+	unhealthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
+		Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotReady",
+	}}}}
+	healthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
+		Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue, Reason: "Ready",
+	}}}}
+	old := "2020-01-01T00:00:00Z"
+	for _, tc := range []struct {
+		name        string
+		machine     *clusterv1.Machine
+		owned       string
+		hostTags    []string
+		wantOwned   string
+		wantAdded   bool
+		wantRemoved bool
+	}{
+		{name: "absent tag is added and claimed", machine: unhealthy, wantOwned: noScheduleOwnedTrue, wantAdded: true},
+		{name: "tag added before a failed patch is claimed on retry", machine: unhealthy, owned: noScheduleOwnedPending,
+			hostTags: []string{maint.TagHostNoSchedule}, wantOwned: noScheduleOwnedTrue},
+		{name: "operator tag is not claimed", machine: unhealthy, hostTags: []string{maint.TagHostNoSchedule}},
+		{name: "recovery removes a tag added under a pending intent", machine: healthy, owned: noScheduleOwnedPending,
+			hostTags: []string{maint.TagHostNoSchedule}, wantRemoved: true},
+		{name: "recovery with an intent but no tag removes nothing", machine: healthy, owned: noScheduleOwnedPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ann := map[string]string{NoScheduleUnhealthyAnnotation: old}
+			if tc.owned != "" {
+				ann[NoScheduleUnhealthyOwnedAnnotation] = tc.owned
+			}
+			mm := &infrav1beta1.MaasMachine{
+				ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "default", Annotations: ann},
+				Spec:       infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
+			}
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithStatusSubresource(&infrav1beta1.MaasMachine{}).WithObjects(mm).Build()
+			var stored infrav1beta1.MaasMachine
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "host"}, &stored); err != nil {
+				t.Fatal(err)
+			}
+			tags := &outOfServicePathTags{}
+			r := &HMCMaintenanceReconciler{Client: c, Log: logr.Discard(), UnhealthyNoScheduleAfter: time.Second,
+				newTagService: func(string) (maint.TagService, error) { return tags, nil },
+				newHostReader: func(string) (hostReader, error) { return &noScheduleHost{tags: tc.hostTags}, nil },
+			}
+			if _, err := r.reconcileUnhealthyNoSchedule(context.Background(), &stored, tc.machine, logr.Discard()); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			if got := stored.Annotations[NoScheduleUnhealthyOwnedAnnotation]; got != tc.wantOwned {
+				t.Fatalf("owned = %q, want %q", got, tc.wantOwned)
+			}
+			if got := addedTag(tags.added, "host-1/"+maint.TagHostNoSchedule); got != tc.wantAdded {
+				t.Fatalf("added = %v, want %v (%v)", got, tc.wantAdded, tags.added)
+			}
+			if got := addedTag(tags.removed, "host-1/"+maint.TagHostNoSchedule); got != tc.wantRemoved {
+				t.Fatalf("removed = %v, want %v (%v)", got, tc.wantRemoved, tags.removed)
 			}
 		})
 	}

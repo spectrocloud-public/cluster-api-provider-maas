@@ -63,6 +63,9 @@ type HMCMaintenanceReconciler struct {
 	// newTagService builds the tag service for a namespace. Tests override it to
 	// exercise the out-of-service host path without a MAAS server; nil uses the real client.
 	newTagService func(namespace string) (maint.TagService, error)
+	// newHostReader reads a host's MAAS record for a namespace. Tests override it;
+	// nil uses the real client.
+	newHostReader func(namespace string) (hostReader, error)
 
 	// OutOfServiceHostLXDProbe decides the out-of-service host LXD signal from a live MAAS vm-host
 	// refresh (which contacts the host's LXD API) instead of cached power states.
@@ -156,8 +159,12 @@ const (
 	// NoScheduleUnhealthyAnnotation records that HMC added noschedule because
 	// the node was unhealthy.
 	NoScheduleUnhealthyAnnotation = "maas.lxd.io/noschedule-unhealthy"
-	// NoScheduleUnhealthyOwnedAnnotation records that HMC actually added the tag.
+	// NoScheduleUnhealthyOwnedAnnotation records that HMC actually added the tag:
+	// "pending" is written before the MAAS write and "true" after it, so a failed
+	// annotation patch or a restart between the two writes keeps ownership.
 	NoScheduleUnhealthyOwnedAnnotation = "maas.lxd.io/noschedule-unhealthy-owned"
+	noScheduleOwnedPending             = "pending"
+	noScheduleOwnedTrue                = "true"
 )
 
 // Reconcile handles both MaasMachine evacuation finalizers and ConfigMap triggers
@@ -1411,19 +1418,26 @@ func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
 			// The tag was not added by HMC; only clear the observation clock.
 			return ctrl.Result{}, r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, "")
 		}
-		maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+		reader, err := r.hostReader(maasMachine.Namespace)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		host, err := maint.NewInventoryService(maasClient).GetHost(*maasMachine.Spec.SystemID)
+		host, err := reader.GetHost(*maasMachine.Spec.SystemID)
 		if err != nil {
 			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
 		}
 		if containsTag(host.Tags, maint.TagHostMaintenance) || hasOpTag(host.Tags) {
 			return ctrl.Result{}, nil
 		}
-		if err := maint.NewTagService(maasClient).RemoveTagFromHost(*maasMachine.Spec.SystemID, maint.TagHostNoSchedule); err != nil {
-			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+		// A pending intent whose MAAS write never happened leaves nothing to remove.
+		if containsTag(host.Tags, maint.TagHostNoSchedule) {
+			tags, err := r.tags(maasMachine.Namespace)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := tags.RemoveTagFromHost(*maasMachine.Spec.SystemID, maint.TagHostNoSchedule); err != nil {
+				return ctrl.Result{RequeueAfter: r.checkInterval()}, err
+			}
 		}
 		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, ""); err != nil {
 			return ctrl.Result{}, err
@@ -1452,24 +1466,42 @@ func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
 
-	maasClient, err := maint.NewMAASClient(r.Client, maasMachine.Namespace)
+	reader, err := r.hostReader(maasMachine.Namespace)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	host, err := maint.NewInventoryService(maasClient).GetHost(*maasMachine.Spec.SystemID)
+	host, err := reader.GetHost(*maasMachine.Spec.SystemID)
 	if err != nil {
 		return ctrl.Result{RequeueAfter: r.checkInterval()}, err
 	}
-	tags := maint.NewTagService(maasClient)
-	if !containsTag(host.Tags, maint.TagHostNoSchedule) {
+	tags, err := r.tags(maasMachine.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	switch {
+	case !containsTag(host.Tags, maint.TagHostNoSchedule):
+		// Persist the intent before the MAAS write. If the write succeeds and the
+		// next annotation patch fails, or HMC restarts in between, the retry finds
+		// the tag present with a pending intent and still claims it.
+		if owned != noScheduleOwnedPending {
+			if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, noScheduleOwnedPending); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if err := tags.EnsureTagInInventory(maint.TagHostNoSchedule); err != nil {
 			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
 		}
 		if err := tags.AddTagToHost(*maasMachine.Spec.SystemID, maint.TagHostNoSchedule); err != nil {
 			return ctrl.Result{RequeueAfter: r.checkInterval()}, err
 		}
-		// Record ownership only after HMC actually added a previously absent tag.
-		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, "true"); err != nil {
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, noScheduleOwnedTrue); err != nil {
+			return ctrl.Result{}, err
+		}
+	case owned == noScheduleOwnedPending:
+		// The tag is present and HMC recorded the intent while it was absent: the
+		// earlier pass added it. A tag an operator set before that is never
+		// claimed, because no intent was written for it.
+		if err := r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyOwnedAnnotation, noScheduleOwnedTrue); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -1528,6 +1560,23 @@ func (r *HMCMaintenanceReconciler) unhealthyNoScheduleAfter() time.Duration {
 		return r.UnhealthyNoScheduleAfter
 	}
 	return maint.DefaultHMCConfig().UnhealthyNoScheduleAfter
+}
+
+// hostReader reads a host's MAAS record.
+type hostReader interface {
+	GetHost(systemID string) (maint.Machine, error)
+}
+
+// hostReader returns the host reader for a namespace, using the test seam when set.
+func (r *HMCMaintenanceReconciler) hostReader(namespace string) (hostReader, error) {
+	if r.newHostReader != nil {
+		return r.newHostReader(namespace)
+	}
+	maasClient, err := maint.NewMAASClient(r.Client, namespace)
+	if err != nil {
+		return nil, err
+	}
+	return maint.NewInventoryService(maasClient), nil
 }
 
 // tags returns the tag service for a namespace, using the test seam when set.
