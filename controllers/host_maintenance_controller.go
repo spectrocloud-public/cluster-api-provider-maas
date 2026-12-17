@@ -1060,7 +1060,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 		log.Info("Out-of-service host verdict published", "host", hostSystemID, "opID", opID, "nodeReason", nodeReason, "evidence", evidence)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostOutOfServiceEvent,
-				"Host %s (MaasMachine %s) is out of service (opID %s): node not healthy (reason %s), %s; left allocated",
+				"Host %s (MaasMachine %s) is out of service (opID %s): node not healthy (reason %s), %s; it is not released through the normal path and is retired when its evacuation completes",
 				hostSystemID, maasMachine.Name, opID, nodeReason, evidence)
 		}
 	}
