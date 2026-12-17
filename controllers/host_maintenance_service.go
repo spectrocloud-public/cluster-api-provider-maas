@@ -90,11 +90,11 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	if err != nil {
 		return false, nil, "", fmt.Errorf("failed to get host details: %w", err)
 	}
-	deadHost := containsTag(host.Tags, maint.TagHostDead)
+	unreachableHost := containsTag(host.Tags, maint.TagHostUnreachable)
 
-	// Gate 1: replacement acknowledgement. A dead host skips this gate; its
+	// Gate 1: replacement acknowledgement. An unreachable host skips this gate; its
 	// VM records are handled by the orphan exemption below.
-	if !deadHost {
+	if !unreachableHost {
 		ready, err := s.checkWLCReadyTags(ctx, hostSystemID, vms, host, log)
 		if err != nil {
 			return false, vms, "replacement", fmt.Errorf("failed to check WLC ready tags: %w", err)
@@ -105,26 +105,26 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 		}
 	}
 
-	// Gate 2: no VM records left. On a dead host, records tagged
+	// Gate 2: no VM records left. On an unreachable host, records tagged
 	// maas-lxd-orphaned do not block; an untagged record still does. On a live
 	// host the tag is not an exemption.
-	remaining := emptyGateRemaining(vms, deadHost)
+	remaining := emptyGateRemaining(vms, unreachableHost)
 	if len(remaining) > 0 {
 		log.V(1).Info("Host not empty, evacuation blocked",
-			"host", hostSystemID, "vmCount", len(remaining), "deadHost", deadHost)
+			"host", hostSystemID, "vmCount", len(remaining), "unreachableHost", unreachableHost)
 		return false, remaining, "empty", nil
 	}
 
-	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "deadHost", deadHost)
+	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "unreachableHost", unreachableHost)
 	return true, vms, "", nil
 }
 
-// emptyGateRemaining applies the D26 orphan exemption: only on a dead host do
+// emptyGateRemaining applies the D26 orphan exemption: only on an unreachable host do
 // records tagged maas-lxd-orphaned stop blocking evacuation.
-func emptyGateRemaining(vms []maint.Machine, deadHost bool) []maint.Machine {
+func emptyGateRemaining(vms []maint.Machine, unreachableHost bool) []maint.Machine {
 	remaining := make([]maint.Machine, 0, len(vms))
 	for _, vm := range vms {
-		if deadHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
+		if unreachableHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
 			continue
 		}
 		remaining = append(remaining, vm)
@@ -141,7 +141,7 @@ func containsTag(tags []string, want string) bool {
 	return false
 }
 
-// ListHostVMs exposes the host inventory for the dead-host verdict.
+// ListHostVMs exposes the host inventory for the unreachable-host verdict.
 func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machine, error) {
 	return s.inventoryService.ListHostVMs(hostSystemID)
 }
@@ -245,10 +245,10 @@ func guardPeers(items []infrav1beta1.MaasMachine, currentHost string, opts Guard
 	return out
 }
 
-// lxdDeadSignal reports whether the host's VM records show an unreachable LXD:
+// lxdUnreachableSignal reports whether the host's VM records show an unreachable LXD:
 // at least one VM at power_state=error and none at on/off. unknown counts as
 // neither.
-func lxdDeadSignal(vms []maint.Machine) bool {
+func lxdUnreachableSignal(vms []maint.Machine) bool {
 	hasError := false
 	hasOnOff := false
 	for _, vm := range vms {
@@ -481,7 +481,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 // clearMaintenanceTags clears maintenance-related tags from the host
 func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID, opID string, log logr.Logger) error {
 	// Clear only the proven current operation. Other op tags may belong to a
-	// parallel dead-host operation and must not be erased here.
+	// parallel unreachable-host operation and must not be erased here.
 	for _, tag := range []string{maint.TagHostMaintenance, maint.BuildOpTag(opID)} {
 		if err := s.tagService.RemoveTagFromHost(hostSystemID, tag); err != nil {
 			log.Error(err, "failed to remove maintenance tag", "tag", tag, "host", hostSystemID)

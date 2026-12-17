@@ -27,9 +27,9 @@ const (
 	TagHostNoSchedule = "maas-lxd-host-noschedule"
 	// TagHostOpPrefix prefixes the maintenance session opId stored as a tag.
 	TagHostOpPrefix = "maas-lxd-hcp-op-"
-	// TagHostDead marks a host whose dead-host verdict is active.
-	TagHostDead = "maas-lxd-host-dead"
-	// TagVMOrphaned marks a VM record left on a dead parent.
+	// TagHostUnreachable marks a host whose unreachable-host verdict is active.
+	TagHostUnreachable = "maas-lxd-host-unreachable"
+	// TagVMOrphaned marks a VM record left on an unreachable parent.
 	TagVMOrphaned = "maas-lxd-orphaned"
 
 	// TagVMControlPlane marks a VM as a control-plane VM.

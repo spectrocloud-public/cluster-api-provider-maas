@@ -18,11 +18,11 @@ import (
 )
 
 // verdictRow is one line of the decision table: the gate configuration and the
-// expected outcome. Every row runs the real evaluateDeadHost.
+// expected outcome. Every row runs the real evaluateUnreachableHost.
 type verdictRow struct {
 	name string
 
-	node        string // "dead", "healthy", "missing"
+	node        string // "unreachable", "healthy", "missing"
 	lxdEnabled  bool
 	lxdProbe    bool // probe reachable?
 	lxdCached   string
@@ -40,14 +40,14 @@ type verdictRow struct {
 	enabled     bool
 	minSamples  int
 
-	wantDead    bool
-	wantPending bool
-	wantOutcome string
+	wantUnreachable bool
+	wantPending     bool
+	wantOutcome     string
 }
 
-func TestDeadHostDecisionTable(t *testing.T) {
+func TestUnreachableHostDecisionTable(t *testing.T) {
 	base := verdictRow{
-		node: "dead", lxdEnabled: true, lxdProbe: false, lxdCached: "on",
+		node: "unreachable", lxdEnabled: true, lxdProbe: false, lxdCached: "on",
 		bmcEnabled: true, powerType: "ipmi",
 		bmc: bmcOff, offSamples: 1, rackOn: true, rackPeers: 1, rackMin: 1,
 		bmcPeers: 1, enabled: true, minSamples: 1,
@@ -56,7 +56,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 		func() verdictRow {
 			r := base
 			r.name = "all gates pass, bmc off"
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -86,7 +86,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "lxd disabled publishes on the rest"
 			r.lxdEnabled = false
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -102,7 +102,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.name = "bmc check off: an on BMC is not consulted"
 			r.bmc = bmcOn
 			r.bmcEnabled = false
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -110,7 +110,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "bmc unreachable, guard met"
 			r.bmc = bmcUnreachable
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -134,7 +134,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r := base
 			r.name = "untrusted power type skipped"
 			r.powerType = "manual"
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -151,7 +151,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.name = "off samples accumulated publishes"
 			r.offSamples = 2
 			r.priorOff = true
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -175,7 +175,7 @@ func TestDeadHostDecisionTable(t *testing.T) {
 			r.name = "rack guard disabled publishes"
 			r.rackOn = false
 			r.rackPeers = 0
-			r.wantDead = true
+			r.wantUnreachable = true
 			r.wantOutcome = "publish"
 			return r
 		}(),
@@ -198,13 +198,13 @@ func TestDeadHostDecisionTable(t *testing.T) {
 
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
-			dead, pending, outcome, err := runVerdictRow(t, row)
+			unreachable, pending, outcome, err := runVerdictRow(t, row)
 			// An unknown probe is an error by design; the row still expects pending.
 			if err != nil && !(row.bmcUnknown && row.wantPending) {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if dead != row.wantDead || pending != row.wantPending {
-				t.Fatalf("dead=%v pending=%v, want dead=%v pending=%v (outcome=%q)", dead, pending, row.wantDead, row.wantPending, outcome)
+			if unreachable != row.wantUnreachable || pending != row.wantPending {
+				t.Fatalf("unreachable=%v pending=%v, want unreachable=%v pending=%v (outcome=%q)", unreachable, pending, row.wantUnreachable, row.wantPending, outcome)
 			}
 			if row.wantOutcome != "" && !strings.Contains(outcome, row.wantOutcome) {
 				t.Fatalf("outcome %q does not contain %q", outcome, row.wantOutcome)
@@ -214,17 +214,17 @@ func TestDeadHostDecisionTable(t *testing.T) {
 }
 
 // runVerdictRow builds the world for one row and runs the evaluator once.
-func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome string, err error) {
+func runVerdictRow(t *testing.T, row verdictRow) (unreachable, pending bool, outcome string, err error) {
 	t.Helper()
 	sys := "host"
 	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
 	mm := &infrav1beta1.MaasMachine{
 		ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "ns",
-			Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+			Annotations: map[string]string{HostUnreachableSinceAnnotation: old}},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys},
 	}
 	if row.priorOff {
-		mm.Annotations[DeadHostEvaluationAnnotation] = fmt.Sprintf(`{"bmc":"off","bmcOffSamples":%d,"since":%q,"outcome":"pending: BMC off samples"}`, 1, old)
+		mm.Annotations[UnreachableHostEvaluationAnnotation] = fmt.Sprintf(`{"bmc":"off","bmcOffSamples":%d,"since":%q,"outcome":"pending: BMC off samples"}`, 1, old)
 	}
 	objects := []*infrav1beta1.MaasMachine{mm}
 
@@ -244,15 +244,15 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		builder = builder.WithObjects(o)
 	}
 	inv := &fakeInventory{vms: vms}
-	tags := &deadPathTags{}
+	tags := &unreachablePathTags{}
 	c := builder.Build()
 	r := &HMCMaintenanceReconciler{
-		Client: c, Log: logr.Discard(), DeadHostGracePeriod: time.Minute,
-		EvacuationTimeout: time.Hour, DeadHostBMCProbe: row.bmcEnabled,
+		Client: c, Log: logr.Discard(), UnreachableHostGracePeriod: time.Minute,
+		EvacuationTimeout: time.Hour, UnreachableHostBMCProbe: row.bmcEnabled,
 		newTagService: func(string) (maintenance.TagService, error) { return tags, nil },
 	}
-	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
-		p := maintenance.DefaultDeadHostPolicy()
+	r.unreachableHostPolicy = func(context.Context, string) (maintenance.UnreachableHostPolicy, []string) {
+		p := maintenance.DefaultUnreachableHostPolicy()
 		p.DryRun = !row.enabled
 		p.LXD.Enable = row.lxdEnabled
 		if row.lxdEnabled {
@@ -265,8 +265,8 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		return p, nil
 	}
 	r.peerLXDProbe = func(context.Context, string) (bool, error) { return !row.peerLxdDown, nil }
-	r.DeadHostOffSamples = row.offSamples
-	r.DeadHostMinSamples = row.minSamples
+	r.UnreachableHostOffSamples = row.offSamples
+	r.UnreachableHostMinSamples = row.minSamples
 	inv.hosts = map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: row.powerType}}
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return row.lxdProbe, nil }
 	r.bmcProbe = func(_ context.Context, _, sid string) (bmcState, error) {
@@ -282,7 +282,7 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		return row.bmc, nil
 	}
 
-	machine := deadNodeMachine()
+	machine := unreachableNodeMachine()
 	switch row.node {
 	case "healthy":
 		machine = healthyMachine()
@@ -290,10 +290,10 @@ func runVerdictRow(t *testing.T, row verdictRow) (dead, pending bool, outcome st
 		machine = &clusterv1.Machine{}
 	}
 	svc := &HostMaintenanceService{client: c, namespace: "ns", tagService: tags, inventoryService: inv}
-	dead, pending, _, _, err = r.evaluateDeadHost(context.Background(), mm, machine, svc, "host", logr.Discard())
+	unreachable, pending, _, _, err = r.evaluateUnreachableHost(context.Background(), mm, machine, svc, "host", logr.Discard())
 	outcome = ""
-	if raw, ok := mm.Annotations[DeadHostEvaluationAnnotation]; ok {
+	if raw, ok := mm.Annotations[UnreachableHostEvaluationAnnotation]; ok {
 		outcome = raw
 	}
-	return dead, pending, outcome, err
+	return unreachable, pending, outcome, err
 }

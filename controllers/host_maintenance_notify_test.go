@@ -14,7 +14,7 @@ import (
 // verdict must be explained in the message alone and sent once, not every pass.
 
 func countWithheld(events string) int {
-	return strings.Count(events, DeadHostVerdictWithheldEvent)
+	return strings.Count(events, UnreachableHostVerdictWithheldEvent)
 }
 
 func TestWithheldEventBMCOn(t *testing.T) {
@@ -22,7 +22,7 @@ func TestWithheldEventBMCOn(t *testing.T) {
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
 
 	for i := 0; i < 2; i++ {
-		if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+		if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -31,12 +31,12 @@ func TestWithheldEventBMCOn(t *testing.T) {
 		t.Fatalf("want exactly one withheld event across two passes, got:\n%s", events)
 	}
 	for _, want := range []string{
-		"Warning " + DeadHostVerdictWithheldEvent,
+		"Warning " + UnreachableHostVerdictWithheldEvent,
 		"host host (MaasMachine mm)",
 		`NodeHealthy reason "NodeNotHealthy"`,
 		"LXD unreachable",
 		"the BMC reports the host powered on",
-		"cluster.deadHostPolicy.bmc.enable: false",
+		"cluster.unreachableHostPolicy.bmc.enable: false",
 	} {
 		if !strings.Contains(events, want) {
 			t.Fatalf("event missing %q:\n%s", want, events)
@@ -48,7 +48,7 @@ func TestWithheldEventBMCGuard(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcUnreachable, nil }
 
-	if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+	if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	events := drainEvents(r)
@@ -62,7 +62,7 @@ func TestWithheldEventPeerLXD(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
 	r.peerLXDProbe = func(context.Context, string) (bool, error) { return false, nil }
 
-	if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+	if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	events := drainEvents(r)
@@ -75,13 +75,13 @@ func TestWithheldEventPeerLXD(t *testing.T) {
 // A dry run reports through the evaluation record only.
 func TestWithheldEventNotSentInDryRun(t *testing.T) {
 	r, svc, mm, _ := bmcVerdictFixture(t)
-	r.deadHostPolicy = deadHostPolicyWith(func(p *maintenance.DeadHostPolicy) {
+	r.unreachableHostPolicy = unreachableHostPolicyWith(func(p *maintenance.UnreachableHostPolicy) {
 		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
 		p.DryRun = true
 	})
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
 
-	if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+	if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	if events := drainEvents(r); countWithheld(events) != 0 {
@@ -93,11 +93,11 @@ func TestWithheldEventNotSentInDryRun(t *testing.T) {
 func TestWithheldEventNotSentForNormalClears(t *testing.T) {
 	r, svc, mm, _ := bmcVerdictFixture(t)
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
-	if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard()); err != nil {
+	if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	r.lxdProbe = func(context.Context, string, string) (bool, error) { return true, nil }
-	if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil {
+	if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard()); err != nil {
 		t.Fatal(err)
 	}
 	if events := drainEvents(r); countWithheld(events) != 0 {
@@ -107,51 +107,51 @@ func TestWithheldEventNotSentForNormalClears(t *testing.T) {
 
 func TestPolicyIgnoredFieldsEvent(t *testing.T) {
 	r, svc, mm, _ := bmcVerdictFixture(t)
-	r.deadHostPolicy = func(context.Context, string) (maintenance.DeadHostPolicy, []string) {
-		p := maintenance.DefaultDeadHostPolicy()
+	r.unreachableHostPolicy = func(context.Context, string) (maintenance.UnreachableHostPolicy, []string) {
+		p := maintenance.DefaultUnreachableHostPolicy()
 		return p, []string{"checks.bmc: unknown field"}
 	}
 	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOn, nil }
 
 	for i := 0; i < 2; i++ {
-		if _, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard()); err != nil {
+		if _, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, healthyMachine(), svc, "host", logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	events := drainEvents(r)
-	if strings.Count(events, DeadHostPolicyIgnoredFieldsEvent) != 1 {
+	if strings.Count(events, UnreachableHostPolicyIgnoredFieldsEvent) != 1 {
 		t.Fatalf("want exactly one ignored-fields event across two passes:\n%s", events)
 	}
-	for _, want := range []string{"cluster.deadHostPolicy", "ns/" + maintenance.DeadHostPolicyConfigMap, "ignored: checks.bmc: unknown field"} {
+	for _, want := range []string{"cluster.unreachableHostPolicy", "ns/" + maintenance.UnreachableHostPolicyConfigMap, "ignored: checks.bmc: unknown field"} {
 		if !strings.Contains(events, want) {
 			t.Fatalf("event missing %q:\n%s", want, events)
 		}
 	}
 }
 
-func TestHostDeadEventNamesMachine(t *testing.T) {
+func TestHostUnreachableEventNamesMachine(t *testing.T) {
 	r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
-	dead, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
-	if err != nil || !dead {
-		t.Fatalf("expected a published verdict: dead=%v err=%v", dead, err)
+	unreachable, _, _, _, err := r.evaluateUnreachableHost(context.Background(), mm, unreachableNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !unreachable {
+		t.Fatalf("expected a published verdict: unreachable=%v err=%v", unreachable, err)
 	}
 	events := drainEvents(r)
-	if !strings.Contains(events, "Host host (MaasMachine mm) is dead") {
-		t.Fatalf("HostDead event must name the MaasMachine:\n%s", events)
+	if !strings.Contains(events, "Host host (MaasMachine mm) is unreachable") {
+		t.Fatalf("HostUnreachable event must name the MaasMachine:\n%s", events)
 	}
 }
 
-// The HostDead evidence names the checks that ran; a disabled check must never
+// The HostUnreachable evidence names the checks that ran; a disabled check must never
 // read as passed.
-func TestDeadHostEvidence(t *testing.T) {
-	base := maintenance.DefaultDeadHostPolicy()
+func TestUnreachableHostEvidence(t *testing.T) {
+	base := maintenance.DefaultUnreachableHostPolicy()
 	noLXD := base
 	noLXD.LXD.Enable = false
 	noPeer := base
 	noPeer.LXD.PeerLXD = false
 	cases := []struct {
 		name      string
-		policy    maintenance.DeadHostPolicy
+		policy    maintenance.UnreachableHostPolicy
 		probed    bool
 		bmc       bool
 		bmcEv     string
@@ -172,7 +172,7 @@ func TestDeadHostEvidence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := deadHostEvidence(tc.policy, tc.probed, tc.bmc, tc.bmcEv, tc.held)
+			got := unreachableHostEvidence(tc.policy, tc.probed, tc.bmc, tc.bmcEv, tc.held)
 			for _, w := range tc.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("evidence %q missing %q", got, w)

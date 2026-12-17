@@ -115,7 +115,7 @@ const (
 // PCP-7843 only wires the reasons the current HMC can determine:
 // VMsRemaining, WaitingForReplacement, EvacuationCheckFailed and
 // EvacuationComplete. The remaining reasons are defined now so later slices
-// (session ownership, dead-host verdict, timeout, skip-evacuation) share one
+// (session ownership, unreachable-host verdict, timeout, skip-evacuation) share one
 // vocabulary; they are not set by this change.
 const (
 	// HostEvacuationReadyCondition reports whether the host is ready to be released.
@@ -136,7 +136,7 @@ const (
 
 	// Reserved for later slices.
 	HostEvacuationWaitingForSessionReason = "WaitingForSession"
-	HostEvacuationHostDeadReason          = "HostDead"
+	HostEvacuationHostUnreachableReason   = "HostUnreachable"
 	HostEvacuationTimedOutReason          = "EvacuationTimedOut"
 	HostEvacuationSkipRequestedReason     = "SkipEvacuationRequested"
 )
@@ -161,11 +161,11 @@ const (
 	// ReleaseCompleteReason means the VM was released or its record was removed.
 	ReleaseCompleteReason = "ReleaseComplete"
 
-	// OrphanedOnDeadParentReason means the finalizer was released and the MAAS
-	// record was left behind because release kept failing on a dead parent.
-	OrphanedOnDeadParentReason = "OrphanedOnDeadParent"
+	// OrphanedOnUnreachableParentReason means the finalizer was released and the MAAS
+	// record was left behind because release kept failing on an unreachable parent.
+	OrphanedOnUnreachableParentReason = "OrphanedOnUnreachableParent"
 
-	// HostLeftAllocatedReason means a dead HCP host was left Deployed and owned
+	// HostLeftAllocatedReason means an unreachable HCP host was left Deployed and owned
 	// instead of being released or marked Broken.
 	HostLeftAllocatedReason = "HostLeftAllocated"
 )

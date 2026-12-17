@@ -14,33 +14,33 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// DeadHostPolicyConfigMap holds the optional dead-host verdict policy. Every field
+// UnreachableHostPolicyConfigMap holds the optional unreachable-host verdict policy. Every field
 // is optional; an omitted or invalid field falls back to its built-in default.
 const (
-	DeadHostPolicyConfigMap = "capmaas-dead-host-policy"
-	DeadHostPolicyDataKey   = "policy"
+	UnreachableHostPolicyConfigMap = "capmaas-unreachable-host-policy"
+	UnreachableHostPolicyDataKey   = "policy"
 )
 
 // Values that are fixed rather than configured: they describe controller cadence
 // and probe mechanics, not what the verdict trusts.
 const (
-	// DeadHostGraceFloor is the shortest grace period the policy accepts, so a
+	// UnreachableHostGraceFloor is the shortest grace period the policy accepts, so a
 	// configuration mistake cannot make the verdict fire on a signal flap.
-	DeadHostGraceFloor = 5 * time.Minute
+	UnreachableHostGraceFloor = 5 * time.Minute
 
-	DeadHostCheckInterval = 30 * time.Second
-	DeadHostMinSamples    = 3
-	DeadHostLXDTimeout    = 10 * time.Second
-	DeadHostBMCTimeout    = 30 * time.Second
-	DeadHostBMCOffSamples = 3
-	DeadHostGuardMinPeers = 1
-	DeadHostGuardMaxPeers = 3
-	DeadHostGuardCacheTTL = time.Minute
+	UnreachableHostCheckInterval = 30 * time.Second
+	UnreachableHostMinSamples    = 3
+	UnreachableHostLXDTimeout    = 10 * time.Second
+	UnreachableHostBMCTimeout    = 30 * time.Second
+	UnreachableHostBMCOffSamples = 3
+	UnreachableHostGuardMinPeers = 1
+	UnreachableHostGuardMaxPeers = 3
+	UnreachableHostGuardCacheTTL = time.Minute
 )
 
-// DeadHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";
+// UnreachableHostUnavailableHTTPStatuses are the MAAS responses read as "unreachable";
 // anything else is unknown.
-var DeadHostUnavailableHTTPStatuses = []int{500, 503}
+var UnreachableHostUnavailableHTTPStatuses = []int{500, 503}
 
 // LXD operations the verdict can use to observe a host's LXD.
 const (
@@ -53,84 +53,84 @@ const (
 	LXDCheckRefreshHost = "refreshHost"
 )
 
-// DeadHostQueryablePowerTypes are the MAAS power drivers that implement a power
+// UnreachableHostQueryablePowerTypes are the MAAS power drivers that implement a power
 // query, from the MAAS power-driver reference. A host on any other driver (for
 // example manual or webhook) has no BMC evidence: its BMC check is skipped, never
 // read as an unreachable BMC.
-var DeadHostQueryablePowerTypes = []string{
+var UnreachableHostQueryablePowerTypes = []string{
 	"ipmi", "redfish", "amt", "virsh", "vmware", "ucsm", "mscm", "hmc", "nova", "rsd", "sm15k",
 }
 
-// DeadHostLXDCheck configures the LXD evidence. The node gate is always on and
+// UnreachableHostLXDCheck configures the LXD evidence. The node gate is always on and
 // is not configurable.
-type DeadHostLXDCheck struct {
+type UnreachableHostLXDCheck struct {
 	// Enable requires the host's LXD to be unreachable.
 	Enable bool
 	// PeerLXD requires another host's LXD to answer, so a site-wide LXD outage
-	// is not read as one host's death.
+	// is not read as one host being down.
 	PeerLXD bool
 	// HealthCheckMethod is LXDCheckVMPowerState or LXDCheckRefreshHost.
 	HealthCheckMethod string
 }
 
-// DeadHostBMCCheck configures the BMC evidence: "on" means alive and clears the
-// verdict, "off" is evidence of death, and an unreachable BMC counts only when
+// UnreachableHostBMCCheck configures the BMC evidence: "on" means alive and clears the
+// verdict, "off" is evidence the host is down, and an unreachable BMC counts only when
 // another host's BMC answers.
-type DeadHostBMCCheck struct {
+type UnreachableHostBMCCheck struct {
 	Enable bool
 }
 
-// DeadHostPolicy is the complete configuration for the dead-host verdict.
-type DeadHostPolicy struct {
+// UnreachableHostPolicy is the complete configuration for the unreachable-host verdict.
+type UnreachableHostPolicy struct {
 	DryRun      bool // true = observe only, publish nothing
 	GracePeriod time.Duration
-	LXD         DeadHostLXDCheck
-	BMC         DeadHostBMCCheck
+	LXD         UnreachableHostLXDCheck
+	BMC         UnreachableHostBMCCheck
 	// ComparePeersIn scopes the peer hosts used by both the peer LXD check and
 	// the peer BMC check: "any", "zone" or "pool".
 	ComparePeersIn string
 }
 
-// DefaultDeadHostPolicy returns conservative defaults for an unknown MAAS.
-func DefaultDeadHostPolicy() DeadHostPolicy {
-	return DeadHostPolicy{
+// DefaultUnreachableHostPolicy returns conservative defaults for an unknown MAAS.
+func DefaultUnreachableHostPolicy() UnreachableHostPolicy {
+	return UnreachableHostPolicy{
 		DryRun:         false,
 		GracePeriod:    10 * time.Minute,
-		LXD:            DeadHostLXDCheck{Enable: true, PeerLXD: true, HealthCheckMethod: LXDCheckVMPowerState},
-		BMC:            DeadHostBMCCheck{Enable: true},
+		LXD:            UnreachableHostLXDCheck{Enable: true, PeerLXD: true, HealthCheckMethod: LXDCheckVMPowerState},
+		BMC:            UnreachableHostBMCCheck{Enable: true},
 		ComparePeersIn: "pool",
 	}
 }
 
-// LoadDeadHostPolicy reads the policy ConfigMap for a namespace. A missing ConfigMap
+// LoadUnreachableHostPolicy reads the policy ConfigMap for a namespace. A missing ConfigMap
 // means defaults; an unreadable or invalid one also means defaults, with warnings.
-func LoadDeadHostPolicy(ctx context.Context, c client.Client, namespace string) (DeadHostPolicy, []string) {
-	def := DefaultDeadHostPolicy()
+func LoadUnreachableHostPolicy(ctx context.Context, c client.Client, namespace string) (UnreachableHostPolicy, []string) {
+	def := DefaultUnreachableHostPolicy()
 	if c == nil || namespace == "" {
 		return def, nil
 	}
 	cm := &corev1.ConfigMap{}
-	key := types.NamespacedName{Namespace: namespace, Name: DeadHostPolicyConfigMap}
+	key := types.NamespacedName{Namespace: namespace, Name: UnreachableHostPolicyConfigMap}
 	if err := c.Get(ctx, key, cm); err != nil {
 		if apierrors.IsNotFound(err) {
 			return def, nil
 		}
-		return def, []string{fmt.Sprintf("read %s/%s: %v", namespace, DeadHostPolicyConfigMap, err)}
+		return def, []string{fmt.Sprintf("read %s/%s: %v", namespace, UnreachableHostPolicyConfigMap, err)}
 	}
-	raw := strings.TrimSpace(cm.Data[DeadHostPolicyDataKey])
+	raw := strings.TrimSpace(cm.Data[UnreachableHostPolicyDataKey])
 	if raw == "" {
 		return def, nil
 	}
-	return ParseDeadHostPolicy([]byte(raw))
+	return ParseUnreachableHostPolicy([]byte(raw))
 }
 
-// ParseDeadHostPolicy merges a YAML document onto the defaults. Invalid or unknown
+// ParseUnreachableHostPolicy merges a YAML document onto the defaults. Invalid or unknown
 // fields keep their default and are reported; a malformed document returns defaults.
-func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
-	p := DefaultDeadHostPolicy()
+func ParseUnreachableHostPolicy(raw []byte) (UnreachableHostPolicy, []string) {
+	p := DefaultUnreachableHostPolicy()
 	doc := map[string]any{}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return p, []string{fmt.Sprintf("%s: %v", DeadHostPolicyDataKey, err)}
+		return p, []string{fmt.Sprintf("%s: %v", UnreachableHostPolicyDataKey, err)}
 	}
 	var warns []string
 	getBool := func(path string, dst *bool) {
@@ -174,13 +174,13 @@ func ParseDeadHostPolicy(raw []byte) (DeadHostPolicy, []string) {
 	getBool("bmc.enable", &p.BMC.Enable)
 	getString("comparePeersIn", &p.ComparePeersIn)
 
-	warns = append(warns, unknownDeadHostPolicyFields(doc)...)
-	warns = append(warns, validateDeadHostPolicy(&p, DefaultDeadHostPolicy())...)
+	warns = append(warns, unknownUnreachableHostPolicyFields(doc)...)
+	warns = append(warns, validateUnreachableHostPolicy(&p, DefaultUnreachableHostPolicy())...)
 	sort.Strings(warns)
 	return p, warns
 }
 
-func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
+func validateUnreachableHostPolicy(p *UnreachableHostPolicy, def UnreachableHostPolicy) []string {
 	var w []string
 	if m := p.LXD.HealthCheckMethod; m != LXDCheckVMPowerState && m != LXDCheckRefreshHost {
 		w = append(w, fmt.Sprintf("lxd.lxdHealthCheckMethod: %q is not one of [%s %s]", m, LXDCheckVMPowerState, LXDCheckRefreshHost))
@@ -192,16 +192,16 @@ func validateDeadHostPolicy(p *DeadHostPolicy, def DeadHostPolicy) []string {
 	}
 	// A floor rather than a reset: the period may be tuned, but not below the point
 	// where one signal flap could publish a verdict.
-	if p.GracePeriod < DeadHostGraceFloor {
-		w = append(w, fmt.Sprintf("gracePeriod: clamped to the %s floor", DeadHostGraceFloor))
-		p.GracePeriod = DeadHostGraceFloor
+	if p.GracePeriod < UnreachableHostGraceFloor {
+		w = append(w, fmt.Sprintf("gracePeriod: clamped to the %s floor", UnreachableHostGraceFloor))
+		p.GracePeriod = UnreachableHostGraceFloor
 	}
 	return w
 }
 
-// unknownDeadHostPolicyFields reports keys the policy does not understand, so a
+// unknownUnreachableHostPolicyFields reports keys the policy does not understand, so a
 // typo or a key from an older schema is visible instead of silently ignored.
-func unknownDeadHostPolicyFields(doc map[string]any) []string {
+func unknownUnreachableHostPolicyFields(doc map[string]any) []string {
 	allowed := map[string]struct{}{
 		"dryRun": {}, "gracePeriod": {}, "comparePeersIn": {},
 		"lxd.enable": {}, "lxd.peerLxd": {}, "lxd.lxdHealthCheckMethod": {},
@@ -246,7 +246,7 @@ func lookupPath(doc map[string]any, path string) (any, bool) {
 // QueryablePowerType reports whether a MAAS power driver implements a power query.
 func QueryablePowerType(powerType string) bool {
 	powerType = strings.ToLower(strings.TrimSpace(powerType))
-	for _, t := range DeadHostQueryablePowerTypes {
+	for _, t := range UnreachableHostQueryablePowerTypes {
 		if t == powerType {
 			return true
 		}

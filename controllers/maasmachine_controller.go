@@ -97,10 +97,10 @@ type MaasMachineReconciler struct {
 	evacuationState evacuationStateTracker
 
 	// Release policy. Zero values fall back to maint.DefaultReleaseConfig.
-	ReleaseAPITimeout      time.Duration
-	ReleaseRetryBudget     time.Duration
-	OrphanOnDeadHost       bool
-	DeadParentReleaseGrace time.Duration
+	ReleaseAPITimeout             time.Duration
+	ReleaseRetryBudget            time.Duration
+	OrphanOnUnreachableHost       bool
+	UnreachableParentReleaseGrace time.Duration
 
 	// Test seams for the out-of-band guest path; nil uses the MAAS client.
 	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
@@ -223,7 +223,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	// Once this controller has released its own finalizer it must stop acting on
 	// the machine, even when another finalizer keeps the object around. A later
 	// reconcile would otherwise release the VM and delete the MAAS record that
-	// orphaning (OrphanedOnDeadParent) promises to preserve.
+	// orphaning (OrphanedOnUnreachableParent) promises to preserve.
 	if !controllerutil.ContainsFinalizer(maasMachine, infrav1beta1.MachineFinalizer) {
 		return ctrl.Result{}, nil
 	}
@@ -263,14 +263,14 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	// A dead HCP host is left allocated. Make no release, power or erase call;
+	// An unreachable HCP host is left allocated. Make no release, power or erase call;
 	// the admin retires it through the runbook.
-	if hostDeadOp := maasMachine.Annotations[HostDeadAnnotation]; hostDeadOp != "" {
+	if hostUnreachableOp := maasMachine.Annotations[HostUnreachableAnnotation]; hostUnreachableOp != "" {
 		systemID := ""
 		if maasMachine.Spec.SystemID != nil {
 			systemID = *maasMachine.Spec.SystemID
 		}
-		msg := fmt.Sprintf("dead host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostDeadOp)
+		msg := fmt.Sprintf("unreachable host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostUnreachableOp)
 		statusPatch := client.MergeFrom(maasMachine.DeepCopy())
 		conditions.MarkFalse(maasMachine, infrav1beta1.ReleaseReadyCondition, infrav1beta1.HostLeftAllocatedReason,
 			clusterv1.ConditionSeverityWarning, "%s", msg)
@@ -279,12 +279,12 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 		if r.Recorder != nil {
-			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostDead", "%s", msg)
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostUnreachable", "%s", msg)
 		}
 		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
 		controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
 		if err := r.Patch(ctx, maasMachine, finalizerPatch); err != nil {
-			machineScope.Error(err, "failed to remove Machine finalizer for dead host")
+			machineScope.Error(err, "failed to remove Machine finalizer for unreachable host")
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
@@ -525,13 +525,13 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
-	// A host under a dead-host verdict is left allocated for an operator. Normal
+	// A host under an unreachable-host verdict is left allocated for an operator. Normal
 	// reconciliation must not power it on, deploy to it or rewrite its tags; the
 	// deletion path owns finalizer removal. HMC can publish the verdict while the
 	// owner Machine is already deleting but this MaasMachine is not yet, so this
 	// cannot key off a deletionTimestamp.
-	if maasMachine.Annotations[HostDeadAnnotation] != "" {
-		machineScope.Info("Host is under a dead-host verdict; leaving it allocated")
+	if maasMachine.Annotations[HostUnreachableAnnotation] != "" {
+		machineScope.Info("Host is under an unreachable-host verdict; leaving it allocated")
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
@@ -1010,13 +1010,13 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	maintenanceTags := []string{
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
-		maintenance.TagHostDead,
+		maintenance.TagHostUnreachable,
 		maintenance.TagVMControlPlane, // VM control plane tag
 	}
 
 	// A Deployed host is not automatically a clean one. HMC deliberately holds
 	// tags on hosts that stay Deployed: an unhealthy host carries noschedule,
-	// and a dead host left allocated carries host-dead plus maintenance and
+	// and an unreachable host left allocated carries host-unreachable plus maintenance and
 	// noschedule. Removing those here would fight HMC and strip the tag within
 	// one reconcile. Only tags with no current owner are stale.
 	skip := staleTagExemptions(machineScope.MaasMachine)
@@ -1075,7 +1075,7 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 // owner and so must not be treated as stale leftovers.
 //
 // A tag is owned when:
-//   - the host is under a dead-host verdict (HostDeadAnnotation): host-dead,
+//   - the host is under an unreachable-host verdict (HostUnreachableAnnotation): host-unreachable,
 //     maintenance and noschedule all belong to that verdict;
 //   - HMC itself added noschedule because the node was unhealthy
 //     (NoScheduleUnhealthyOwnedAnnotation). The observation clock alone is not
@@ -1096,8 +1096,8 @@ func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine) map[string]bool {
 	}
 	ann := maasMachine.Annotations
 
-	if ann[HostDeadAnnotation] != "" {
-		skip[maintenance.TagHostDead] = true
+	if ann[HostUnreachableAnnotation] != "" {
+		skip[maintenance.TagHostUnreachable] = true
 		skip[maintenance.TagHostMaintenance] = true
 		skip[maintenance.TagHostNoSchedule] = true
 	}

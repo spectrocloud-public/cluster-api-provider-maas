@@ -22,34 +22,34 @@ func TestStaleTagExemptionsCleanHostExemptsNothing(t *testing.T) {
 	}
 }
 
-// A dead-host verdict owns host-dead plus the maintenance and noschedule tags
+// An unreachable-host verdict owns host-unreachable plus the maintenance and noschedule tags
 // that accompany it. Stripping any of them would undo the verdict.
-func TestStaleTagExemptionsDeadHostKeepsItsTags(t *testing.T) {
-	skip := staleTagExemptions(mmWith(map[string]string{HostDeadAnnotation: "op-dead-1"}))
+func TestStaleTagExemptionsUnreachableHostKeepsItsTags(t *testing.T) {
+	skip := staleTagExemptions(mmWith(map[string]string{HostUnreachableAnnotation: "op-unreachable-1"}))
 	for _, tag := range []string{
-		maintenance.TagHostDead,
+		maintenance.TagHostUnreachable,
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
 	} {
 		if !skip[tag] {
-			t.Errorf("dead host must keep %s", tag)
+			t.Errorf("unreachable host must keep %s", tag)
 		}
 	}
 	if skip[maintenance.TagVMControlPlane] {
-		t.Error("wlc-cp is not owned by a dead-host verdict")
+		t.Error("wlc-cp is not owned by an unreachable-host verdict")
 	}
 }
 
 // The early-unhealthy signal owns only noschedule, and only once HMC added it.
-// It must not protect host-dead, or a stale dead tag would survive on a merely
+// It must not protect host-unreachable, or a stale unreachable tag would survive on a merely
 // unhealthy host.
 func TestStaleTagExemptionsUnhealthyOwnsOnlyNoSchedule(t *testing.T) {
 	skip := staleTagExemptions(mmWith(map[string]string{NoScheduleUnhealthyOwnedAnnotation: "true"}))
 	if !skip[maintenance.TagHostNoSchedule] {
 		t.Error("unhealthy host must keep noschedule")
 	}
-	if skip[maintenance.TagHostDead] {
-		t.Error("unhealthy is not dead; host-dead must still be cleanable")
+	if skip[maintenance.TagHostUnreachable] {
+		t.Error("unhealthy is not unreachable; host-unreachable must still be cleanable")
 	}
 	if skip[maintenance.TagHostMaintenance] {
 		t.Error("unhealthy alone does not own the maintenance tag")

@@ -1,13 +1,13 @@
-# Dead-host verdict policy
+# Unreachable-host verdict policy
 
-The dead-host verdict is evaluated while an HCP host's Machine is deleting. It
-declares the host dead only when the required evidence holds for `gracePeriod`.
+The unreachable-host verdict is evaluated while an HCP host's Machine is deleting. It
+declares the host unreachable only when the required evidence holds for `gracePeriod`.
 The policy is optional: with no ConfigMap the code defaults apply.
 
 ## Where the policy lives
 
-- **Palette (preferred):** set `cluster.deadHostPolicy` in the cluster's Kubernetes
-  pack values. Palette writes `ConfigMap/capmaas-dead-host-policy` in the cluster
+- **Palette (preferred):** set `cluster.unreachableHostPolicy` in the cluster's Kubernetes
+  pack values. Palette writes `ConfigMap/capmaas-unreachable-host-policy` in the cluster
   namespace, labelled `app.kubernetes.io/managed-by: palette` and owned by the
   `SpectroCluster`. Removing the key deletes the ConfigMap; a ConfigMap Palette does
   not own is left alone.
@@ -36,20 +36,20 @@ comparePeersIn: pool                   # pool | zone | any
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/dead-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
+| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/unreachable-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
 | `gracePeriod` | `10m` (floor `5m`) | How long the evidence must hold before publishing. Shorter values are clamped to 5m with a warning. |
 | `lxd.enable` | `true` | Require the host's LXD to be unreachable (see `lxd.lxdHealthCheckMethod`). |
-| `lxd.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host's death. The peer is asked live, through a power query on one of its VMs. |
+| `lxd.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host being down. The peer is asked live, through a power query on one of its VMs. |
 | `lxd.lxdHealthCheckMethod` | `vmPowerState` | How the host's LXD is observed. `vmPowerState` reads the power states MAAS stores for the host's VMs and never contacts the host, but MAAS does not refresh them while the host is unreachable. `refreshHost` asks MAAS to refresh the vm-host, which contacts the host's LXD API; stronger, but it runs MAAS's registration sync for that host. |
-| `bmc.enable` | `true` | Use the host's BMC. `on` means the host is alive and clears the verdict; `off` is evidence of death; an unreachable BMC counts only when another host's BMC answers. Set `false` when you do not want a verdict from the BMC. |
+| `bmc.enable` | `true` | Use the host's BMC. `on` means the host is alive and clears the verdict; `off` is evidence the host is down; an unreachable BMC counts only when another host's BMC answers. Set `false` when you do not want a verdict from the BMC. |
 | `comparePeersIn` | `pool` | Where peer hosts are looked up, for both peer checks: the peer LXD check (`lxd.peerLxd`) and the peer BMC check that backs an unreachable BMC. Same MAAS resource pool, same failure domain (`zone`), or anywhere (`any`). A host without placement information falls back to `any`. |
 
 The node gate (`NodeHealthy`) is always on and not configurable. A missing
-condition holds the verdict rather than being read as death.
+condition holds the verdict rather than being read as the host being down.
 
 ### Deciding on the BMC
 
-Start with `dryRun: true` and delete a test Machine on a host you know is dead.
+Start with `dryRun: true` and delete a test Machine on a host you know is unreachable.
 
 - `"bmc":"off"` or `"bmc":"unreachable"` with `"bmcGuard":"pass"` → the BMC is
   giving useful evidence; keep `bmc.enable: true`.
@@ -67,7 +67,7 @@ Power drivers with a power query: `ipmi`, `redfish`, `amt`, `virsh`, `vmware`,
 Can the MAAS rack controller reach every host's LXD API on 8443, and is it
 acceptable for MAAS to reconcile VM records when it does?
 
-- **yes:** use `refreshHost`. It is the operation that can actually observe a dead LXD.
+- **yes:** use `refreshHost`. It is the operation that can actually observe an unreachable LXD.
 - **no:** keep `vmPowerState`. It is safe but its stored states can lag while the
   host is unreachable, so the LXD signal may not fire.
 
@@ -83,12 +83,12 @@ message names the host, the machine and what to change.
 
 | Event (reason) | Type | When | What to do |
 |---|---|---|---|
-| `HostDead` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | The host is left allocated for repair; follow the dead-host runbook. |
-| `DeadHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really dead. |
-| `DeadHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.deadHostPolicy`; defaults are used until then. |
+| `HostUnreachable` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | The host is left allocated for repair; follow the unreachable-host runbook. |
+| `UnreachableHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really unreachable. |
+| `UnreachableHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.unreachableHostPolicy`; defaults are used until then. |
 
 Normal clears (a healthy node, reachable LXD) send no event. In a dry run the
-outcome is only in `maas.lxd.io/dead-host-evaluation`.
+outcome is only in `maas.lxd.io/unreachable-host-evaluation`.
 
 ## Fixed behaviour (not configurable)
 
@@ -109,7 +109,7 @@ them for lab/ops use.
 
 ## Examples
 
-Dead hosts may still report BMC `on`:
+Hosts that are down may still report BMC `on`:
 
 ```yaml
 bmc:
@@ -141,17 +141,17 @@ comparePeersIn: zone
 
 ## Flags versus the policy
 
-- `--hmc-dead-host-verdict=false` is the global kill switch and has the same effect
+- `--hmc-unreachable-host-verdict=false` is the global kill switch and has the same effect
   as `dryRun: true`.
-- `--hmc-dead-host-lxd-probe` forces `lxd.lxdHealthCheckMethod: refreshHost`; the policy can still
+- `--hmc-unreachable-host-lxd-probe` forces `lxd.lxdHealthCheckMethod: refreshHost`; the policy can still
   turn the LXD check off.
-- `--hmc-dead-host-bmc-probe` forces the BMC check on.
-- `--hmc-dead-host-grace-period`, `--hmc-evacuation-timeout` and
+- `--hmc-unreachable-host-bmc-probe` forces the BMC check on.
+- `--hmc-unreachable-host-grace-period`, `--hmc-evacuation-timeout` and
   `--hmc-unhealthy-noschedule-after` apply only when the operator passes them.
 
 ## Rollout
 
 1. Deploy with `dryRun: true`; delete a Machine on a non-production host and read
-   `maas.lxd.io/dead-host-evaluation`.
+   `maas.lxd.io/unreachable-host-evaluation`.
 2. Adjust `bmc.enable` and `lxd.lxdHealthCheckMethod` from what the record shows.
 3. Set `dryRun: false`. No restart is needed.

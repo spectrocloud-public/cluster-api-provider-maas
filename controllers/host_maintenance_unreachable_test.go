@@ -20,7 +20,7 @@ import (
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
 )
 
-func TestNodeDeadSignal(t *testing.T) {
+func TestNodeUnreachableSignal(t *testing.T) {
 	tests := []struct {
 		name string
 		cond *metav1.Condition
@@ -28,11 +28,11 @@ func TestNodeDeadSignal(t *testing.T) {
 	}{
 		{name: "missing condition proves nothing", want: false},
 		{name: "healthy", cond: &metav1.Condition{Status: metav1.ConditionTrue}, want: false},
-		{name: "connection down is not a dead signal", cond: &metav1.Condition{
+		{name: "connection down is not an unreachable signal", cond: &metav1.Condition{
 			Status: metav1.ConditionFalse, Reason: clusterv1.MachineNodeConnectionDownReason,
 		}, want: false},
-		{name: "false is a dead signal", cond: &metav1.Condition{Status: metav1.ConditionFalse}, want: true},
-		{name: "unknown is a dead signal", cond: &metav1.Condition{Status: metav1.ConditionUnknown}, want: true},
+		{name: "false is an unreachable signal", cond: &metav1.Condition{Status: metav1.ConditionFalse}, want: true},
+		{name: "unknown is an unreachable signal", cond: &metav1.Condition{Status: metav1.ConditionUnknown}, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -42,14 +42,14 @@ func TestNodeDeadSignal(t *testing.T) {
 				tc.Type = clusterv1.MachineNodeHealthyCondition
 				machine.Status.Conditions = []metav1.Condition{tc}
 			}
-			if got, _ := nodeDeadSignal(machine); got != tt.want {
-				t.Fatalf("nodeDeadSignal = %v, want %v", got, tt.want)
+			if got, _ := nodeUnreachableSignal(machine); got != tt.want {
+				t.Fatalf("nodeUnreachableSignal = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestLXDDeadSignal(t *testing.T) {
+func TestLXDUnreachableSignal(t *testing.T) {
 	tests := []struct {
 		name  string
 		state []string
@@ -68,14 +68,14 @@ func TestLXDDeadSignal(t *testing.T) {
 			for i, state := range tt.state {
 				vms = append(vms, maint.Machine{SystemID: string(rune('a' + i)), PowerState: state})
 			}
-			if got := lxdDeadSignal(vms); got != tt.want {
-				t.Fatalf("lxdDeadSignal = %v, want %v", got, tt.want)
+			if got := lxdUnreachableSignal(vms); got != tt.want {
+				t.Fatalf("lxdUnreachableSignal = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestReconcileDeleteLeavesDeadHostAllocated(t *testing.T) {
+func TestReconcileDeleteLeavesUnreachableHostAllocated(t *testing.T) {
 	g := NewGomegaWithT(t)
 	scheme := hmcTestScheme(t)
 	mm := &infrav1beta1.MaasMachine{
@@ -83,7 +83,7 @@ func TestReconcileDeleteLeavesDeadHostAllocated(t *testing.T) {
 			Name:        "host",
 			Namespace:   "default",
 			Finalizers:  []string{infrav1beta1.MachineFinalizer},
-			Annotations: map[string]string{HostDeadAnnotation: "dead-op"},
+			Annotations: map[string]string{HostUnreachableAnnotation: "unreachable-op"},
 		},
 		Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
 	}
@@ -111,9 +111,9 @@ func TestReconcileDeleteLeavesDeadHostAllocated(t *testing.T) {
 	g.Expect(cond.Message).To(ContainSubstring("host-1"))
 	select {
 	case event := <-recorder.Events:
-		g.Expect(event).To(ContainSubstring(HostDeadEvent))
+		g.Expect(event).To(ContainSubstring(HostUnreachableEvent))
 	default:
-		t.Fatal("expected a HostDead event")
+		t.Fatal("expected a HostUnreachable event")
 	}
 }
 

@@ -31,12 +31,12 @@ import "time"
 
 // HMCConfig configures Host Maintenance Controller timeouts and policy.
 type HMCConfig struct {
-	PerWLCMoveTimeout        time.Duration
-	PerHostWaveTimeout       time.Duration
-	EvacuationTimeout        time.Duration
-	EvacuationCheckInterval  time.Duration
-	UnhealthyNoScheduleAfter time.Duration
-	DeadHostGracePeriod      time.Duration
+	PerWLCMoveTimeout          time.Duration
+	PerHostWaveTimeout         time.Duration
+	EvacuationTimeout          time.Duration
+	EvacuationCheckInterval    time.Duration
+	UnhealthyNoScheduleAfter   time.Duration
+	UnreachableHostGracePeriod time.Duration
 }
 
 // VECConfig configures VM Evacuation Controller timeouts and checks.
@@ -49,12 +49,12 @@ type VECConfig struct {
 // DefaultHMCConfig returns conservative defaults for HMC operation.
 func DefaultHMCConfig() HMCConfig {
 	return HMCConfig{
-		PerWLCMoveTimeout:        20 * time.Minute,
-		PerHostWaveTimeout:       60 * time.Minute,
-		EvacuationTimeout:        120 * time.Minute,
-		EvacuationCheckInterval:  30 * time.Second,
-		UnhealthyNoScheduleAfter: 5 * time.Minute,
-		DeadHostGracePeriod:      10 * time.Minute,
+		PerWLCMoveTimeout:          20 * time.Minute,
+		PerHostWaveTimeout:         60 * time.Minute,
+		EvacuationTimeout:          120 * time.Minute,
+		EvacuationCheckInterval:    30 * time.Second,
+		UnhealthyNoScheduleAfter:   5 * time.Minute,
+		UnreachableHostGracePeriod: 10 * time.Minute,
 	}
 }
 
@@ -69,29 +69,29 @@ func DefaultVECConfig() VECConfig {
 
 // ReleaseConfig configures VM release retries, call timeouts and orphan handling.
 type ReleaseConfig struct {
-	APITimeout             time.Duration
-	RetryBudget            time.Duration
-	InitialBackoff         time.Duration
-	MaxBackoff             time.Duration
-	Jitter                 float64
-	OrphanOnDeadHost       bool
-	DeadParentReleaseGrace time.Duration
+	APITimeout                    time.Duration
+	RetryBudget                   time.Duration
+	InitialBackoff                time.Duration
+	MaxBackoff                    time.Duration
+	Jitter                        float64
+	OrphanOnUnreachableHost       bool
+	UnreachableParentReleaseGrace time.Duration
 }
 
 // DefaultReleaseConfig returns the release policy defaults.
 //
-// DeadParentReleaseGrace: a VM is orphaned only after its MaasMachine was deleted,
+// UnreachableParentReleaseGrace: a VM is orphaned only after its MaasMachine was deleted,
 // every release since then failed with a 5xx or timeout, and the parent host
 // carries noschedule or is not powered on. Ten minutes outlasts a transient LXD or
 // MAAS restart without holding the replacements back for half an hour.
 func DefaultReleaseConfig() ReleaseConfig {
 	return ReleaseConfig{
-		APITimeout:             2 * time.Minute,
-		RetryBudget:            30 * time.Minute,
-		InitialBackoff:         time.Minute,
-		MaxBackoff:             10 * time.Minute,
-		Jitter:                 0.2,
-		OrphanOnDeadHost:       true,
-		DeadParentReleaseGrace: 10 * time.Minute,
+		APITimeout:                    2 * time.Minute,
+		RetryBudget:                   30 * time.Minute,
+		InitialBackoff:                time.Minute,
+		MaxBackoff:                    10 * time.Minute,
+		Jitter:                        0.2,
+		OrphanOnUnreachableHost:       true,
+		UnreachableParentReleaseGrace: 10 * time.Minute,
 	}
 }

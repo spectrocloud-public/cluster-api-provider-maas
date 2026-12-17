@@ -393,14 +393,14 @@ func TestReplacementGateSnapshotPersists(t *testing.T) {
 func TestEmptyGateOrphanExemption(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
-		name   string
-		dead   bool
-		orphan bool
-		want   bool
+		name        string
+		unreachable bool
+		orphan      bool
+		want        bool
 	}{
-		{name: "orphan on dead host passes", dead: true, orphan: true, want: true},
-		{name: "untagged VM on dead host blocks", dead: true, orphan: false, want: false},
-		{name: "orphan on live host blocks", dead: false, orphan: true, want: false},
+		{name: "orphan on unreachable host passes", unreachable: true, orphan: true, want: true},
+		{name: "untagged VM on unreachable host blocks", unreachable: true, orphan: false, want: false},
+		{name: "orphan on live host blocks", unreachable: false, orphan: true, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -411,8 +411,8 @@ func TestEmptyGateOrphanExemption(t *testing.T) {
 				tags = append(tags, maint.TagVMOrphaned)
 			}
 			hostTags := []string{}
-			if tt.dead {
-				hostTags = append(hostTags, maint.TagHostDead)
+			if tt.unreachable {
+				hostTags = append(hostTags, maint.TagHostUnreachable)
 			}
 			inventory := &gateInventory{
 				host: maint.Machine{SystemID: "host-1", Tags: hostTags},
