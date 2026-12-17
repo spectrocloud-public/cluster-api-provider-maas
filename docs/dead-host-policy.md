@@ -83,7 +83,7 @@ message names the host, the machine and what to change.
 
 | Event (reason) | Type | When | What to do |
 |---|---|---|---|
-| `HostDead` | Warning | The verdict is published. | The host is left allocated for repair; follow the dead-host runbook. |
+| `HostDead` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | The host is left allocated for repair; follow the dead-host runbook. |
 | `DeadHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really dead. |
 | `DeadHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.deadHostPolicy`; defaults are used until then. |
 

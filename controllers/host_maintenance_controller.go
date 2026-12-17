@@ -909,6 +909,9 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 				}
 				eval.BMCGuard = "pass"
 				bmcEvidence = "BMC unreachable"
+				if policy.BMC.Enable {
+					bmcEvidence = "BMC unreachable while another host's BMC answered"
+				}
 				log.Info("Dead-host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
 			default:
 				eval.Outcome = "pending: unexpected BMC state"
@@ -1009,13 +1012,11 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		return false, true, opID, since, err
 	}
 
-	evidence := "LXD power_state=error, rack guard ok"
-	if useLXDProbe {
-		evidence = "LXD unreachable, rack guard ok"
+	var heldFor time.Duration
+	if !since.IsZero() {
+		heldFor = time.Since(since)
 	}
-	if bmcGate {
-		evidence = fmt.Sprintf("LXD unreachable, %s, guards ok", bmcEvidence)
-	}
+	evidence := deadHostEvidence(policy, useLXDProbe, bmcGate, bmcEvidence, heldFor)
 	// The HostDead condition is written by reconcileDeadHost only, so a blocked
 	// dead host gets one stable condition per reconcile instead of two writes
 	// that each re-enqueue it.
@@ -1023,11 +1024,44 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		log.Info("Dead-host verdict published", "host", hostSystemID, "opID", opID, "nodeReason", nodeReason, "evidence", evidence)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostDeadEvent,
-				"Host %s (MaasMachine %s) is dead (opID %s; node reason=%s, %s); left allocated",
+				"Host %s (MaasMachine %s) is dead (opID %s): node not healthy (reason %s), %s; left allocated",
 				hostSystemID, maasMachine.Name, opID, nodeReason, evidence)
 		}
 	}
 	return true, false, opID, since, nil
+}
+
+// deadHostEvidence lists what the published verdict rests on, so the event says
+// which checks ran and what they found instead of a fixed phrase: a disabled LXD
+// or peer check must not read as "LXD unreachable" or "rack guard ok", and a
+// verdict without BMC evidence must say so.
+func deadHostEvidence(policy maint.DeadHostPolicy, lxdProbed, bmcChecked bool, bmcEvidence string, heldFor time.Duration) string {
+	parts := make([]string, 0, 4)
+	switch {
+	case !policy.LXD.Enable:
+		parts = append(parts, "LXD check disabled")
+	case lxdProbed:
+		parts = append(parts, "LXD unreachable")
+	default:
+		parts = append(parts, "LXD VMs report power_state=error")
+	}
+	if policy.LXD.PeerLXD {
+		parts = append(parts, "another host's LXD answered")
+	} else {
+		parts = append(parts, "peer LXD check disabled")
+	}
+	switch {
+	case bmcChecked && bmcEvidence != "":
+		parts = append(parts, bmcEvidence)
+	case bmcChecked:
+		parts = append(parts, "BMC checked")
+	default:
+		parts = append(parts, "BMC not checked (bmc.enable: false)")
+	}
+	if heldFor > 0 {
+		parts = append(parts, "held for "+heldFor.Round(time.Second).String())
+	}
+	return strings.Join(parts, ", ")
 }
 
 // bmcGuard requires another HCP host's BMC to answer a power query, so a

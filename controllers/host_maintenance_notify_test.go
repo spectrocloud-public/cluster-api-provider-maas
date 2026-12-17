@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
@@ -137,5 +138,51 @@ func TestHostDeadEventNamesMachine(t *testing.T) {
 	events := drainEvents(r)
 	if !strings.Contains(events, "Host host (MaasMachine mm) is dead") {
 		t.Fatalf("HostDead event must name the MaasMachine:\n%s", events)
+	}
+}
+
+// The HostDead evidence names the checks that ran; a disabled check must never
+// read as passed.
+func TestDeadHostEvidence(t *testing.T) {
+	base := maintenance.DefaultDeadHostPolicy()
+	noLXD := base
+	noLXD.LXD.Enable = false
+	noPeer := base
+	noPeer.LXD.PeerLXD = false
+	cases := []struct {
+		name      string
+		policy    maintenance.DeadHostPolicy
+		probed    bool
+		bmc       bool
+		bmcEv     string
+		held      time.Duration
+		want      []string
+		mustNotIn []string
+	}{
+		{name: "refreshHost, BMC off", policy: base, probed: true, bmc: true, bmcEv: "BMC reports off", held: 5*time.Minute + 18*time.Second,
+			want: []string{"LXD unreachable", "another host's LXD answered", "BMC reports off", "held for 5m18s"}},
+		{name: "BMC disabled", policy: base, probed: true,
+			want: []string{"LXD unreachable", "BMC not checked (bmc.enable: false)"}, mustNotIn: []string{"guards ok"}},
+		{name: "LXD disabled", policy: noLXD, bmc: true, bmcEv: "BMC reports off",
+			want: []string{"LXD check disabled"}, mustNotIn: []string{"LXD unreachable", "power_state"}},
+		{name: "peer LXD disabled", policy: noPeer, probed: true,
+			want: []string{"peer LXD check disabled"}, mustNotIn: []string{"another host's LXD answered", "rack guard ok"}},
+		{name: "vmPowerState", policy: base,
+			want: []string{"LXD VMs report power_state=error"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deadHostEvidence(tc.policy, tc.probed, tc.bmc, tc.bmcEv, tc.held)
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("evidence %q missing %q", got, w)
+				}
+			}
+			for _, n := range tc.mustNotIn {
+				if strings.Contains(got, n) {
+					t.Errorf("evidence %q must not contain %q", got, n)
+				}
+			}
+		})
 	}
 }
