@@ -896,13 +896,9 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 				var guardErr error
 				// The peer BMC check is part of the BMC check: an unreachable BMC only
 				// counts when another host's BMC answers.
-				if policy.BMC.Enable {
-					guardOK, guardErr = r.bmcGuard(ctx, maasMachine, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses,
-						guardOptionsFor(policy.ComparePeersIn, maasMachine), maint.OutOfServiceHostGuardCacheTTL)
-				} else {
-					guardOK = true
-					eval.BMCGuard = "disabled"
-				}
+				// It runs whether the policy or the flag turned the BMC check on.
+				guardOK, guardErr = r.bmcGuard(ctx, maasMachine, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses,
+					guardOptionsFor(policy.ComparePeersIn, maasMachine), maint.OutOfServiceHostGuardCacheTTL)
 				if guardErr != nil {
 					// A management-network read failure is unknown: keep the grace clock.
 					eval.BMCGuard = "unknown"
@@ -919,10 +915,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 					return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "BMC guard not met", holdExisting, eval)
 				}
 				eval.BMCGuard = "pass"
-				bmcEvidence = "BMC unreachable"
-				if policy.BMC.Enable {
-					bmcEvidence = "BMC unreachable while another host's BMC answered"
-				}
+				bmcEvidence = "BMC unreachable while another host's BMC answered"
 				log.Info("Out-of-service host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
 			default:
 				eval.Outcome = "pending: unexpected BMC state"

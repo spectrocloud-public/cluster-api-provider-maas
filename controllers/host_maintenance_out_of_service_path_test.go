@@ -1317,3 +1317,24 @@ func TestEvaluateOutOfServiceHostCachedPublishHonorsPublishingSwitches(t *testin
 		})
 	}
 }
+
+// With bmc.enable: false in the policy and --hmc-out-of-service-host-bmc-probe
+// forcing the check on, an unreachable BMC still needs another host's BMC to
+// answer: the flag must not bypass the management-outage check.
+func TestEvaluateOutOfServiceHostFlagForcedBMCRunsPeerGuard(t *testing.T) {
+	r, svc, mm, tags := verdictFixtureWith(t, trustedInventory())
+	r.outOfServiceHostPolicy = outOfServiceHostPolicyWith(func(p *maintenance.OutOfServiceHostPolicy) {
+		p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
+		p.BMC.Enable = false
+	})
+	r.OutOfServiceHostBMCProbe = true
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcUnreachable, nil }
+
+	d, p, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || d || p {
+		t.Fatalf("no peer BMC answering must withhold the verdict: outOfService=%v pending=%v err=%v", d, p, err)
+	}
+	if addedTag(tags.added, "host/"+maintenance.TagHostOutOfService) {
+		t.Fatalf("host-out-of-service must not be published: %v", tags.added)
+	}
+}
