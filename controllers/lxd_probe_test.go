@@ -206,3 +206,29 @@ func TestLXDProbeRefreshTimeoutIsNotMAASUnreachable(t *testing.T) {
 		t.Fatalf("unexpected timeout error: %v", err)
 	}
 }
+
+// The probes use the MAAS client's TLS settings, so an https MAAS whose
+// certificate is not in the system trust store (a private CA) still answers.
+func TestLXDProbeAcceptsPrivateCAMAAS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/api/2.0/vm-hosts/":
+			_, _ = w.Write([]byte(`[{"id":7,"host":{"system_id":"dmeten"}}]`))
+		case req.Method == http.MethodPost && req.URL.Path == "/api/2.0/vm-hosts/7/":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "capmaas-manager-bootstrap-credentials", Namespace: "ns"},
+		Data:       map[string][]byte{"MAAS_ENDPOINT": []byte(srv.URL), "MAAS_API_KEY": []byte("consumer:token:secret")},
+	}
+	r := &HMCMaintenanceReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(sec).Build(), Log: logr.Discard()}
+
+	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503})
+	if err != nil || !reachable {
+		t.Fatalf("an https MAAS with a self-signed certificate must be probed: reachable=%v err=%v", reachable, err)
+	}
+}

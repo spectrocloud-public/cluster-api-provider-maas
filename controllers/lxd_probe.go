@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -75,7 +76,7 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 	req.Header.Set("Authorization", header)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := maasProbeHTTPClient.Do(req)
 	if err != nil {
 		// No answer is unknown, not evidence that LXD is unreachable. A timeout
 		// is told apart from a connection failure: MAAS holds the refresh open
@@ -102,6 +103,16 @@ func (r *HMCMaintenanceReconciler) lxdReachable(ctx context.Context, namespace, 
 	}
 }
 
+// maasProbeHTTPClient talks to MAAS with the same transport settings as
+// maas-client-go (NewAuthenticatedClientSet): certificate verification off and
+// the proxy from the environment. http.DefaultClient verifies TLS, so on an
+// https MAAS with a private CA every probe failed while the MAAS client worked,
+// and the host stayed pending.
+var maasProbeHTTPClient = &http.Client{Transport: &http.Transport{
+	TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- matches maas-client-go, see PCP-3389
+	Proxy:           http.ProxyFromEnvironment,
+}}
+
 // resolveVMHostPodID returns the numeric pod id MAAS keys /vm-hosts/{id}/ by,
 // looked up from the backing host machine's system id.
 func resolveVMHostPodID(ctx context.Context, endpoint, apiKey, hostSystemID string) (string, bool, error) {
@@ -117,7 +128,7 @@ func resolveVMHostPodID(ctx context.Context, endpoint, apiKey, hostSystemID stri
 	req.Header.Set("Authorization", header)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := maasProbeHTTPClient.Do(req)
 	if err != nil {
 		return "", false, fmt.Errorf("MAAS unreachable while listing vm-hosts: %w", err)
 	}
@@ -211,7 +222,7 @@ func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, syst
 	req.Header.Set("Authorization", header)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := maasProbeHTTPClient.Do(req)
 	if err != nil {
 		return bmcUnknown, fmt.Errorf("MAAS unreachable while querying power state: %w", err)
 	}
