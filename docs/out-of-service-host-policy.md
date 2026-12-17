@@ -36,7 +36,7 @@ comparePeersIn: pool                   # pool | zone | any
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/out-of-service-host-evaluation`, but publishes nothing and holds a would-be verdict pending. |
+| `dryRun` | `false` | `true` runs every enabled check and records it in `maas.lxd.io/out-of-service-host-evaluation`, but publishes nothing and holds a would-be verdict pending. A value that is not a boolean (for example the string `"true"`), or a policy that does not parse, is treated as `true`. |
 | `gracePeriod` | `10m` (floor `5m`) | How long the evidence must hold before publishing. Shorter values are clamped to 5m with a warning. |
 | `lxd.enable` | `true` | Require the host's LXD to be unreachable (see `lxd.lxdHealthCheckMethod`). |
 | `lxd.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host being down. The peer is asked live, through a power query on one of its VMs. |
@@ -86,7 +86,7 @@ message names the host, the machine and what to change.
 | `HostOutOfService` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | Nothing yet: the host waits for its VMs (see below). |
 | `HostOutOfService` | Warning | The evacuation completed. "marked Broken in MAAS and powered off" (reason `HostMarkedBroken`), "is not confirmed fenced" (reason `HostMarkBrokenUnconfirmed`: MAAS did not show the host Broken and off), or "left allocated" (reason `HostLeftAllocated`: flag off, or MAAS refused). | Follow the runbook below. If the host is not confirmed fenced, power it off out of band before anything else. |
 | `OutOfServiceHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really down. |
-| `OutOfServiceHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.outOfServiceHostPolicy`; defaults are used until then. |
+| `OutOfServiceHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.outOfServiceHostPolicy`; defaults are used until then, except that an invalid `dryRun` or an unparseable policy runs as a dry run. |
 
 Normal clears (a healthy node, reachable LXD) send no event. In a dry run the
 outcome is only in `maas.lxd.io/out-of-service-host-evaluation`.

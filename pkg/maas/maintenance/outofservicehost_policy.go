@@ -131,12 +131,15 @@ func LoadOutOfServiceHostPolicy(ctx context.Context, c client.Client, namespace 
 }
 
 // ParseOutOfServiceHostPolicy merges a YAML document onto the defaults. Invalid or unknown
-// fields keep their default and are reported; a malformed document returns defaults.
+// fields keep their default and are reported, except dryRun: an invalid dryRun,
+// or a document that does not parse, is a dry run, because the operator may have
+// meant one and a live verdict cannot be taken back.
 func ParseOutOfServiceHostPolicy(raw []byte) (OutOfServiceHostPolicy, []string) {
 	p := DefaultOutOfServiceHostPolicy()
 	doc := map[string]any{}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return p, []string{fmt.Sprintf("%s: %v", OutOfServiceHostPolicyDataKey, err)}
+		p.DryRun = true
+		return p, []string{fmt.Sprintf("%s: %v; using a dry run until it is fixed", OutOfServiceHostPolicyDataKey, err)}
 	}
 	var warns []string
 	getBool := func(path string, dst *bool) {
@@ -172,7 +175,14 @@ func ParseOutOfServiceHostPolicy(raw []byte) (OutOfServiceHostPolicy, []string) 
 			*dst = d
 		}
 	}
-	getBool("dryRun", &p.DryRun)
+	if v, ok := lookupPath(doc, "dryRun"); ok {
+		if b, isBool := v.(bool); isBool {
+			p.DryRun = b
+		} else {
+			p.DryRun = true
+			warns = append(warns, fmt.Sprintf("dryRun: expected boolean, got %v; treated as true (dry run)", v))
+		}
+	}
 	getDuration("gracePeriod", &p.GracePeriod)
 	getBool("lxd.enable", &p.LXD.Enable)
 	getBool("lxd.peerLxd", &p.LXD.PeerLXD)

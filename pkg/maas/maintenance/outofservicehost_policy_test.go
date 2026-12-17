@@ -89,6 +89,26 @@ func TestParseOutOfServiceHostPolicyValidation(t *testing.T) {
 			},
 		},
 		{
+			name: "string dryRun is a dry run",
+			raw:  "dryRun: \"false\"\n",
+			want: "treated as true",
+			check: func(t *testing.T, p OutOfServiceHostPolicy) {
+				if !p.DryRun {
+					t.Fatal("an invalid dryRun must be a dry run")
+				}
+			},
+		},
+		{
+			name: "numeric dryRun is a dry run",
+			raw:  "dryRun: 0\n",
+			want: "treated as true",
+			check: func(t *testing.T, p OutOfServiceHostPolicy) {
+				if !p.DryRun {
+					t.Fatal("an invalid dryRun must be a dry run")
+				}
+			},
+		},
+		{
 			name: "invalid lxd operation",
 			raw:  "lxd:\n  lxdHealthCheckMethod: live\n",
 			want: "lxd.lxdHealthCheckMethod",
@@ -162,8 +182,8 @@ func TestParseOutOfServiceHostPolicyMalformed(t *testing.T) {
 	if len(warns) != 1 || !strings.Contains(warns[0], "policy") {
 		t.Fatalf("expected one parse warning, got %v", warns)
 	}
-	if !p.LXD.Enable || p.DryRun {
-		t.Fatal("malformed input must leave the defaults")
+	if !p.LXD.Enable || !p.DryRun {
+		t.Fatal("malformed input must keep the other defaults and run as a dry run")
 	}
 }
 
