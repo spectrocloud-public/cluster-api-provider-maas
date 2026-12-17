@@ -172,3 +172,26 @@ func TestUnhealthyNoScheduleStartsClock(t *testing.T) {
 	g.Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 	g.Expect(stored.Annotations).To(HaveKey(NoScheduleUnhealthyAnnotation))
 }
+
+// skip-evacuation is honored while a verdict is pending: through the
+// out-of-service path when a verdict was published before, otherwise through
+// the normal skip path. Without skip the pending verdict waits.
+func TestPendingVerdictRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ann  map[string]string
+		want pendingRoute
+	}{
+		{name: "no skip waits", ann: map[string]string{HostOutOfServiceSinceAnnotation: "2026-12-18T00:00:00Z"}, want: pendingWait},
+		{name: "skip without a published verdict", ann: map[string]string{maint.SkipEvacuationAnnotation: "node never reported"}, want: pendingSkipNormal},
+		{name: "skip with a grace clock only", ann: map[string]string{maint.SkipEvacuationAnnotation: "x", HostOutOfServiceSinceAnnotation: "2026-12-18T00:00:00Z"}, want: pendingSkipNormal},
+		{name: "skip after a published verdict", ann: map[string]string{maint.SkipEvacuationAnnotation: "x", HostOutOfServiceAnnotation: "op-1"}, want: pendingSkipOutOfService},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Annotations: tc.ann}}
+			if got := pendingVerdictRoute(mm); got != tc.want {
+				t.Fatalf("pendingVerdictRoute = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

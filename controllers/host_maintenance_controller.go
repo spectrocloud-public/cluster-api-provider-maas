@@ -412,8 +412,22 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 		return ctrl.Result{RequeueAfter: interval}, err
 	}
 	if pendingVerdict {
-		log.Info("Out-of-service host verdict pending; not acquiring a session", "host", hostSystemID)
-		return ctrl.Result{RequeueAfter: interval}, nil
+		switch pendingVerdictRoute(maasMachine) {
+		case pendingSkipOutOfService:
+			// The verdict was published before and is pending again (a tag retry
+			// or a dry run turned on). Skip through the out-of-service path so the
+			// host keeps its retirement state and is not released normally.
+			opID := maasMachine.Annotations[HostOutOfServiceAnnotation]
+			log.Info("Skip-evacuation requested while the out-of-service verdict is pending", "host", hostSystemID, "opID", opID)
+			return r.reconcileOutOfServiceHost(ctx, maasMachine, hmcService, hostSystemID, opID, outOfServiceSince, log)
+		case pendingSkipNormal:
+			// No verdict was ever published: the operator's skip runs the normal
+			// skip path below instead of waiting on a verdict that may never mature.
+			log.Info("Skip-evacuation requested while the out-of-service verdict is pending; using the normal skip path", "host", hostSystemID)
+		default:
+			log.Info("Out-of-service host verdict pending; not acquiring a session", "host", hostSystemID)
+			return ctrl.Result{RequeueAfter: interval}, nil
+		}
 	}
 	if outOfService {
 		if err := r.releaseSessionForOutOfServiceVerdict(ctx, maasMachine.Namespace, hostSystemID, log); err != nil {
@@ -1224,6 +1238,32 @@ func (r *HMCMaintenanceReconciler) clearOutOfServiceVerdict(
 		}
 	}
 	return nil
+}
+
+type pendingRoute int
+
+const (
+	// pendingWait keeps a pending verdict waiting without a session.
+	pendingWait pendingRoute = iota
+	// pendingSkipOutOfService completes an operator skip through the
+	// out-of-service path, keeping the host's retirement state.
+	pendingSkipOutOfService
+	// pendingSkipNormal lets an operator skip run the normal skip path.
+	pendingSkipNormal
+)
+
+// pendingVerdictRoute decides what a pending verdict does. The operator's
+// skip-evacuation is honored before the wait, so a verdict that never matures
+// (for example a NodeHealthy condition that is never written) cannot hold the
+// evacuation finalizer forever.
+func pendingVerdictRoute(maasMachine *infrav1beta1.MaasMachine) pendingRoute {
+	if !hasMaasMachineAnnotation(maasMachine, maint.SkipEvacuationAnnotation) {
+		return pendingWait
+	}
+	if maasMachine.Annotations[HostOutOfServiceAnnotation] != "" {
+		return pendingSkipOutOfService
+	}
+	return pendingSkipNormal
 }
 
 func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHost(
