@@ -1274,6 +1274,7 @@ func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHost(
 			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent,
 				"Out-of-service host %s evacuation timed out (opID %s)", hostSystemID, opID)
 		}
+		r.reportUnmanagedVMs(ctx, maasMachine, log, hostSystemID, opID, outOfServiceSince, vms)
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 	// Publish one stable condition per reconcile. Writing VMsRemaining here and
@@ -1284,6 +1285,12 @@ func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHost(
 	if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
 		infrav1beta1.HostEvacuationHostOutOfServiceReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
 		log.Error(err, "failed to keep HostEvacuationReady at HostOutOfService")
+	}
+	// An untagged VM never gets an orphan tag, so it blocks retirement until an
+	// operator acts: report it with the unblock command instead of the generic
+	// blocked event.
+	if r.reportUnmanagedVMs(ctx, maasMachine, log, hostSystemID, opID, outOfServiceSince, vms) {
+		return ctrl.Result{RequeueAfter: interval}, nil
 	}
 	if r.Recorder != nil && r.evacuationState.changed(evacuationStateKey(maasMachine)+"|hostoutofservice|"+snap.Signature, opID) {
 		r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, HostEvacuationBlockedEvent, "%s", msg)

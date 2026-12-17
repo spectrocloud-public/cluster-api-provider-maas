@@ -1371,3 +1371,39 @@ func TestEvaluateOutOfServiceHostPublishWaitsForAllTags(t *testing.T) {
 		t.Fatalf("the op tag must be on the host after the retry: %v", tags.added)
 	}
 }
+
+// An untagged VM blocks retirement of an out-of-service host. It is reported
+// with the unmanaged-VM warning and unblock command, while blocked and after
+// the evacuation timeout, instead of only the generic blocked event.
+func TestReconcileOutOfServiceHostReportsUnmanagedVMs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		since     time.Time
+		wantEvent string
+		notEvent  string
+	}{
+		{name: "blocked", since: time.Now(), notEvent: HostEvacuationBlockedEvent},
+		{name: "timed out", since: time.Now().Add(-2 * time.Hour), wantEvent: EvacuationTimedOutEvent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := &fakeInventory{
+				vms:   map[string][]maintenance.Machine{"host": {{SystemID: "vm9", Hostname: "stray"}}},
+				hosts: map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "ipmi", Tags: []string{maintenance.TagHostOutOfService}}},
+			}
+			r, svc, mm, _ := verdictFixtureWith(t, inv)
+			if _, err := r.reconcileOutOfServiceHost(context.Background(), mm, svc, "host", "op-1", tc.since, logr.Discard()); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			ev := drainEvents(r)
+			if !strings.Contains(ev, UnmanagedVMsBlockingEvacuationEvent) || !strings.Contains(ev, maintenance.SkipEvacuationAnnotation) {
+				t.Fatalf("expected the unmanaged-VM warning with the unblock command: %s", ev)
+			}
+			if tc.wantEvent != "" && !strings.Contains(ev, tc.wantEvent) {
+				t.Fatalf("expected %s: %s", tc.wantEvent, ev)
+			}
+			if tc.notEvent != "" && strings.Contains(ev, tc.notEvent) {
+				t.Fatalf("the generic %s event must be replaced by the unmanaged-VM warning: %s", tc.notEvent, ev)
+			}
+		})
+	}
+}
