@@ -79,6 +79,11 @@ type ReleaseConfig struct {
 }
 
 // DefaultReleaseConfig returns the release policy defaults.
+//
+// DeadParentReleaseGrace: a VM is orphaned only after its MaasMachine was deleted,
+// every release since then failed with a 5xx or timeout, and the parent host
+// carries noschedule or is not powered on. Ten minutes outlasts a transient LXD or
+// MAAS restart without holding the replacements back for half an hour.
 func DefaultReleaseConfig() ReleaseConfig {
 	return ReleaseConfig{
 		APITimeout:             2 * time.Minute,
@@ -87,6 +92,6 @@ func DefaultReleaseConfig() ReleaseConfig {
 		MaxBackoff:             10 * time.Minute,
 		Jitter:                 0.2,
 		OrphanOnDeadHost:       true,
-		DeadParentReleaseGrace: 30 * time.Minute,
+		DeadParentReleaseGrace: 10 * time.Minute,
 	}
 }

@@ -337,8 +337,8 @@ func initFlags(fs *pflag.FlagSet) {
 		"After this, release moves to severity Error and emits ReleaseStuck once.")
 	fs.BoolVar(&orphanOnDeadHost, "lxd-orphan-on-dead-host", true,
 		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on a dead parent.")
-	fs.DurationVar(&deadParentReleaseGrace, "dead-parent-release-grace", 30*time.Minute,
-		"How long a release must keep failing on a dead parent before it is orphaned.")
+	fs.DurationVar(&deadParentReleaseGrace, "dead-parent-release-grace", 10*time.Minute,
+		"How long a release must keep failing on a dead parent before it is orphaned. The orphan happens at the first release poll after this time.")
 
 	feature.MutableGates.AddFlag(fs)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	maasclient "github.com/spectrocloud/maas-client-go/maasclient"
 )
@@ -39,4 +40,14 @@ func TestListHostVMs_Integration(t *testing.T) {
 	}
 
 	t.Logf("ListHostVMs(%s) returned %d VMs", hostID, len(vms))
+}
+
+func TestDefaultReleaseConfigOrphanGrace(t *testing.T) {
+	cfg := DefaultReleaseConfig()
+	if cfg.DeadParentReleaseGrace != 10*time.Minute {
+		t.Fatalf("DeadParentReleaseGrace = %s, want 10m", cfg.DeadParentReleaseGrace)
+	}
+	if cfg.RetryBudget != 30*time.Minute {
+		t.Fatalf("RetryBudget = %s, want 30m (unchanged)", cfg.RetryBudget)
+	}
 }
