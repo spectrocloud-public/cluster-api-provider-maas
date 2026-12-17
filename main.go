@@ -76,6 +76,7 @@ var (
 	releaseRetryBudget            time.Duration
 	orphanOnUnreachableHost       bool
 	unreachableParentReleaseGrace time.Duration
+	markUnreachableHostBroken     bool
 )
 
 const (
@@ -223,6 +224,7 @@ func main() {
 			ReleaseRetryBudget:            releaseRetryBudget,
 			OrphanOnUnreachableHost:       orphanOnUnreachableHost,
 			UnreachableParentReleaseGrace: unreachableParentReleaseGrace,
+			MarkUnreachableHostBroken:     markUnreachableHostBroken,
 		}).SetupWithManager(ctx, mgr, concurrency(machineConcurrency)); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "MaasMachine")
 			os.Exit(1)
@@ -339,6 +341,8 @@ func initFlags(fs *pflag.FlagSet) {
 		"Release the MaasMachine finalizer and leave the MAAS record when a VM release keeps failing on an unreachable parent.")
 	fs.DurationVar(&unreachableParentReleaseGrace, "unreachable-parent-release-grace", 10*time.Minute,
 		"How long a release must keep failing on an unreachable parent before it is orphaned. The orphan happens at the first release poll after this time.")
+	fs.BoolVar(&markUnreachableHostBroken, "hmc-unreachable-host-mark-broken", true,
+		"Mark an unreachable host Broken in MAAS when its evacuation completes, with the opID in the MAAS comment. MAAS releases and powers off a Deployed machine it marks Broken. Set false to leave the host allocated and untouched.")
 
 	feature.MutableGates.AddFlag(fs)
 }

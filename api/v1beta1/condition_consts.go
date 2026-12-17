@@ -168,4 +168,9 @@ const (
 	// HostLeftAllocatedReason means an unreachable HCP host was left Deployed and owned
 	// instead of being released or marked Broken.
 	HostLeftAllocatedReason = "HostLeftAllocated"
+
+	// HostMarkedBrokenReason means an unreachable HCP host was marked Broken in
+	// MAAS when its evacuation completed. MAAS releases a Deployed machine it marks
+	// Broken, which powers it off; the message says whether power-off was confirmed.
+	HostMarkedBrokenReason = "HostMarkedBroken"
 )

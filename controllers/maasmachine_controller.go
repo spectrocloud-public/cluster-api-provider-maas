@@ -102,6 +102,12 @@ type MaasMachineReconciler struct {
 	OrphanOnUnreachableHost       bool
 	UnreachableParentReleaseGrace time.Duration
 
+	// MarkUnreachableHostBroken marks an unreachable host Broken in MAAS when its
+	// evacuation completes. MAAS then releases and powers it off.
+	MarkUnreachableHostBroken bool
+	// brokenMarker is the test seam for marking a host Broken; nil uses MAAS.
+	brokenMarker func(*scope.MachineScope) hostBrokenMarker
+
 	// Test seams for the out-of-band guest path; nil uses the MAAS client.
 	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
 	deleteGuestVMsFunc func(context.Context, *scope.ClusterScope, []guestVM, time.Duration) error
@@ -263,16 +269,26 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
-	// An unreachable HCP host is left allocated. Make no release, power or erase call;
-	// the admin retires it through the runbook.
+	// An unreachable HCP host is never released through the normal path. With
+	// MarkUnreachableHostBroken it is marked Broken in MAAS (which releases and
+	// powers it off); otherwise it is left allocated. Either way the admin retires
+	// it through the runbook.
 	if hostUnreachableOp := maasMachine.Annotations[HostUnreachableAnnotation]; hostUnreachableOp != "" {
 		systemID := ""
 		if maasMachine.Spec.SystemID != nil {
 			systemID = *maasMachine.Spec.SystemID
 		}
+		reason := infrav1beta1.HostLeftAllocatedReason
 		msg := fmt.Sprintf("unreachable host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostUnreachableOp)
+		if r.MarkUnreachableHostBroken && systemID != "" {
+			wait, done, outcome := r.markUnreachableHostBroken(ctx, machineScope, systemID, hostUnreachableOp)
+			if !done {
+				return ctrl.Result{RequeueAfter: wait}, nil
+			}
+			reason, msg = outcome.reason, outcome.message
+		}
 		statusPatch := client.MergeFrom(maasMachine.DeepCopy())
-		conditions.MarkFalse(maasMachine, infrav1beta1.ReleaseReadyCondition, infrav1beta1.HostLeftAllocatedReason,
+		conditions.MarkFalse(maasMachine, infrav1beta1.ReleaseReadyCondition, reason,
 			clusterv1.ConditionSeverityWarning, "%s", msg)
 		if err := r.Status().Patch(ctx, maasMachine, statusPatch); err != nil {
 			machineScope.Error(err, "failed to set ReleaseReady HostLeftAllocated")

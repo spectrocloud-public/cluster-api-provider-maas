@@ -83,12 +83,48 @@ message names the host, the machine and what to change.
 
 | Event (reason) | Type | When | What to do |
 |---|---|---|---|
-| `HostUnreachable` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | The host is left allocated for repair; follow the unreachable-host runbook. |
-| `UnreachableHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really unreachable. |
+| `HostUnreachable` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | Nothing yet: the host waits for its VMs (see below). |
+| `HostUnreachable` | Warning | The evacuation completed. "marked Broken in MAAS and powered off", "marked Broken in MAAS, but power-off was not confirmed", or "left allocated" (flag off, or MAAS refused). | Follow the runbook below. If power-off was not confirmed, check the host before starting LXD or kubelet on it. |
+| `UnreachableHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really down. |
 | `UnreachableHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.unreachableHostPolicy`; defaults are used until then. |
 
 Normal clears (a healthy node, reachable LXD) send no event. In a dry run the
 outcome is only in `maas.lxd.io/unreachable-host-evaluation`.
+
+## When the evacuation completes
+
+An unreachable host never takes the shared maintenance session, and its WLC
+replacement gate is skipped. Its MAAS VM records still block completion until
+each VM is gone or orphaned:
+
+1. The WLC's MachineHealthCheck deletes the VM's Machine; KCP or the
+   MachineDeployment builds a replacement on another host. The unreachable host
+   is `noschedule`, so it is not chosen.
+2. The VM's release fails while the host's LXD is down. After
+   `--unreachable-parent-release-grace` (10m) of failed releases, at the next
+   release poll, the VM is orphaned: tagged `maas-lxd-orphaned`, finalizer
+   removed, MAAS record left (`VMRecordOrphaned`).
+3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
+   are removed and the MachineSet replaces it.
+
+On completion, with `--hmc-unreachable-host-mark-broken` (default on), the host is
+marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed
+machine it marks Broken, which powers it off and keeps it from being allocated, so
+the host cannot rejoin a cluster or restart its orphaned VMs. The power state is
+read back for up to two minutes; if it is not `off` (for example an unreachable
+BMC), the event says the host may still be running. If MAAS refuses the call for
+two minutes, the host is left allocated and the event says so.
+
+Runbook to return the host:
+
+1. Inspect it with MAAS Rescue mode, which boots MAAS's own image and leaves the
+   old OS, kubelet and VMs off.
+2. Delete its orphaned VM records and its vm-host in MAAS, and remove the
+   `maas-lxd-host-unreachable` and `maas-lxd-host-noschedule` tags.
+3. Release it with erase. A plain release takes a Broken machine straight to
+   Ready; erase makes sure the old VM disks and credentials do not survive.
+4. Never start LXD on a host that still has its old disks without first
+   stopping or deleting the orphaned VMs: they are set to start automatically.
 
 ## Fixed behaviour (not configurable)
 
@@ -146,6 +182,8 @@ comparePeersIn: zone
 - `--hmc-unreachable-host-lxd-probe` forces `lxd.lxdHealthCheckMethod: refreshHost`; the policy can still
   turn the LXD check off.
 - `--hmc-unreachable-host-bmc-probe` forces the BMC check on.
+- `--hmc-unreachable-host-mark-broken=false` leaves a completed unreachable host
+  allocated and untouched instead of marking it Broken.
 - `--hmc-unreachable-host-grace-period`, `--hmc-evacuation-timeout` and
   `--hmc-unhealthy-noschedule-after` apply only when the operator passes them.
 
