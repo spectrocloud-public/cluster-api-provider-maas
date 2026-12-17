@@ -728,6 +728,14 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 					outOfServiceSince, _ = time.Parse(time.RFC3339, raw)
 				}
 				return true, false, maasMachine.Annotations[HostOutOfServiceAnnotation], outOfServiceSince, nil
+			case strings.HasPrefix(prev.Outcome, "clear") &&
+				maasMachine.Annotations[HostOutOfServiceAnnotation] == "" &&
+				maasMachine.Annotations[HostOutOfServiceSinceAnnotation] == "":
+				// A completed clear is reused for one interval, so a normal deletion
+				// or a BMC answering "on" is not probed again on every re-enqueue. A
+				// clear whose tag cleanup failed leaves the annotations set and is
+				// retried.
+				return false, false, "", time.Time{}, nil
 			}
 		}
 	}

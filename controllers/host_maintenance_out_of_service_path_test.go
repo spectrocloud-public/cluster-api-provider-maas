@@ -1247,3 +1247,38 @@ func TestEvaluateOutOfServiceHostThrottlesAfterPublish(t *testing.T) {
 		t.Fatalf("the re-check after the interval must probe, probes=%d", probes)
 	}
 }
+
+// A clear is reused for one interval: a BMC answering "on" is not queried again
+// on every re-enqueue. A clear whose tag cleanup failed is retried.
+func TestEvaluateOutOfServiceHostThrottlesClear(t *testing.T) {
+	r, svc, mm, _ := bmcVerdictFixture(t)
+	calls := 0
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { calls++; return bmcOn, nil }
+	r.outOfServiceHostEvalInterval = time.Hour
+	for i := 0; i < 3; i++ {
+		d, p, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+		if err != nil || d || p {
+			t.Fatalf("BMC on must clear: outOfService=%v pending=%v err=%v", d, p, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("a clear must be reused within the interval, BMC queries=%d", calls)
+	}
+
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	mm.Annotations[HostOutOfServiceAnnotation] = "op-1"
+	calls = 0
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { calls++; return bmcOn, nil }
+	r.outOfServiceHostEvalInterval = time.Hour
+	tags.err = errors.New("MAAS 503")
+	if _, _, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard()); err == nil {
+		t.Fatal("a failed tag cleanup must return an error")
+	}
+	tags.err = nil
+	if d, p, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard()); err != nil || d || p {
+		t.Fatalf("the retried clear must succeed: outOfService=%v pending=%v err=%v", d, p, err)
+	}
+	if calls != 2 || mm.Annotations[HostOutOfServiceAnnotation] != "" {
+		t.Fatalf("a failed clear must be retried within the interval: BMC queries=%d opID=%q", calls, mm.Annotations[HostOutOfServiceAnnotation])
+	}
+}
