@@ -388,41 +388,55 @@ func (r *VMEvacuationReconciler) findCPMachinesOnMaintenanceHosts(ctx context.Co
 			continue
 		}
 
-		// Check if this host has all 3 required maintenance tags
-		hasMaintenance := false
-		hasNoSchedule := false
-		opID := ""
-
-		for _, tag := range tags {
-			if tag == maintenance.TagHostMaintenance {
-				hasMaintenance = true
+		opID, inMaintenance := liveEvacuationOpID(tags)
+		if !inMaintenance {
+			if hasTag(tags, maintenance.TagHostOutOfService) {
+				log.V(1).Info("Skipping CP machine on out-of-service host; its MachineHealthCheck replaces it",
+					"machine", machine.Name, "hostSystemID", hostSystemID)
 			}
-			if tag == maintenance.TagHostNoSchedule {
-				hasNoSchedule = true
-			}
-			if strings.HasPrefix(tag, maintenance.TagHostOpPrefix) {
-				opID = strings.TrimPrefix(tag, maintenance.TagHostOpPrefix)
-			}
+			continue
 		}
 
-		// Host is in maintenance mode ONLY when all 3 tags are present
-		if hasMaintenance && hasNoSchedule && opID != "" {
-			log.Info("Found CP machine on maintenance host",
-				"machine", machine.Name,
-				"vmSystemID", vmSystemID,
-				"hostSystemID", hostSystemID,
-				"hostname", hostDetails.Hostname(),
-				"opID", opID)
+		log.Info("Found CP machine on maintenance host",
+			"machine", machine.Name,
+			"vmSystemID", vmSystemID,
+			"hostSystemID", hostSystemID,
+			"hostname", hostDetails.Hostname(),
+			"opID", opID)
 
-			result = append(result, cpMachineOnMaintenanceHost{
-				Machine:      machine,
-				HostSystemID: hostSystemID,
-				OpID:         opID,
-			})
-		}
+		result = append(result, cpMachineOnMaintenanceHost{
+			Machine:      machine,
+			HostSystemID: hostSystemID,
+			OpID:         opID,
+		})
 	}
 
 	return result, nil
+}
+
+// liveEvacuationOpID returns the opID of a live evacuation on a host from its
+// tags. A host is in maintenance only when the maintenance, noschedule and op
+// tags are all present. A host that also carries the out-of-service tag is
+// never a live evacuation: its VMs cannot be moved, so starting a CP surge or
+// eviction for it would act on a host that is down.
+func liveEvacuationOpID(tags []string) (string, bool) {
+	hasMaintenance, hasNoSchedule, opID := false, false, ""
+	for _, tag := range tags {
+		switch {
+		case tag == maintenance.TagHostOutOfService:
+			return "", false
+		case tag == maintenance.TagHostMaintenance:
+			hasMaintenance = true
+		case tag == maintenance.TagHostNoSchedule:
+			hasNoSchedule = true
+		case strings.HasPrefix(tag, maintenance.TagHostOpPrefix):
+			opID = strings.TrimPrefix(tag, maintenance.TagHostOpPrefix)
+		}
+	}
+	if hasMaintenance && hasNoSchedule && opID != "" {
+		return opID, true
+	}
+	return "", false
 }
 
 // getVMHostSystemID gets the parent host systemID for an LXD VM
