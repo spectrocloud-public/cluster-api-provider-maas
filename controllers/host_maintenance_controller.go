@@ -707,17 +707,28 @@ func (r *HMCMaintenanceReconciler) evaluateDeadHost(
 		return false, false, "", time.Time{}, nil
 	}
 
-	// Throttle: a pending evaluation younger than one check interval is not
-	// repeated. Without this, the record write re-enqueues the host at once and
-	// back-to-back reconciles count as consecutive samples.
-	if prev := previousEvaluation(maasMachine); prev.At != "" &&
-		(strings.HasPrefix(prev.Outcome, "pending") || strings.HasPrefix(prev.Outcome, "would-publish") || strings.HasPrefix(prev.Outcome, "held")) {
+	// Throttle: an evaluation younger than one check interval is not repeated.
+	// Without this, the record write re-enqueues the host at once, back-to-back
+	// reconciles count as consecutive samples, and a published host is probed
+	// (a MAAS vm-host refresh against the dead host) every few seconds.
+	if prev := previousEvaluation(maasMachine); prev.At != "" {
 		if at, perr := time.Parse(time.RFC3339, prev.At); perr == nil && time.Since(at) < r.deadHostEvalEvery() {
-			var prevSince time.Time
-			if prev.Since != "" {
-				prevSince, _ = time.Parse(time.RFC3339, prev.Since)
+			switch {
+			case strings.HasPrefix(prev.Outcome, "pending") || strings.HasPrefix(prev.Outcome, "would-publish") || strings.HasPrefix(prev.Outcome, "held"):
+				var prevSince time.Time
+				if prev.Since != "" {
+					prevSince, _ = time.Parse(time.RFC3339, prev.Since)
+				}
+				return false, true, "", prevSince, nil
+			case prev.Outcome == "publish" && maasMachine.Annotations[HostDeadAnnotation] != "":
+				// Stay on the dead-host path until the next interval re-checks
+				// whether the verdict still holds.
+				var deadSince time.Time
+				if raw := maasMachine.Annotations[HostDeadSinceAnnotation]; raw != "" {
+					deadSince, _ = time.Parse(time.RFC3339, raw)
+				}
+				return true, false, maasMachine.Annotations[HostDeadAnnotation], deadSince, nil
 			}
-			return false, true, "", prevSince, nil
 		}
 	}
 

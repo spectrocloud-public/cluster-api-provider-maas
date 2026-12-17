@@ -1190,3 +1190,54 @@ func TestEvaluateDeadHostDryRunKeepsExistingVerdict(t *testing.T) {
 		t.Fatalf("record must show the hold: %s", got)
 	}
 }
+
+// A published verdict is re-checked once per interval, not on every reconcile:
+// in the lab the record write re-enqueued the host and the dead host was probed
+// every ~6s for 35 minutes.
+func TestEvaluateDeadHostThrottlesAfterPublish(t *testing.T) {
+	sys := "host"
+	old := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "mm", Namespace: "ns",
+		Annotations: map[string]string{HostDeadSinceAnnotation: old}},
+		Spec: infrav1beta1.MaasMachineSpec{SystemID: &sys}}
+	other := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "ns"}}
+	otherSys := "otherhost"
+	other.Spec.SystemID = &otherSys
+	tags := &deadPathTags{}
+	inv := &fakeInventory{vms: map[string][]maintenance.Machine{
+		"host":      {{SystemID: "vm1", PowerState: "on"}},
+		"otherhost": {{SystemID: "vm2", PowerState: "on"}},
+	}}
+	r, svc := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(mm, other), tags, inv)
+	r.DeadHostLXDProbe = true
+	probes := 0
+	r.lxdProbe = func(context.Context, string, string) (bool, error) { probes++; return false, nil }
+
+	dead, _, opID, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !dead || opID == "" {
+		t.Fatalf("first evaluation must publish: dead=%v opID=%q err=%v", dead, opID, err)
+	}
+	record := mm.Annotations[DeadHostEvaluationAnnotation]
+	r.deadHostEvalInterval = time.Hour
+	for i := 0; i < 3; i++ {
+		d, p, gotOp, since, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard())
+		if err != nil || !d || p || gotOp != opID || since.IsZero() {
+			t.Fatalf("throttled evaluation must keep the published verdict: dead=%v pending=%v op=%q since=%v err=%v", d, p, gotOp, since, err)
+		}
+	}
+	if probes != 1 {
+		t.Fatalf("a published host must not be probed again within the interval, probes=%d", probes)
+	}
+	if got := mm.Annotations[DeadHostEvaluationAnnotation]; got != record {
+		t.Fatalf("throttled evaluations must not rewrite the record:\n%s\n%s", record, got)
+	}
+
+	// Once the interval has passed the verdict is re-checked.
+	r.deadHostEvalInterval = -1
+	if d, _, _, _, err := r.evaluateDeadHost(context.Background(), mm, deadNodeMachine(), svc, "host", logr.Discard()); err != nil || !d {
+		t.Fatalf("re-check must keep the verdict while the signals hold: dead=%v err=%v", d, err)
+	}
+	if probes != 2 {
+		t.Fatalf("the re-check after the interval must probe, probes=%d", probes)
+	}
+}
