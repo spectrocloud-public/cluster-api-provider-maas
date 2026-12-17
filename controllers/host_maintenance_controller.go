@@ -707,6 +707,11 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 		return false, false, "", time.Time{}, nil
 	}
 
+	// The publication switches are read before the throttle, so a cached publish
+	// is never reused after dryRun or the kill switch has been turned on.
+	policy := r.outOfServiceHostPolicyFor(ctx, maasMachine.Namespace, maasMachine, log)
+	verdictEnabled := !policy.DryRun && !r.OutOfServiceHostVerdictDisabled
+
 	// Throttle: an evaluation younger than one check interval is not repeated.
 	// Without this, the record write re-enqueues the host at once, back-to-back
 	// reconciles count as consecutive samples, and a published host is probed
@@ -720,7 +725,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 					prevSince, _ = time.Parse(time.RFC3339, prev.Since)
 				}
 				return false, true, "", prevSince, nil
-			case prev.Outcome == "publish" && maasMachine.Annotations[HostOutOfServiceAnnotation] != "":
+			case prev.Outcome == "publish" && verdictEnabled && maasMachine.Annotations[HostOutOfServiceAnnotation] != "":
 				// Stay on the out-of-service host path until the next interval re-checks
 				// whether the verdict still holds.
 				var outOfServiceSince time.Time
@@ -740,8 +745,6 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 		}
 	}
 
-	policy := r.outOfServiceHostPolicyFor(ctx, maasMachine.Namespace, maasMachine, log)
-	verdictEnabled := !policy.DryRun && !r.OutOfServiceHostVerdictDisabled
 	// With publication disabled, existing verdict state (a published verdict or
 	// its grace clock) is neither published nor cleared: the evaluation is a
 	// dry run. The operator retires it through the runbook.

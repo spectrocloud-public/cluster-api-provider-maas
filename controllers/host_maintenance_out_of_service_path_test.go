@@ -1282,3 +1282,38 @@ func TestEvaluateOutOfServiceHostThrottlesClear(t *testing.T) {
 		t.Fatalf("a failed clear must be retried within the interval: BMC queries=%d opID=%q", calls, mm.Annotations[HostOutOfServiceAnnotation])
 	}
 }
+
+// A published verdict cached within the interval is not reused once publishing
+// is turned off, by dryRun or by the kill switch: the host is held pending so
+// evacuation and Mark Broken do not run.
+func TestEvaluateOutOfServiceHostCachedPublishHonorsPublishingSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		off  func(r *HMCMaintenanceReconciler)
+	}{
+		{name: "dryRun", off: func(r *HMCMaintenanceReconciler) {
+			r.outOfServiceHostPolicy = outOfServiceHostPolicyWith(func(p *maintenance.OutOfServiceHostPolicy) {
+				p.LXD.HealthCheckMethod = maintenance.LXDCheckRefreshHost
+				p.DryRun = true
+			})
+		}},
+		{name: "kill switch", off: func(r *HMCMaintenanceReconciler) { r.OutOfServiceHostVerdictDisabled = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, svc, mm, _ := verdictFixtureWith(t, trustedInventory())
+			d, _, opID, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+			if err != nil || !d || opID == "" {
+				t.Fatalf("first evaluation must publish: outOfService=%v opID=%q err=%v", d, opID, err)
+			}
+			r.outOfServiceHostEvalInterval = time.Hour
+			tc.off(r)
+			d, p, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+			if err != nil || d || !p {
+				t.Fatalf("with publishing off the verdict must be held pending: outOfService=%v pending=%v err=%v", d, p, err)
+			}
+			if mm.Annotations[HostOutOfServiceAnnotation] != opID {
+				t.Fatalf("holding must keep the existing verdict state, opID=%q", mm.Annotations[HostOutOfServiceAnnotation])
+			}
+		})
+	}
+}
