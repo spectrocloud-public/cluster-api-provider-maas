@@ -84,7 +84,7 @@ message names the host, the machine and what to change.
 | Event (reason) | Type | When | What to do |
 |---|---|---|---|
 | `HostOutOfService` | Warning | The verdict is published. The message lists what it rests on: which LXD check ran (or "LXD check disabled"), whether another host's LXD answered (or "peer LXD check disabled"), the BMC result (or "BMC not checked (bmc.enable: false)") and how long the signals held. | Nothing yet: the host waits for its VMs (see below). |
-| `HostOutOfService` | Warning | The evacuation completed. "marked Broken in MAAS and powered off", "marked Broken in MAAS, but power-off was not confirmed", or "left allocated" (flag off, or MAAS refused). | Follow the runbook below. If power-off was not confirmed, check the host before starting LXD or kubelet on it. |
+| `HostOutOfService` | Warning | The evacuation completed. "marked Broken in MAAS and powered off" (reason `HostMarkedBroken`), "is not confirmed fenced" (reason `HostMarkBrokenUnconfirmed`: MAAS did not show the host Broken and off), or "left allocated" (reason `HostLeftAllocated`: flag off, or MAAS refused). | Follow the runbook below. If the host is not confirmed fenced, power it off out of band before anything else. |
 | `OutOfServiceHostVerdictWithheld` | Warning | Publishing is on, the node is not healthy and LXD is unreachable, but a check stopped the verdict: the BMC reports `on`, the BMC is unreachable with no peer BMC answering, or no peer LXD answered. Sent at most once an hour per host and cause. | The message names the check and the key to change (`bmc.enable`, `comparePeersIn`, `lxd.peerLxd`). Change it only if the host is really down. |
 | `OutOfServiceHostPolicyIgnoredFields` | Warning | The policy has unknown, invalid or clamped keys. Sent at most once an hour. | Fix the listed keys in `cluster.outOfServiceHostPolicy`; defaults are used until then. |
 
@@ -110,10 +110,13 @@ each VM is gone or orphaned:
 On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed
 machine it marks Broken, which powers it off and keeps it from being allocated, so
-the host cannot rejoin a cluster or restart its orphaned VMs. The power state is
-read back for up to two minutes; if it is not `off` (for example an unreachable
-BMC), the event says the host may still be running. If MAAS refuses the call for
-two minutes, the host is left allocated and the event says so.
+the host cannot rejoin a cluster or restart its orphaned VMs. Power and status are
+read back for up to two minutes after MAAS accepts the call. Only `Broken` with
+power `off` is reported as `HostMarkedBroken`. Anything else is
+`HostMarkBrokenUnconfirmed`: when the power-off fails (for example an unreachable
+BMC) MAAS puts the machine back to `Deployed`, so it is not fenced and boots its
+local OS if it comes back. Power it off out of band, then mark it Broken. If MAAS
+refuses the call for two minutes, the host is left allocated and the event says so.
 
 Runbook to return the host:
 

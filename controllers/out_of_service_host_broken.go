@@ -63,8 +63,10 @@ func (r *MaasMachineReconciler) brokenMarkerFor(machineScope *scope.MachineScope
 //
 // MAAS releases a Deployed machine it marks Broken, which powers it off. That is
 // the point: a host that is off cannot rejoin the cluster or restart its orphaned
-// VMs. A Broken status without a confirmed power-off is reported as such, since
-// the host may still be running (for example when only its BMC is unreachable).
+// VMs. Broken is reported only when MAAS shows the host Broken and powered off.
+// If the power-off fails (for example the BMC is unreachable) MAAS puts the
+// machine back to its old status, Deployed, so any other end state is reported
+// as unconfirmed: the host is not fenced.
 func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, machineScope *scope.MachineScope, systemID, opID string) (time.Duration, bool, markBrokenOutcome) {
 	mm := machineScope.MaasMachine
 	cfg := r.releaseConfig()
@@ -80,7 +82,7 @@ func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, 
 	}
 
 	if state.MarkedAt == "" {
-		comment := fmt.Sprintf("CAPMAAS unreachable-host verdict opID %s (MaasMachine %s/%s): marked Broken when its evacuation completed. Inspect the host before releasing it.",
+		comment := fmt.Sprintf("CAPMAAS out-of-service verdict opID %s (MaasMachine %s/%s): marked Broken when its evacuation completed. Inspect the host before releasing it.",
 			opID, mm.Namespace, mm.Name)
 		if err := marker.MarkBroken(ctx, systemID, comment, cfg.APITimeout); err != nil {
 			state.LastError = err.Error()
@@ -96,14 +98,16 @@ func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, 
 					systemID, opID, truncateError(state.LastError)),
 			}
 		}
-		state.MarkedAt = now.Format(time.RFC3339)
+		// The power-off window starts when MAAS accepted the request, so a slow
+		// MarkBroken call does not use up the time MAAS has to power the host off.
+		state.MarkedAt = time.Now().UTC().Format(time.RFC3339)
 		state.LastError = ""
 		r.saveMarkBrokenState(ctx, machineScope, state)
 		machineScope.Info("Marked out-of-service host Broken in MAAS", "systemID", systemID, "opID", opID)
 	}
 
 	power, status, err := marker.PowerAndState(ctx, systemID, cfg.APITimeout)
-	if err == nil && strings.EqualFold(power, "off") {
+	if err == nil && strings.EqualFold(power, "off") && status == infrav1beta1.MachineStateBroken {
 		return 0, true, markBrokenOutcome{
 			reason: infrav1beta1.HostMarkedBrokenReason,
 			message: fmt.Sprintf("out-of-service host %s marked Broken in MAAS and powered off (opID %s); inspect it before releasing it through the runbook",
@@ -119,9 +123,11 @@ func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, 
 		observed = "power state unreadable: " + truncateError(err.Error())
 	}
 	return 0, true, markBrokenOutcome{
-		reason: infrav1beta1.HostMarkedBrokenReason,
-		message: fmt.Sprintf("out-of-service host %s marked Broken in MAAS, but power-off was not confirmed (%s) (opID %s); the host may still be running: check it before starting LXD or kubelet on it, then release it through the runbook",
-			systemID, observed, opID),
+		reason: infrav1beta1.HostMarkBrokenUnconfirmedReason,
+		message: fmt.Sprintf("out-of-service host %s is not confirmed fenced (opID %s): MAAS accepted Mark Broken but did not show it Broken and powered off (%s). "+
+			"When the power-off fails MAAS returns the machine to Deployed, and the host boots its local OS if it comes back. "+
+			"Power it off out of band, then mark it Broken and release it through the runbook",
+			systemID, opID, observed),
 	}
 }
 

@@ -170,7 +170,13 @@ const (
 	HostLeftAllocatedReason = "HostLeftAllocated"
 
 	// HostMarkedBrokenReason means an out-of-service HCP host was marked Broken in
-	// MAAS when its evacuation completed. MAAS releases a Deployed machine it marks
-	// Broken, which powers it off; the message says whether power-off was confirmed.
+	// MAAS when its evacuation completed, and MAAS confirmed it Broken and powered
+	// off. MAAS releases a Deployed machine it marks Broken, which powers it off.
 	HostMarkedBrokenReason = "HostMarkedBroken"
+
+	// HostMarkBrokenUnconfirmedReason means MAAS accepted Mark Broken but did not
+	// confirm the host Broken and powered off. When the power-off fails (for
+	// example the BMC is unreachable) MAAS returns the machine to Deployed, so
+	// the host is not fenced and boots its local OS if it comes back.
+	HostMarkBrokenUnconfirmedReason = "HostMarkBrokenUnconfirmed"
 )

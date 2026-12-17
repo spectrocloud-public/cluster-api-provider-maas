@@ -22,17 +22,19 @@ import (
 )
 
 type fakeBrokenMarker struct {
-	markErr  error
-	power    string
-	state    infrav1beta1.MachineState
-	readErr  error
-	marks    int
-	comments []string
+	markDelay time.Duration
+	markErr   error
+	power     string
+	state     infrav1beta1.MachineState
+	readErr   error
+	marks     int
+	comments  []string
 }
 
 func (f *fakeBrokenMarker) MarkBroken(_ context.Context, _ string, comment string, _ time.Duration) error {
 	f.marks++
 	f.comments = append(f.comments, comment)
+	time.Sleep(f.markDelay)
 	return f.markErr
 }
 
@@ -152,11 +154,11 @@ func TestMarkBrokenWaitsForPowerOffThenWarns(t *testing.T) {
 		t.Fatal("finalizer must be removed after the power window")
 	}
 	reason, msg := releaseReady(mm())
-	if reason != infrav1beta1.HostMarkedBrokenReason || !strings.Contains(msg, "power-off was not confirmed (power=on, status=Broken)") ||
-		!strings.Contains(msg, "may still be running") {
+	if reason != infrav1beta1.HostMarkBrokenUnconfirmedReason || !strings.Contains(msg, "(power=on, status=Broken)") ||
+		!strings.Contains(msg, "not confirmed fenced") {
 		t.Fatalf("condition = %s %q", reason, msg)
 	}
-	if ev := drainRecorder(rec); !strings.Contains(ev, "not confirmed") {
+	if ev := drainRecorder(rec); !strings.Contains(ev, "not confirmed fenced") {
 		t.Fatalf("event: %s", ev)
 	}
 }
@@ -199,5 +201,47 @@ func TestMarkBrokenDisabledLeavesHostAllocated(t *testing.T) {
 	}
 	if reason, msg := releaseReady(mm()); reason != infrav1beta1.HostLeftAllocatedReason || !strings.Contains(msg, "left allocated") {
 		t.Fatalf("condition = %s %q", reason, msg)
+	}
+}
+
+// MAAS 3.6 mark_broken releases the machine; if the power-off fails (the BMC
+// is unreachable) MAAS puts it back to Deployed. That is not a fenced host and
+// must not be reported as Broken.
+func TestMarkBrokenRevertedToDeployedIsUnconfirmed(t *testing.T) {
+	marker := &fakeBrokenMarker{power: "error", state: infrav1beta1.MachineStateDeployed}
+	r, ms, rec, mm := outOfServiceDeleteFixture(t, true, marker)
+
+	if res, err := r.reconcileDelete(context.Background(), ms, nil); err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("must wait inside the power window: res=%v err=%v", res, err)
+	}
+	backdateMarkBroken(t, mm(), "marked", 3*time.Minute)
+	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
+		t.Fatal(err)
+	}
+	reason, msg := releaseReady(mm())
+	if reason != infrav1beta1.HostMarkBrokenUnconfirmedReason || !strings.Contains(msg, "power=error, status=Deployed") ||
+		!strings.Contains(msg, "Power it off out of band") {
+		t.Fatalf("condition = %s %q", reason, msg)
+	}
+	if ev := drainRecorder(rec); strings.Contains(ev, "marked Broken in MAAS and powered off") {
+		t.Fatalf("a host back in Deployed must not be reported as Broken: %s", ev)
+	}
+}
+
+// The power-off window starts after MAAS accepted MarkBroken, not before the call.
+func TestMarkBrokenWindowStartsAfterTheCall(t *testing.T) {
+	marker := &fakeBrokenMarker{power: "on", state: infrav1beta1.MachineStateBroken, markDelay: 1100 * time.Millisecond}
+	r, ms, _, mm := outOfServiceDeleteFixture(t, true, marker)
+	start := time.Now().UTC().Truncate(time.Second)
+	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
+		t.Fatal(err)
+	}
+	var st markBrokenState
+	if err := json.Unmarshal([]byte(mm().Annotations[OutOfServiceHostMarkBrokenAnnotation]), &st); err != nil {
+		t.Fatal(err)
+	}
+	marked, _ := time.Parse(time.RFC3339, st.MarkedAt)
+	if marked.Before(start.Add(time.Second)) {
+		t.Fatalf("markedAt %s must be taken after the call returned (start %s)", st.MarkedAt, start.Format(time.RFC3339))
 	}
 }
