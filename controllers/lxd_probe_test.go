@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -234,5 +235,55 @@ func TestLXDProbeAcceptsPrivateCAMAAS(t *testing.T) {
 	reachable, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503})
 	if err != nil || !reachable {
 		t.Fatalf("an https MAAS with a self-signed certificate must be probed: reachable=%v err=%v", reachable, err)
+	}
+}
+
+// A dead BMC never gets a 500/503 from MAAS: it retries the power controller
+// past our timeout. Our own timeout firing is the "no answer" signal.
+func TestBMCProbeOwnTimeoutIsNoAnswer(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		<-req.Context().Done()
+	})
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 200*time.Millisecond, []int{500, 503})
+	if state != bmcUnknown || !errors.Is(err, errBMCNoAnswer) {
+		t.Fatalf("our own timeout must be a no-answer error: state=%v err=%v", state, err)
+	}
+}
+
+// MAAS gives up on a dead BMC with 504 after 60s.
+func TestBMCProbeGatewayTimeoutIsNoAnswer(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusGatewayTimeout)
+	})
+	state, err := r.bmcState(context.Background(), "ns", "dmeten", 0, []int{500, 503})
+	if state != bmcUnknown || !errors.Is(err, errBMCNoAnswer) {
+		t.Fatalf("504 must be a no-answer error: state=%v err=%v", state, err)
+	}
+}
+
+// When the caller's probe budget runs out, nothing is proven about the BMC.
+func TestBMCProbeSpentBudgetIsNotNoAnswer(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		<-req.Context().Done()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := r.bmcState(ctx, "ns", "dmeten", 5*time.Second, []int{500, 503})
+	if err == nil || errors.Is(err, errBMCNoAnswer) {
+		t.Fatalf("a spent caller budget must stay unknown, not no-answer: %v", err)
+	}
+}
+
+// The LXD refresh keeps treating a gateway 504 as unknown.
+func TestLXDProbeGatewayTimeoutStaysUnknown(t *testing.T) {
+	r, _ := probeReconcilerWithServer(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/2.0/vm-hosts/" {
+			_, _ = w.Write([]byte(`[{"id":1042,"host":{"system_id":"dmeten"}}]`))
+			return
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+	})
+	if _, err := r.lxdReachable(context.Background(), "ns", "dmeten", 0, []int{500, 503}); err == nil {
+		t.Fatal("an LXD refresh 504 must stay unknown")
 	}
 }

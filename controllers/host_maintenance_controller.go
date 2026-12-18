@@ -17,6 +17,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -871,6 +872,15 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 				"host", hostSystemID, "powerType", powerType)
 		} else {
 			state, perr := r.bmcState(probeCtx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
+			// A dead BMC or a host without power never gets a 500/503: MAAS keeps
+			// retrying the power controller until our timeout fires or it gives up
+			// with 504. For the host itself that is an unreachable BMC, which still
+			// needs another host's BMC to answer before it counts.
+			bmcNoAnswer := errors.Is(perr, errBMCNoAnswer)
+			if bmcNoAnswer {
+				log.Info("Out-of-service host BMC did not answer; treating it as unreachable", "host", hostSystemID, "reason", perr.Error())
+				state, perr = bmcUnreachable, nil
+			}
 			if perr != nil {
 				// Unknown: nothing proven about the host, keep it pending.
 				eval.BMC = "unknown"
@@ -942,6 +952,9 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 				}
 				eval.BMCGuard = "pass"
 				bmcEvidence = "BMC unreachable while another host's BMC answered"
+				if bmcNoAnswer {
+					bmcEvidence = "BMC did not answer while another host's BMC answered"
+				}
 				log.Info("Out-of-service host BMC probe", "host", hostSystemID, "state", state.String(), "guard", true)
 			default:
 				eval.Outcome = "pending: unexpected BMC state"

@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -570,6 +571,65 @@ func TestEvaluateOutOfServiceHostBMCUnreachableWithGuardPublishes(t *testing.T) 
 	// written by reconcileOutOfServiceHost.
 	if ev := drainEvents(r); !strings.Contains(ev, "BMC unreachable") {
 		t.Fatalf("the HostOutOfService event must name the BMC evidence: %s", ev)
+	}
+}
+
+// A dead BMC (no answer within the timeout, or 504) counts as unreachable for
+// the host itself, so the BMC guard decides, and the event says it did not answer.
+func TestEvaluateOutOfServiceHostBMCNoAnswerWithGuardPublishes(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(_ context.Context, _, sys string) (bmcState, error) {
+		if sys == "otherhost" {
+			return bmcOn, nil
+		}
+		return bmcUnknown, fmt.Errorf("%w within 30s: context deadline exceeded", errBMCNoAnswer)
+	}
+
+	outOfService, _, opID, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || !outOfService || opID == "" {
+		t.Fatalf("a BMC that does not answer, with the guard met, must publish: outOfService=%v opID=%q err=%v", outOfService, opID, err)
+	}
+	if !addedTag(tags.added, "host/"+maintenance.TagHostOutOfService) {
+		t.Fatalf("host-out-of-service not published: %v", tags.added)
+	}
+	if ev := drainEvents(r); !strings.Contains(ev, "BMC did not answer while another host's BMC answered") {
+		t.Fatalf("the HostOutOfService event must say the BMC did not answer: %s", ev)
+	}
+}
+
+// The host's BMC does not answer and no peer BMC answers either: withhold.
+func TestEvaluateOutOfServiceHostBMCNoAnswerGuardNotMetWithholds(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(_ context.Context, _, sys string) (bmcState, error) {
+		if sys == "otherhost" {
+			return bmcUnreachable, nil
+		}
+		return bmcUnknown, fmt.Errorf("%w: power query returned 504", errBMCNoAnswer)
+	}
+
+	outOfService, pending, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err != nil || outOfService || pending {
+		t.Fatalf("a failed BMC guard must withhold the verdict: outOfService=%v pending=%v err=%v", outOfService, pending, err)
+	}
+	if addedTag(tags.added, "host/"+maintenance.TagHostOutOfService) {
+		t.Fatalf("host-out-of-service must not be published: %v", tags.added)
+	}
+}
+
+// A peer BMC that does not answer proves nothing about the management network:
+// the guard stays unknown and the host pends.
+func TestEvaluateOutOfServiceHostPeerBMCNoAnswerPends(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) {
+		return bmcUnknown, fmt.Errorf("%w within 30s: context deadline exceeded", errBMCNoAnswer)
+	}
+
+	outOfService, pending, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	if err == nil || outOfService || !pending {
+		t.Fatalf("a peer BMC that does not answer must keep the host pending: outOfService=%v pending=%v err=%v", outOfService, pending, err)
+	}
+	if addedTag(tags.added, "host/"+maintenance.TagHostOutOfService) {
+		t.Fatalf("host-out-of-service must not be published: %v", tags.added)
 	}
 }
 

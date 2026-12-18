@@ -41,7 +41,7 @@ comparePeersIn: pool                   # pool | zone | any
 | `lxd.enable` | `true` | Require the host's LXD to be unreachable (see `lxd.lxdHealthCheckMethod`). |
 | `lxd.peerLxd` | `true` | Require another host's LXD to answer, so a site-wide LXD outage is not read as one host being down. The peer is asked live, through a power query on one of its VMs. |
 | `lxd.lxdHealthCheckMethod` | `vmPowerState` | How the host's LXD is observed. `vmPowerState` reads the power states MAAS stores for the host's VMs and never contacts the host, but MAAS does not refresh them while the host is unreachable. `refreshHost` asks MAAS to refresh the vm-host, which contacts the host's LXD API; stronger, but it runs MAAS's registration sync for that host. |
-| `bmc.enable` | `true` | Use the host's BMC. `on` means the host is alive and clears the verdict; `off` is evidence the host is down; an unreachable BMC counts only when another host's BMC answers. Set `false` when you do not want a verdict from the BMC. |
+| `bmc.enable` | `true` | Use the host's BMC. `on` means the host is alive and clears the verdict; `off` is evidence the host is down; an unreachable BMC (MAAS answers 500/503, answers 504, or does not answer within 30s, as with a dead BMC or a host without power) counts only when another host's BMC answers. Set `false` when you do not want a verdict from the BMC. |
 | `comparePeersIn` | `pool` | Where peer hosts are looked up, for both peer checks: the peer LXD check (`lxd.peerLxd`) and the peer BMC check that backs an unreachable BMC. Same MAAS resource pool, same failure domain (`zone`), or anywhere (`any`). A host without placement information falls back to `any`. |
 
 The node gate (`NodeHealthy`) is always on and not configurable. A missing

@@ -17,7 +17,8 @@ import (
 const probeTimeout = 10 * time.Second
 
 // bmcProbeTimeout bounds a power query. MAAS answers in 2-3s on the healthy
-// path but documents a wait of up to 30s while the power controller replies.
+// path. With a dead BMC it retries for about 35s and answers 504 after 60s, so
+// this timeout firing is itself the "BMC did not answer" signal (errBMCNoAnswer).
 const bmcProbeTimeout = 30 * time.Second
 
 // lxdReachable asks MAAS to refresh the vm-host, which requires it to talk to
@@ -139,6 +140,15 @@ func (s bmcState) String() string {
 	}
 }
 
+// errBMCNoAnswer marks a power query MAAS could not finish: our own timeout
+// fired, or MAAS gave up with 504. MAAS 3.6 retries an IPMI timeout for about
+// 35s and answers 504 only after 60s, so a dead BMC or a host without power
+// always ends here, never in a 500/503. bmcState still returns it as unknown:
+// only the host's own query reads it as an unreachable BMC, and that verdict
+// still needs another host's BMC to answer (the BMC guard). A peer that does not
+// answer stays unknown.
+var errBMCNoAnswer = errors.New("BMC did not answer")
+
 // bmcState asks MAAS for the host's live power state, which requires it to reach
 // the host's power controller (IPMI/Redfish). This is an out-of-band path: it
 // stays answerable, on standby power, while the host's OS and LXD are down.
@@ -158,6 +168,7 @@ func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, syst
 	if timeout <= 0 {
 		timeout = bmcProbeTimeout
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -172,11 +183,17 @@ func (r *HMCMaintenanceReconciler) bmcState(ctx context.Context, namespace, syst
 			return bmcUnreachable, nil
 		case ok && status == http.StatusNotFound:
 			return bmcUnknown, fmt.Errorf("machine %s not found in MAAS", systemID)
+		case ok && status == http.StatusGatewayTimeout:
+			return bmcUnknown, fmt.Errorf("%w: power query returned 504", errBMCNoAnswer)
 		case ok:
 			// Notably a gateway 502/504: unknown, not evidence against the host.
 			return bmcUnknown, fmt.Errorf("power query returned %d", status)
+		case parent.Err() == nil && errors.Is(err, context.DeadlineExceeded):
+			// Our own timeout fired while the caller's budget had time left: MAAS
+			// was still waiting on the power controller.
+			return bmcUnknown, fmt.Errorf("%w within %s: %v", errBMCNoAnswer, timeout, err)
 		default:
-			// A transport failure, a timeout or a reply without a state.
+			// A transport failure, a spent caller budget or a reply without a state.
 			return bmcUnknown, fmt.Errorf("power query: %w", err)
 		}
 	}
