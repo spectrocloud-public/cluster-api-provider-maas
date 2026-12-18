@@ -164,7 +164,8 @@ func TestMarkBrokenWaitsForPowerOffThenWarns(t *testing.T) {
 }
 
 func TestMarkBrokenFailureLeavesHostAllocated(t *testing.T) {
-	marker := &fakeBrokenMarker{markErr: errors.New("status: 400, VM hosts must be removed first")}
+	marker := &fakeBrokenMarker{markErr: errors.New("status: 400, VM hosts must be removed first"),
+		power: "unknown", state: infrav1beta1.MachineStateDeployed}
 	r, ms, _, mm := outOfServiceDeleteFixture(t, true, marker)
 
 	res, err := r.reconcileDelete(context.Background(), ms, nil)
@@ -187,6 +188,31 @@ func TestMarkBrokenFailureLeavesHostAllocated(t *testing.T) {
 		!strings.Contains(msg, "VM hosts must be removed first") {
 		t.Fatalf("condition = %s %q", reason, msg)
 	}
+	// The host was never powered off: the operator must be told to fence it,
+	// with the state MAAS reports.
+	for _, want := range []string{"status=Deployed, power=unknown", "not confirmed powered off", "power it off out of band"} {
+		if !strings.Contains(strings.ToLower(msg), strings.ToLower(want)) {
+			t.Fatalf("message must contain %q: %q", want, msg)
+		}
+	}
+}
+
+// MarkBroken kept failing, but MAAS does show the host Broken and off: that is a
+// fenced host and is reported as such.
+func TestMarkBrokenFailureButBrokenAndOffIsMarkedBroken(t *testing.T) {
+	marker := &fakeBrokenMarker{markErr: errors.New("status: 500, transient"), power: "off", state: infrav1beta1.MachineStateBroken}
+	r, ms, _, mm := outOfServiceDeleteFixture(t, true, marker)
+
+	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
+		t.Fatal(err)
+	}
+	backdateMarkBroken(t, mm(), "first", 3*time.Minute)
+	if _, err := r.reconcileDelete(context.Background(), ms, nil); err != nil {
+		t.Fatal(err)
+	}
+	if reason, msg := releaseReady(mm()); reason != infrav1beta1.HostMarkedBrokenReason || !strings.Contains(msg, "powered off") {
+		t.Fatalf("condition = %s %q", reason, msg)
+	}
 }
 
 func TestMarkBrokenDisabledLeavesHostAllocated(t *testing.T) {
@@ -199,7 +225,8 @@ func TestMarkBrokenDisabledLeavesHostAllocated(t *testing.T) {
 	if marker.marks != 0 {
 		t.Fatalf("MarkBroken must not be called with the flag off, marks=%d", marker.marks)
 	}
-	if reason, msg := releaseReady(mm()); reason != infrav1beta1.HostLeftAllocatedReason || !strings.Contains(msg, "left allocated") {
+	if reason, msg := releaseReady(mm()); reason != infrav1beta1.HostLeftAllocatedReason || !strings.Contains(msg, "left allocated") ||
+		!strings.Contains(msg, "power it off out of band") {
 		t.Fatalf("condition = %s %q", reason, msg)
 	}
 }

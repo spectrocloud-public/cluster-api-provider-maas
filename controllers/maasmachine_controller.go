@@ -279,7 +279,8 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			systemID = *maasMachine.Spec.SystemID
 		}
 		reason := infrav1beta1.HostLeftAllocatedReason
-		msg := fmt.Sprintf("out-of-service host %s left allocated (opID %s); release it through the runbook after inspection", systemID, hostOutOfServiceOp)
+		msg := fmt.Sprintf("out-of-service host %s left allocated (opID %s); Mark Broken is off, so CAPMAAS did not power it off: "+
+			"power it off out of band before anything else if it may still be running, then release it through the runbook", systemID, hostOutOfServiceOp)
 		if r.MarkOutOfServiceHostBroken && systemID != "" {
 			wait, done, outcome := r.markOutOfServiceHostBroken(ctx, machineScope, systemID, hostOutOfServiceOp)
 			if !done {

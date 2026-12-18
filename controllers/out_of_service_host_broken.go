@@ -92,10 +92,27 @@ func (r *MaasMachineReconciler) markOutOfServiceHostBroken(ctx context.Context, 
 				machineScope.Error(err, "failed to mark out-of-service host Broken; retrying", "systemID", systemID, "opID", opID)
 				return markBrokenPoll, false, markBrokenOutcome{}
 			}
+			// The host was never confirmed powered off. MAAS rolls a failed
+			// mark_broken back to Deployed, so it may still be running (in the T3 lab
+			// run, a dead BMC made every call fail with 500 and the host stayed up).
+			// Read MAAS once more: if it does show Broken and off, report that.
+			power, status, rerr := marker.PowerAndState(ctx, systemID, cfg.APITimeout)
+			if rerr == nil && strings.EqualFold(power, "off") && status == infrav1beta1.MachineStateBroken {
+				return 0, true, markBrokenOutcome{
+					reason: infrav1beta1.HostMarkedBrokenReason,
+					message: fmt.Sprintf("out-of-service host %s marked Broken in MAAS and powered off (opID %s), although MAAS reported errors (%s); inspect it before releasing it through the runbook",
+						systemID, opID, truncateError(state.LastError)),
+				}
+			}
+			observed := fmt.Sprintf("MAAS shows status=%s, power=%s", status, power)
+			if rerr != nil {
+				observed = "MAAS state unreadable: " + truncateError(rerr.Error())
+			}
 			return 0, true, markBrokenOutcome{
 				reason: infrav1beta1.HostLeftAllocatedReason,
-				message: fmt.Sprintf("out-of-service host %s left allocated (opID %s): marking it Broken in MAAS failed: %s; mark it Broken or release it through the runbook after inspection",
-					systemID, opID, truncateError(state.LastError)),
+				message: fmt.Sprintf("out-of-service host %s left allocated (opID %s): marking it Broken in MAAS failed: %s. %s: the host is not confirmed powered off. "+
+					"Power it off out of band before anything else, then mark it Broken or return it through the runbook",
+					systemID, opID, truncateError(state.LastError), observed),
 			}
 		}
 		// The power-off window starts when MAAS accepted the request, so a slow
