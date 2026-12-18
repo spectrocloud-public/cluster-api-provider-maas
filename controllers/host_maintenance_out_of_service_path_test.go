@@ -105,9 +105,11 @@ func healthyMachine() *clusterv1.Machine {
 }
 
 func outOfServiceNodeMachine() *clusterv1.Machine {
-	return &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{
-		{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotHealthy"},
-	}}}
+	return &clusterv1.Machine{Status: clusterv1.MachineStatus{
+		NodeRef: clusterv1.MachineNodeReference{Name: "host-node"},
+		Conditions: []metav1.Condition{
+			{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotHealthy"},
+		}}}
 }
 
 func testHMC(client *fake.ClientBuilder, tags maintenance.TagService, inv maintenance.InventoryService) (*HMCMaintenanceReconciler, *HostMaintenanceService) {
@@ -917,6 +919,47 @@ func TestEvaluateOutOfServiceHostMissingNodeConditionHolds(t *testing.T) {
 	}
 	if got := mm.Annotations[OutOfServiceHostEvaluationAnnotation]; !strings.Contains(got, "pending: node condition missing") {
 		t.Fatalf("record must show the hold: %s", got)
+	}
+}
+
+// A Machine whose Node never joined (still deploying, or failed to) has no
+// workloads to fence: the verdict clears so the normal release path runs,
+// instead of holding on a NodeHealthy that only says "no providerID yet".
+func TestEvaluateOutOfServiceHostNodeNeverJoinedClears(t *testing.T) {
+	r, svc, mm, tags := bmcVerdictFixture(t)
+	delete(mm.Annotations, HostOutOfServiceSinceAnnotation)
+	delete(mm.Annotations, HostOutOfServiceAnnotation)
+	deploying := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{
+		{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionUnknown, Reason: "InspectionFailed"},
+	}}}
+
+	outOfService, pending, _, _, err := r.evaluateOutOfServiceHost(context.Background(), mm, deploying, svc, "host", logr.Discard())
+	if err != nil || outOfService || pending {
+		t.Fatalf("a Machine whose Node never joined must clear: outOfService=%v pending=%v err=%v", outOfService, pending, err)
+	}
+	if len(tags.added) != 0 {
+		t.Fatalf("nothing may be published: %v", tags.added)
+	}
+	if got := mm.Annotations[OutOfServiceHostEvaluationAnnotation]; !strings.Contains(got, "clear: node never joined") {
+		t.Fatalf("record must show why it cleared: %s", got)
+	}
+}
+
+// Once a verdict has started, a Machine without a Node is never cleared by the
+// never-joined rule: the evaluation keeps going on its other evidence.
+func TestEvaluateOutOfServiceHostNodeNeverJoinedDoesNotClearStartedVerdict(t *testing.T) {
+	r, svc, mm, _ := bmcVerdictFixture(t)
+	if mm.Annotations[HostOutOfServiceSinceAnnotation] == "" {
+		mm.Annotations[HostOutOfServiceSinceAnnotation] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	}
+	r.bmcProbe = func(context.Context, string, string) (bmcState, error) { return bmcOff, nil }
+	noNode := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{
+		{Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotHealthy"},
+	}}}
+
+	_, _, _, _, _ = r.evaluateOutOfServiceHost(context.Background(), mm, noNode, svc, "host", logr.Discard())
+	if got := mm.Annotations[OutOfServiceHostEvaluationAnnotation]; strings.Contains(got, "node never joined") {
+		t.Fatalf("a started verdict must not be cleared by the never-joined rule: %s", got)
 	}
 }
 

@@ -162,16 +162,56 @@ func TestUnhealthyNoScheduleStartsClock(t *testing.T) {
 	var stored infrav1beta1.MaasMachine
 	g.Expect(c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "host"}, &stored)).To(Succeed())
 
-	unsafe := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
-		Type:   clusterv1.MachineNodeHealthyCondition,
-		Status: metav1.ConditionFalse,
-		Reason: "NodeNotReady",
-	}}}}
+	unsafe := &clusterv1.Machine{Status: clusterv1.MachineStatus{
+		NodeRef: clusterv1.MachineNodeReference{Name: "node-1"},
+		Conditions: []metav1.Condition{{
+			Type:   clusterv1.MachineNodeHealthyCondition,
+			Status: metav1.ConditionFalse,
+			Reason: "NodeNotReady",
+		}}}}
 	r := &HMCMaintenanceReconciler{Client: c, Log: logr.Discard()}
 	res, err := r.reconcileUnhealthyNoSchedule(context.Background(), &stored, unsafe, logr.Discard())
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 	g.Expect(stored.Annotations).To(HaveKey(NoScheduleUnhealthyAnnotation))
+}
+
+// A Machine whose Node never joined is still deploying: NodeHealthy is
+// Unknown/InspectionFailed until the MaasMachine reports a providerID. That must
+// not start the noschedule clock, and a clock already started is dropped.
+// (Lab, 2026-12-18: every new HCP host was tagged noschedule while it deployed.)
+func TestUnhealthyNoScheduleIgnoresMachineWithoutNode(t *testing.T) {
+	deploying := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
+		Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionUnknown, Reason: "InspectionFailed",
+	}}}}
+	for _, tc := range []struct {
+		name     string
+		observed string
+	}{
+		{name: "clock not started"},
+		{name: "clock already started is dropped", observed: "2020-01-01T00:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			mm := &infrav1beta1.MaasMachine{
+				ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "default"},
+				Spec:       infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")},
+			}
+			if tc.observed != "" {
+				mm.Annotations = map[string]string{NoScheduleUnhealthyAnnotation: tc.observed}
+			}
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).WithStatusSubresource(&infrav1beta1.MaasMachine{}).WithObjects(mm).Build()
+			var stored infrav1beta1.MaasMachine
+			g.Expect(c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "host"}, &stored)).To(Succeed())
+			// No hostReader or tag service is set: touching MAAS would panic.
+			r := &HMCMaintenanceReconciler{Client: c, Log: logr.Discard()}
+			res, err := r.reconcileUnhealthyNoSchedule(context.Background(), &stored, deploying, logr.Discard())
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(res.RequeueAfter).To(BeZero())
+			g.Expect(stored.Annotations[NoScheduleUnhealthyAnnotation]).To(BeEmpty())
+			g.Expect(stored.Annotations[NoScheduleUnhealthyOwnedAnnotation]).To(BeEmpty())
+		})
+	}
 }
 
 // skip-evacuation is honored while a verdict is pending: through the
@@ -207,10 +247,10 @@ func (h *noScheduleHost) GetHost(id string) (maint.Machine, error) {
 // failed annotation patch or a restart between the MAAS write and the patch,
 // while a tag an operator set earlier is never claimed.
 func TestUnhealthyNoScheduleOwnership(t *testing.T) {
-	unhealthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
+	unhealthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{NodeRef: clusterv1.MachineNodeReference{Name: "node-1"}, Conditions: []metav1.Condition{{
 		Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionFalse, Reason: "NodeNotReady",
 	}}}}
-	healthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{Conditions: []metav1.Condition{{
+	healthy := &clusterv1.Machine{Status: clusterv1.MachineStatus{NodeRef: clusterv1.MachineNodeReference{Name: "node-1"}, Conditions: []metav1.Condition{{
 		Type: clusterv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue, Reason: "Ready",
 	}}}}
 	old := "2020-01-01T00:00:00Z"

@@ -780,6 +780,17 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 	probeCtx, cancelProbes := context.WithTimeout(ctx, r.outOfServiceHostProbeBudgetOrDefault())
 	defer cancelProbes()
 
+	// A Machine whose Node never joined is still provisioning (or failed to): it
+	// has no workloads to fence, so the normal release path applies. Once a
+	// verdict has started (since or published) it is never cleared this way.
+	verdictStarted := maasMachine.Annotations[HostOutOfServiceAnnotation] != "" ||
+		maasMachine.Annotations[HostOutOfServiceSinceAnnotation] != ""
+	if !machineHasNode(machine) && !verdictStarted {
+		eval.Node = "n/a"
+		eval.Outcome = "clear: node never joined"
+		return r.clearOrHold(ctx, maasMachine, hostSystemID, log, "node never joined", holdExisting, eval)
+	}
+
 	nodeUnreachable, nodeApplicable, nodeReason := nodeUnreachableVerdict(machine)
 	if nodeApplicable && !nodeUnreachable {
 		eval.Node = "fail"
@@ -1363,6 +1374,16 @@ func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHost(
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
+// machineHasNode reports whether CAPI has linked a Node to the Machine. Until it
+// has, a host that is still deploying reports NodeHealthy Unknown
+// (InspectionFailed: no providerID yet), which says nothing about whether the
+// host is out of service. Bare-metal deploys take longer than the noschedule
+// delay, so without this every new HCP host was tagged noschedule while it
+// deployed.
+func machineHasNode(machine *clusterv1.Machine) bool {
+	return machine != nil && machine.Status.NodeRef.Name != ""
+}
+
 // nodeHealthySignal reports whether the node is healthy for early noschedule.
 // A missing condition, True, or NodeConnectionDown does not add the tag.
 func nodeHealthySignal(machine *clusterv1.Machine) (healthy bool, reason string) {
@@ -1416,6 +1437,15 @@ func (r *HMCMaintenanceReconciler) reconcileUnhealthyNoSchedule(
 	if maasMachine.Annotations != nil {
 		observed = maasMachine.Annotations[NoScheduleUnhealthyAnnotation]
 		owned = maasMachine.Annotations[NoScheduleUnhealthyOwnedAnnotation]
+	}
+	// A Machine whose Node never joined is still provisioning: its NodeHealthy is
+	// not evidence about the host. Do not start the clock. A tag HMC already owns
+	// is left to the normal path below.
+	if !machineHasNode(machine) && owned == "" {
+		if observed == "" {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.setAnnotation(ctx, maasMachine, NoScheduleUnhealthyAnnotation, "")
 	}
 
 	if healthy {
