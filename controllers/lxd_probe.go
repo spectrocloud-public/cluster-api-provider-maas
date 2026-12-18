@@ -16,9 +16,11 @@ import (
 // seconds when LXD is up and fails fast when the port is unreachable.
 const probeTimeout = 10 * time.Second
 
-// bmcProbeTimeout bounds a power query. MAAS answers in 2-3s on the healthy
-// path. With a dead BMC it retries for about 35s and answers 504 after 60s, so
-// this timeout firing is itself the "BMC did not answer" signal (errBMCNoAnswer).
+// bmcProbeTimeout is the default bound for a power query. MAAS answers in 2-3s
+// on the healthy path. With a dead BMC it retries for about 35s and answers 504
+// after 60s, so the timeout firing is itself the "BMC did not answer" signal
+// (errBMCNoAnswer). The evaluated host's own query uses the shorter
+// maintenance.OutOfServiceHostOwnBMCTimeout so the peer checks fit the budget.
 const bmcProbeTimeout = 30 * time.Second
 
 // lxdReachable asks MAAS to refresh the vm-host, which requires it to talk to

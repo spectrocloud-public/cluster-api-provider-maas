@@ -882,7 +882,7 @@ func (r *HMCMaintenanceReconciler) evaluateOutOfServiceHost(
 			log.Info("Out-of-service host BMC check skipped: power type has no power query; set bmc.enable: false to stop querying",
 				"host", hostSystemID, "powerType", powerType)
 		} else {
-			state, perr := r.bmcState(probeCtx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
+			state, perr := r.bmcState(probeCtx, maasMachine.Namespace, hostSystemID, maint.OutOfServiceHostOwnBMCTimeout, maint.OutOfServiceHostUnavailableHTTPStatuses)
 			// A dead BMC or a host without power never gets a 500/503: MAAS keeps
 			// retrying the power controller until our timeout fires or it gives up
 			// with 504. For the host itself that is an unreachable BMC, which still

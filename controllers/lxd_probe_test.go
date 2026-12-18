@@ -287,3 +287,70 @@ func TestLXDProbeGatewayTimeoutStaysUnknown(t *testing.T) {
 		t.Fatal("an LXD refresh 504 must stay unknown")
 	}
 }
+
+// Review on #463: every MAAS probe in a pass shares the 45s budget. With the
+// live LXD check taking 8s, a dead host BMC and peers that answer in 4s each,
+// the old 30s host-BMC timeout left the peer checks no room (8+30+4+4 > 45) and
+// the pass ended "pending: BMC guard unknown". The host's own query now gives
+// up at 15s, so the whole pass fits and the BMC guard passes.
+// Runs at real speed (~31s): the timeouts are the claim.
+func TestEvaluateOutOfServiceHostDeadBMCFitsProbeBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real-time budget test")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		switch {
+		case strings.Contains(req.URL.Path, "/machines/host/"):
+			<-req.Context().Done() // dead BMC: MAAS never answers in time
+		case strings.Contains(req.URL.Path, "/machines/otherhost/"):
+			time.Sleep(4 * time.Second)
+			_, _ = w.Write([]byte(`{"state":"on"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	r, svc, mm, _ := bmcVerdictFixture(t)
+	r.bmcProbe = nil // query the test MAAS for real
+	if err := r.Client.Create(context.Background(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "capmaas-manager-bootstrap-credentials", Namespace: "ns"},
+		Data:       map[string][]byte{"MAAS_ENDPOINT": []byte(srv.URL), "MAAS_API_KEY": []byte("consumer:token:secret")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.lxdProbe = func(ctx context.Context, _, _ string) (bool, error) {
+		select { // a slow live refresh of a powered-off host
+		case <-time.After(8 * time.Second):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	r.peerLXDProbe = func(ctx context.Context, _ string) (bool, error) {
+		select {
+		case <-time.After(4 * time.Second):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		return true, nil
+	}
+
+	start := time.Now()
+	_, _, _, _, _ = r.evaluateOutOfServiceHost(context.Background(), mm, outOfServiceNodeMachine(), svc, "host", logr.Discard())
+	elapsed := time.Since(start)
+
+	rec := mm.Annotations[OutOfServiceHostEvaluationAnnotation]
+	for _, want := range []string{`"bmc":"unreachable"`, `"bmcGuard":"pass"`, `"rackGuard":"pass"`} {
+		if !strings.Contains(rec, want) {
+			t.Fatalf("pass took %s; record must contain %s: %s", elapsed.Round(time.Second), want, rec)
+		}
+	}
+	if strings.Contains(rec, "unknown") {
+		t.Fatalf("pass took %s; no check may run out of budget: %s", elapsed.Round(time.Second), rec)
+	}
+	if elapsed > 45*time.Second {
+		t.Fatalf("pass took %s, over the 45s probe budget", elapsed)
+	}
+}

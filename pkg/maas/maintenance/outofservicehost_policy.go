@@ -32,6 +32,13 @@ const (
 	OutOfServiceHostMinSamples    = 3
 	OutOfServiceHostLXDTimeout    = 10 * time.Second
 	OutOfServiceHostBMCTimeout    = 30 * time.Second
+	// OutOfServiceHostOwnBMCTimeout bounds the query to the evaluated host's own
+	// BMC. A healthy BMC answers in 2-3s, and MAAS keeps retrying a dead one for
+	// ~35s before it gives up, so 15s already means "did not answer". It leaves
+	// room in the probe budget for the peer checks that must follow: with 30s, a
+	// slow LXD refresh plus the BMC timeout left the peers too little time and
+	// every pass ended "pending: BMC guard unknown".
+	OutOfServiceHostOwnBMCTimeout = 15 * time.Second
 	OutOfServiceHostBMCOffSamples = 3
 	OutOfServiceHostGuardMinPeers = 1
 	OutOfServiceHostGuardMaxPeers = 3
