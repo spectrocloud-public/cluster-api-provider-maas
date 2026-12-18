@@ -112,9 +112,9 @@ func TestReconcileDeleteLeavesOutOfServiceHostAllocated(t *testing.T) {
 	g.Expect(cond.Message).To(ContainSubstring("host-1"))
 	select {
 	case event := <-recorder.Events:
-		g.Expect(event).To(ContainSubstring(HostOutOfServiceEvent))
+		g.Expect(event).To(ContainSubstring("Warning " + infrav1beta1.HostLeftAllocatedReason))
 	default:
-		t.Fatal("expected a HostOutOfService event")
+		t.Fatal("expected a HostLeftAllocated event")
 	}
 }
 

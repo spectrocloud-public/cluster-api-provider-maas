@@ -122,7 +122,7 @@ func TestMarkBrokenPoweredOff(t *testing.T) {
 	if reason != infrav1beta1.HostMarkedBrokenReason || !strings.Contains(msg, "marked Broken in MAAS and powered off") {
 		t.Fatalf("condition = %s %q", reason, msg)
 	}
-	if ev := drainRecorder(rec); !strings.Contains(ev, HostOutOfServiceEvent) || !strings.Contains(ev, "powered off") {
+	if ev := drainRecorder(rec); !strings.Contains(ev, "Normal "+infrav1beta1.HostMarkedBrokenReason) || !strings.Contains(ev, "powered off") {
 		t.Fatalf("event: %s", ev)
 	}
 }

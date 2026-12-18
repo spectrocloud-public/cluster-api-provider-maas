@@ -295,7 +295,14 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 		if r.Recorder != nil {
-			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, "HostOutOfService", "%s", msg)
+			// The reason is the outcome, so the retirement result can be found by
+			// reason: the ReleaseReady condition that also carries it is deleted
+			// with the MaasMachine moments later.
+			eventType := corev1.EventTypeWarning
+			if reason == infrav1beta1.HostMarkedBrokenReason {
+				eventType = corev1.EventTypeNormal
+			}
+			r.Recorder.Eventf(maasMachine, eventType, reason, "%s", msg)
 		}
 		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
 		controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
@@ -303,6 +310,9 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 			machineScope.Error(err, "failed to remove Machine finalizer for out-of-service host")
 			return ctrl.Result{}, err
 		}
+		// The object is gone once its last finalizer is removed; patching it again
+		// on close only fails with NotFound.
+		machineScope.SkipPatchOnClose()
 		return ctrl.Result{}, nil
 	}
 
