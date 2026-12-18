@@ -588,6 +588,48 @@ func TestReleaseSubmittedPollOrphansOnOutOfServiceParent(t *testing.T) {
 	}
 }
 
+// An ambiguous submit (MAAS 500 or timeout) is followed by a state read, not
+// another submit, so it waits the poll interval, not the submit backoff. In the
+// T3 lab run the fourth attempt backed off ~9m while MAAS had already rolled the
+// release back, and an orphan that was due came 12m53s late.
+func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
+	// Lab timings: 10m orphan grace, failures began 12m ago (inside the 30m
+	// retry budget, so ReleaseStuck does not apply).
+	first := time.Now().Add(-12 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("ambiguous", 12*time.Minute)
+	// Three failed attempts already: the submit backoff for the fourth is 8m.
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"failed-releasing","count":3,"firstFailure":%q,"eligibleSince":%q}`, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		state:      infrav1beta1.MachineStateDeployed,
+		releaseErr: errors.New("status: 500, message: ExitError: exit status 1"),
+	}
+	res, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || orphaned {
+		t.Fatalf("an ambiguous submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
+	}
+	if res.after > 72*time.Second {
+		t.Fatalf("requeue after an ambiguous submit = %s, want the poll interval, not the submit backoff", res.after)
+	}
+	state := r.loadReleaseAttempts(mm)
+	if next, perr := time.Parse(time.RFC3339, state.NextAttempt); perr != nil || time.Until(next) > 73*time.Second {
+		t.Fatalf("nextAttempt=%q, want about one poll interval away", state.NextAttempt)
+	}
+
+	// The poll finds MAAS rolled the release back (Deployed): the window is long
+	// open, so the VM is orphaned on this poll, not one backoff later.
+	_, orphaned, err = runRelease(t, r, allowReleaseNow(t, r, "ambiguous"), svc)
+	if err != nil || !orphaned {
+		t.Fatalf("the poll after an ambiguous submit must orphan when eligible: orphaned=%v err=%v", orphaned, err)
+	}
+	if svc.releaseCalls != 1 {
+		t.Fatalf("release calls=%d, want no second submit before the poll", svc.releaseCalls)
+	}
+}
+
 func TestReleaseStateReadTimeoutIsRetriedAndRecorded(t *testing.T) {
 	mm := deletingVM("state-timeout", time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, false)

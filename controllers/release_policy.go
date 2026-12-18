@@ -247,7 +247,12 @@ func (r *MaasMachineReconciler) handleReleaseResult(
 		r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseFailedReason,
 			clusterv1.ConditionSeverityWarning,
 			fmt.Sprintf("release submit is ambiguous (%s); polling state: %v", class, err))
-		res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
+		// The next step is a state read, not another submit, so wait the poll
+		// interval rather than the submit backoff. With the backoff (up to 10m by
+		// the fourth attempt) a release MAAS had already rolled back sat unobserved,
+		// and an orphan that was due waited for it: 12m53s late in the T3 lab run.
+		// The next submit is still spaced by the backoff once the poll fails.
+		res, rerr := r.retryReleaseAfter(ctx, mm, state, err, withJitter(pollInterval(cfg), cfg.Jitter))
 		return res, false, rerr
 	}
 
@@ -481,8 +486,28 @@ func (r *MaasMachineReconciler) retryReleaseWithState(
 	state releaseAttempts,
 	cause error,
 ) (ctrl.Result, error) {
+	return r.retryReleaseAfter(ctx, mm, state, cause, releaseBackoff(state, r.releaseConfig()))
+}
+
+// pollInterval is how soon to read the machine state while a release may be in
+// flight. It matches the requeue used while MAAS reports Releasing.
+func pollInterval(cfg maint.ReleaseConfig) time.Duration {
+	if cfg.InitialBackoff > 0 {
+		return cfg.InitialBackoff
+	}
+	return time.Minute
+}
+
+// retryReleaseAfter records the failure and defers the next attempt by d (or by
+// MaxBackoff once ReleaseStuck has been reported).
+func (r *MaasMachineReconciler) retryReleaseAfter(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	state releaseAttempts,
+	cause error,
+	d time.Duration,
+) (ctrl.Result, error) {
 	cfg := r.releaseConfig()
-	d := releaseBackoff(state, cfg)
 	if r.reportReleaseStuckIfNeeded(ctx, mm, &state, cfg) {
 		d = cfg.MaxBackoff
 	} else {
