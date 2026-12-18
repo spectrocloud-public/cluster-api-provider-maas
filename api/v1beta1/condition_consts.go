@@ -60,6 +60,11 @@ const (
 	// avoids it on the next attempts (PCP-8306).
 	ComposeFailedReason = "ComposeFailed"
 
+	// DeployFailedRetryingReason (Severity=Warning) documents that the deployment failed on the
+	// allocated bare-metal machine; it was released, or marked Broken after a second failure,
+	// and another machine is being allocated (PCP-8306).
+	DeployFailedRetryingReason = "DeployFailedRetrying"
+
 	// MachineDeployStartedReason (Severity=Info) documents a MachineMachine controller started deploying
 	MachineDeployStartedReason = "MachineDeployStartedReason"
 )

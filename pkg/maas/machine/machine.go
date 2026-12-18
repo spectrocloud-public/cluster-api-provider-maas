@@ -393,6 +393,22 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 				return
 			}
 
+			// The deployment itself failed on this machine: count it, and on the
+			// second failure of the same system ID mark it Broken instead of releasing
+			// it, so MAAS does not hand it out again (PCP-8306).
+			if isMachineDeployFailure(m.State(), rerr) {
+				rerr = s.handleMachineDeployFailure(ctx, m, rerr)
+				var dfe *DeployFailedError
+				if !errors.As(rerr, &dfe) {
+					// Marking it Broken failed transiently: keep the IDs and retry.
+					return
+				}
+				s.scope.MaasMachine.Spec.ProviderID = nil
+				s.scope.MaasMachine.Spec.SystemID = nil
+				_ = s.scope.PatchObject()
+				return
+			}
+
 			s.scope.Info("Attempting to release machine which failed to deploy")
 			_, err := m.Releaser().Release(ctx)
 			if err != nil {
@@ -407,6 +423,12 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 			_ = s.scope.PatchObject()
 		}
 	}()
+
+	// A stored system ID whose deployment failed in MAAS is not deployed again:
+	// the cleanup above counts the failure and moves on to another machine.
+	if isMachineDeployFailure(m.State(), nil) {
+		return nil, fmt.Errorf("machine %s is in %q", m.SystemID(), machineStateFailedDeployment)
+	}
 
 	// TODO need to revisit if we need to set the hostname OR not
 	//Hostname: &mm.Name,
