@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -196,6 +197,9 @@ func TestLXDProbeRefreshTimeoutIsNotMAASUnreachable(t *testing.T) {
 			_, _ = w.Write([]byte(`[{"id":1042,"host":{"system_id":"dmeten"}}]`))
 			return
 		}
+		// Read the form body first: the server notices the client hanging up
+		// (and cancels req.Context) only once the body is consumed.
+		_, _ = io.Copy(io.Discard, req.Body)
 		<-req.Context().Done()
 	})
 	_, err := r.lxdReachable(context.Background(), "ns", "dmeten", 300*time.Millisecond, []int{500, 503})

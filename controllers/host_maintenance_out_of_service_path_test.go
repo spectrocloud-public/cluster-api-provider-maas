@@ -428,20 +428,6 @@ func TestEvaluateOutOfServiceHostProbeErrorPends(t *testing.T) {
 	}
 }
 
-func TestPercentEncode(t *testing.T) {
-	cases := map[string]string{
-		"a b":        "a%20b",
-		"a:b/c":      "a%3Ab%2Fc",
-		"AZaz09-._~": "AZaz09-._~",
-		"op=refresh": "op%3Drefresh",
-	}
-	for in, want := range cases {
-		if got := percentEncode(in); got != want {
-			t.Errorf("percentEncode(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // ---- BMC probe -------------------------------------------------------------
 
 // bmcVerdictFixture is a host whose node is unhealthy, whose grace period has passed
