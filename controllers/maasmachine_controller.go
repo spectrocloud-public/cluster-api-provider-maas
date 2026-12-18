@@ -118,6 +118,7 @@ type MaasMachineReconciler struct {
 
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;machines,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch
@@ -600,6 +601,9 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	}
 
 	machineSvc := maasmachine.NewService(machineScope)
+	if machineScope.GetDynamicLXD() {
+		machineSvc.Placement = r.placementTracker(machineScope, clusterScope)
+	}
 
 	// Find existing instance
 	m, err := r.findMachine(ctx, machineScope, machineSvc)
@@ -628,7 +632,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		}
 
 		// Avoid a flickering condition between Started and Failed if there's a persistent failure with createInstance
-		if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.MachineDeployFailedReason {
+		if reason := conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition); reason != infrav1beta1.MachineDeployFailedReason && reason != infrav1beta1.ComposeFailedReason {
 			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployStartedReason, clusterv1.ConditionSeverityInfo, "")
 			if patchErr := machineScope.PatchObject(); patchErr != nil {
 				machineScope.Error(patchErr, "failed to patch conditions")
@@ -670,8 +674,15 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			// visible to someone reading the MaasMachine object, so a machine that cannot
 			// deploy - a static IP that is already taken, no eligible host - otherwise looks
 			// stuck with no explanation in the event stream. See PCP-6208.
-			r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "MachineDeployFailed", "%s", err.Error())
-			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployFailedReason, clusterv1.ConditionSeverityError, "%s", err.Error())
+			reason := infrav1beta1.MachineDeployFailedReason
+			var composeErr *maasmachine.ComposeError
+			if errors.As(err, &composeErr) {
+				// Name the vm-host and whether it counts against it, so the condition
+				// explains why the next attempt goes elsewhere.
+				reason = infrav1beta1.ComposeFailedReason
+			}
+			r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, reason, "%s", err.Error())
+			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, reason, clusterv1.ConditionSeverityError, "%s", err.Error())
 			return ctrl.Result{}, err
 		}
 

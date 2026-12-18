@@ -64,6 +64,10 @@ func splitImage(image string) (osystem, distroSeries string) {
 type Service struct {
 	scope      *scope.MachineScope
 	maasClient maasclient.ClientSetInterface
+
+	// Placement remembers vm-hosts where composing failed (PCP-8306). Nil
+	// disables failure-aware placement.
+	Placement PlacementTracker
 }
 
 // DNS service returns a new helper for managing a MaaS "DNS" (DNS client loadbalancing)
@@ -609,7 +613,23 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 		selectOpts.ClusterID = s.deriveClusterID()
 	}
 
-	selectedHost, err := lxd.SelectLXDHostWithMaasClient(s.maasClient, hosts, selectOpts)
+	selectHost := func(candidates []maasclient.VMHost) (maasclient.VMHost, error) {
+		return lxd.SelectLXDHostWithMaasClient(s.maasClient, candidates, selectOpts)
+	}
+	var selectedHost maasclient.VMHost
+	if s.Placement != nil {
+		avoid := s.Placement.Avoid(ctx)
+		var fellBack bool
+		selectedHost, fellBack, err = selectAvoiding(hosts, avoid, time.Now(), selectHost)
+		if err == nil {
+			s.Placement.AllHostsCoolingDown(ctx, fellBack, selectedHost.SystemID())
+		}
+		if len(avoid) > 0 {
+			s.scope.Info("Placement avoided vm-hosts after compose failures", "avoided", len(avoid), "fellBack", fellBack)
+		}
+	} else {
+		selectedHost, err = selectHost(hosts)
+	}
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to select LXD VM host")
 	}
@@ -689,6 +709,13 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 
 	// Create the VM on the selected host
 	m, err := selectedHost.Composer().Compose(ctx, params)
+	if err != nil && s.Placement != nil {
+		counted := s.Placement.ComposeFailed(ctx, selectedHost.SystemID(), selectedHost.Name(), err)
+		err = &ComposeError{HostID: selectedHost.SystemID(), HostName: selectedHost.Name(), Counted: counted, Err: err}
+	}
+	if err == nil && s.Placement != nil {
+		s.Placement.ComposeSucceeded(ctx, selectedHost.SystemID(), selectedHost.Name())
+	}
 	if err != nil {
 		errStr := err.Error()
 

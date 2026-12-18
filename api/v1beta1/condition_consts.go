@@ -55,6 +55,11 @@ const (
 	// errors are usually transient and failed provisioning are automatically re-tried by the controller.
 	MachineDeployFailedReason = "MachineDeployFailed"
 
+	// ComposeFailedReason (Severity=Warning) documents that composing the LXD VM on the
+	// selected vm-host failed. The message names the vm-host; failure-aware placement
+	// avoids it on the next attempts (PCP-8306).
+	ComposeFailedReason = "ComposeFailed"
+
 	// MachineDeployStartedReason (Severity=Info) documents a MachineMachine controller started deploying
 	MachineDeployStartedReason = "MachineDeployStartedReason"
 )
