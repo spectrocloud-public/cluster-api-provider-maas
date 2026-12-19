@@ -215,10 +215,11 @@ func main() {
 		}
 
 		if err := (&controllers.MaasMachineReconciler{
-			Client:   mgr.GetClient(),
-			Log:      ctrl.Log.WithName("controllers").WithName("MaasMachine"),
-			Recorder: mgr.GetEventRecorderFor("maasmachine-controller"),
-			Tracker:  clusterCache,
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Log:       ctrl.Log.WithName("controllers").WithName("MaasMachine"),
+			Recorder:  mgr.GetEventRecorderFor("maasmachine-controller"),
+			Tracker:   clusterCache,
 
 			ReleaseAPITimeout:              releaseAPITimeout,
 			ReleaseRetryBudget:             releaseRetryBudget,
