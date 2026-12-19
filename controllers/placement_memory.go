@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -30,11 +31,15 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	maasmachine "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/machine"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/scope"
 )
 
 const (
+	// composeRetryDelay spaces the next attempt after a counted compose failure.
+	composeRetryDelay = 10 * time.Second
+
 	// ComposeAvoidAnnotation holds this VM's vm-hosts to avoid after a counted
 	// compose failure: a JSON map of vm-host system ID to RFC3339 expiry.
 	ComposeAvoidAnnotation = "maas.lxd.io/compose-avoid"
@@ -67,28 +72,93 @@ type clusterPlacementState struct {
 // placementMemory implements maasmachine.PlacementTracker for one MaasMachine
 // reconcile: per-VM avoidance on the MaasMachine (persisted by the scope patch)
 // and per-cluster cooldowns in a ConfigMap in the cluster namespace.
+//
+// Both are read through reader, which is the manager's uncached API reader in
+// production. A compose failure is retried within milliseconds, before the
+// informer cache has the avoidance just written; reading the cache there picked
+// the failed host again (PCP-8306 T2 lab run: two 503s on the same host, counted
+// twice). Writes go through client.
 type placementMemory struct {
 	client   client.Client
+	reader   client.Reader
 	recorder record.EventRecorder
 	machine  *scope.MachineScope
 	cluster  *scope.ClusterScope
 	now      func() time.Time
+
+	// liveAvoid caches the MaasMachine's avoidance as read from the API server,
+	// so one reconcile reads it once.
+	liveAvoid map[string]time.Time
 }
 
 func (r *MaasMachineReconciler) placementTracker(ms *scope.MachineScope, cs *scope.ClusterScope) maasmachine.PlacementTracker {
 	if cs == nil || cs.Cluster == nil {
 		return nil
 	}
-	return &placementMemory{client: r.Client, recorder: r.Recorder, machine: ms, cluster: cs, now: time.Now}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	return &placementMemory{client: r.Client, reader: reader, recorder: r.Recorder, machine: ms, cluster: cs, now: time.Now}
+}
+
+// countedComposeFailure reports a compose failure that counted against its
+// vm-host. The reconcile requeues after composeRetryDelay instead of returning
+// the error.
+func countedComposeFailure(err error) bool {
+	var ce *maasmachine.ComposeError
+	return errors.As(err, &ce) && ce.Counted
+}
+
+func (p *placementMemory) read() client.Reader {
+	if p.reader != nil {
+		return p.reader
+	}
+	return p.client
 }
 
 func (p *placementMemory) configMapKey() client.ObjectKey {
 	return client.ObjectKey{Namespace: p.cluster.Cluster.Namespace, Name: placementConfigMapPrefix + p.cluster.Cluster.Name}
 }
 
+// vmAvoid returns this VM's avoidance: the in-memory MaasMachine's merged with
+// the live object's, keeping the later deadline per host. The in-memory object
+// can be a stale cache copy; merging also keeps setVMAvoid from patching away an
+// entry it never saw.
 func (p *placementMemory) vmAvoid() map[string]time.Time {
+	out := parseAvoid(p.machine.MaasMachine.Annotations[ComposeAvoidAnnotation])
+	for id, until := range p.readLiveAvoid() {
+		if cur, ok := out[id]; !ok || until.After(cur) {
+			out[id] = until
+		}
+	}
+	return out
+}
+
+func (p *placementMemory) readLiveAvoid() map[string]time.Time {
+	if p.liveAvoid != nil {
+		return p.liveAvoid
+	}
+	p.liveAvoid = map[string]time.Time{}
+	mm := p.machine.MaasMachine
+	if mm == nil || mm.Name == "" {
+		return p.liveAvoid
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	live := &infrav1beta1.MaasMachine{}
+	if err := p.read().Get(ctx, client.ObjectKeyFromObject(mm), live); err != nil {
+		if !apierrors.IsNotFound(err) {
+			p.machine.Error(err, "cannot read live compose avoidance; using the cached copy")
+		}
+		return p.liveAvoid
+	}
+	p.liveAvoid = parseAvoid(live.Annotations[ComposeAvoidAnnotation])
+	return p.liveAvoid
+}
+
+func parseAvoid(raw string) map[string]time.Time {
 	out := map[string]time.Time{}
-	raw := p.machine.MaasMachine.Annotations[ComposeAvoidAnnotation]
 	if raw == "" {
 		return out
 	}
@@ -113,6 +183,14 @@ func (p *placementMemory) setVMAvoid(avoid map[string]time.Time) {
 		}
 	}
 	mm := p.machine.MaasMachine
+	// What is written here is the truth from now on in this reconcile; an entry
+	// removed here must not come back from the earlier live read.
+	p.liveAvoid = map[string]time.Time{}
+	for id, until := range m {
+		if t, err := time.Parse(time.RFC3339, until); err == nil {
+			p.liveAvoid[id] = t
+		}
+	}
 	if len(m) == 0 {
 		delete(mm.Annotations, ComposeAvoidAnnotation)
 		return
@@ -127,7 +205,7 @@ func (p *placementMemory) setVMAvoid(avoid map[string]time.Time) {
 func (p *placementMemory) load(ctx context.Context) (*corev1.ConfigMap, clusterPlacementState, error) {
 	state := clusterPlacementState{Hosts: map[string]*clusterHostMemory{}}
 	cm := &corev1.ConfigMap{}
-	err := p.client.Get(ctx, p.configMapKey(), cm)
+	err := p.read().Get(ctx, p.configMapKey(), cm)
 	if apierrors.IsNotFound(err) {
 		return nil, state, nil
 	}

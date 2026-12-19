@@ -87,10 +87,14 @@ const TagCleanupPendingAnnotation = "maas.lxd.io/tag-cleanup-pending"
 // MaasMachineReconciler reconciles a MaasMachine object
 type MaasMachineReconciler struct {
 	client.Client
-	Log      logr.Logger
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-	Tracker  clustercache.ClusterCache
+	// APIReader reads without the informer cache. Placement memory uses it so a
+	// retry right after a compose failure sees the avoidance just written. Nil
+	// falls back to Client.
+	APIReader client.Reader
+	Log       logr.Logger
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
+	Tracker   clustercache.ClusterCache
 
 	// evacuationState deduplicates the "waiting for HMC" log: one line per
 	// distinct HostEvacuationReady state, not one every 10s.
@@ -697,6 +701,13 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			}
 			r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, reason, "%s", err.Error())
 			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, reason, clusterv1.ConditionSeverityError, "%s", err.Error())
+			if countedComposeFailure(err) {
+				// The host answered with a server error. Do not return the error: the
+				// rate limiter would retry within milliseconds against MAAS that just
+				// failed. The avoidance is already recorded, so the next attempt goes
+				// to another host.
+				return ctrl.Result{RequeueAfter: composeRetryDelay}, nil
+			}
 			return ctrl.Result{}, err
 		}
 
