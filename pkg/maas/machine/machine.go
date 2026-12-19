@@ -352,6 +352,9 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 	} else {
 		m, err = s.maasClient.Machines().Machine(*s.scope.GetInstanceID()).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*s.scope.GetInstanceID(), err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrapf(err, "unable to find machine %s", *s.scope.GetInstanceID())
 		}
 
@@ -476,6 +479,9 @@ func (s *Service) createVMViaMAAS(ctx context.Context, userDataB64 string) (*inf
 	if id := s.scope.GetInstanceID(); id != nil && *id != "" {
 		m, err := s.maasClient.Machines().Machine(*id).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*id, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id")
 		}
 		// Verify and fix network interfaces (eth0/eth1 subnets) before deploy so that even if MAAS
@@ -556,6 +562,9 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	if mm.Spec.SystemID != nil && *mm.Spec.SystemID != "" {
 		m, err := s.maasClient.Machines().Machine(*mm.Spec.SystemID).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*mm.Spec.SystemID, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id (pre-bootstrap)")
 		}
 		return fromSDKTypeToMachine(m), nil
@@ -564,6 +573,9 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	if id := s.scope.GetInstanceID(); id != nil && *id != "" {
 		m, err := s.maasClient.Machines().Machine(*id).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*id, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id (pre-bootstrap)")
 		}
 		return fromSDKTypeToMachine(m), nil

@@ -19,6 +19,7 @@ package machine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -50,6 +51,11 @@ const (
 
 	machineStateFailedDeployment = "Failed deployment"
 )
+
+// ErrStaleSystemID is returned when the MaasMachine's stored system ID no
+// longer exists in MAAS (404). The stored IDs have been cleared, so the next
+// reconcile allocates (or composes) a new machine (design 5.6 step 4).
+var ErrStaleSystemID = errors.New("stored machine no longer exists in MAAS")
 
 // DeployFailedError reports a deploy that failed on the machine itself. The
 // stored system ID has been cleared, so the next reconcile allocates another
@@ -196,4 +202,29 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// clearStaleSystemID handles a read of the stored system ID that MAAS answers
+// with 404 (the record was deleted). Before this, every reconcile read the
+// same missing record and failed, so the MaasMachine never got a machine. It
+// clears the stored IDs so the next reconcile allocates or composes another,
+// and returns ErrStaleSystemID. The scope patch at the end of the reconcile
+// persists the change.
+//
+// It only does this while the CAPI Machine has never had a node: changing the
+// provider ID of a Machine whose node joined would break the Machine-to-node
+// mapping, so that case keeps the error for an operator. It returns nil when
+// err is not a 404 or the IDs must be kept.
+func (s *Service) clearStaleSystemID(systemID string, err error) error {
+	if httpStatus(err) != 404 && !strings.Contains(strings.ToLower(err.Error()), "no machine matches") {
+		return nil
+	}
+	if s.scope.Machine != nil && s.scope.Machine.Status.NodeRef.Name != "" {
+		s.scope.Info("Stored machine no longer exists in MAAS, but the node already joined; keeping it for an operator", "system-id", systemID)
+		return nil
+	}
+	s.scope.Info("Stored machine no longer exists in MAAS; clearing it to allocate another", "system-id", systemID)
+	s.scope.MaasMachine.Spec.ProviderID = nil
+	s.scope.MaasMachine.Spec.SystemID = nil
+	return fmt.Errorf("%w: %s; cleared the stored ID, allocating another machine", ErrStaleSystemID, systemID)
 }

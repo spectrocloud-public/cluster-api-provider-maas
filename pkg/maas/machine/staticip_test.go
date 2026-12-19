@@ -589,3 +589,55 @@ func TestFindSubnetIDForIPPrefersMostSpecific(t *testing.T) {
 		})
 	}
 }
+
+// Design 5.6 step 4 (review on #474): a stored system ID that MAAS answers
+// with 404 is cleared, so the next reconcile allocates another machine instead
+// of failing on the same missing record forever. Once the node has joined the
+// IDs are kept: changing the provider ID would break the Machine-to-node map.
+func TestDeployMachineClearsStaleSystemIDOn404(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		nodeJoined  bool
+		wantCleared bool
+	}{
+		{name: "node never joined", wantCleared: true},
+		{name: "node already joined", nodeJoined: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			clientSet := mockclientset.NewMockClientSetInterface(ctrl)
+			machines := mockclientset.NewMockMachines(ctrl)
+			machine := mockclientset.NewMockMachine(ctrl)
+
+			providerID := "maas:///zone1/gone01"
+			systemID := "gone01"
+			mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{ProviderID: &providerID, SystemID: &systemID}}
+			capiMachine := &clusterv1.Machine{ObjectMeta: v1.ObjectMeta{Name: "worker-0"}}
+			if tc.nodeJoined {
+				capiMachine.Status.NodeRef = clusterv1.MachineNodeReference{Name: "worker-0"}
+			}
+			svc := &Service{
+				scope: &scope.MachineScope{
+					Logger:       klogr.New(),
+					Cluster:      &clusterv1.Cluster{ObjectMeta: v1.ObjectMeta{Name: "a"}},
+					MaasMachine:  mm,
+					Machine:      capiMachine,
+					ClusterScope: &scope.ClusterScope{MaasCluster: &infrav1beta1.MaasCluster{}},
+				},
+				maasClient: clientSet,
+			}
+			clientSet.EXPECT().Machines().Return(machines).AnyTimes()
+			machines.EXPECT().Machine(systemID).Return(machine).AnyTimes()
+			machine.EXPECT().Get(gomock.Any()).Return(nil, &maasclient.StatusError{StatusCode: 404, Body: "No Machine matches the given query."}).AnyTimes()
+
+			_, err := svc.DeployMachine("dXNlcmRhdGE=")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			cleared := mm.Spec.SystemID == nil && mm.Spec.ProviderID == nil
+			if tc.wantCleared != cleared || tc.wantCleared != errors.Is(err, ErrStaleSystemID) {
+				t.Fatalf("cleared=%v staleErr=%v (want %v): %v", cleared, errors.Is(err, ErrStaleSystemID), tc.wantCleared, err)
+			}
+		})
+	}
+}

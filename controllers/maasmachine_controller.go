@@ -676,9 +676,10 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			// deploy - a static IP that is already taken, no eligible host - otherwise looks
 			// stuck with no explanation in the event stream. See PCP-6208.
 			var deployErr *maasmachine.DeployFailedError
-			if errors.As(err, &deployErr) {
-				// The deployment failed on the machine itself; the stored IDs are cleared
-				// and the next reconcile allocates another machine.
+			if errors.As(err, &deployErr) || errors.Is(err, maasmachine.ErrStaleSystemID) {
+				// The deployment failed on the machine itself, or the stored machine no
+				// longer exists in MAAS; the stored IDs are cleared and the next reconcile
+				// allocates another machine.
 				machineScope.Info("Deployment failed on the machine; allocating another", "detail", err.Error())
 				if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.DeployFailedRetryingReason ||
 					conditions.GetMessage(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != err.Error() {
