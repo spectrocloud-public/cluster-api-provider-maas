@@ -115,7 +115,7 @@ const (
 // PCP-7843 only wires the reasons the current HMC can determine:
 // VMsRemaining, WaitingForReplacement, EvacuationCheckFailed and
 // EvacuationComplete. The remaining reasons are defined now so later slices
-// (session ownership, dead-host verdict, timeout, skip-evacuation) share one
+// (session ownership, out-of-service host verdict, timeout, skip-evacuation) share one
 // vocabulary; they are not set by this change.
 const (
 	// HostEvacuationReadyCondition reports whether the host is ready to be released.
@@ -136,7 +136,7 @@ const (
 
 	// Reserved for later slices.
 	HostEvacuationWaitingForSessionReason = "WaitingForSession"
-	HostEvacuationHostDeadReason          = "HostDead"
+	HostEvacuationHostOutOfServiceReason  = "HostOutOfService"
 	HostEvacuationTimedOutReason          = "EvacuationTimedOut"
 	HostEvacuationSkipRequestedReason     = "SkipEvacuationRequested"
 )
@@ -161,7 +161,22 @@ const (
 	// ReleaseCompleteReason means the VM was released or its record was removed.
 	ReleaseCompleteReason = "ReleaseComplete"
 
-	// OrphanedOnDeadParentReason means the finalizer was released and the MAAS
-	// record was left behind because release kept failing on a dead parent.
-	OrphanedOnDeadParentReason = "OrphanedOnDeadParent"
+	// OrphanedOnOutOfServiceParentReason means the finalizer was released and the MAAS
+	// record was left behind because release kept failing on an out-of-service parent.
+	OrphanedOnOutOfServiceParentReason = "OrphanedOnOutOfServiceParent"
+
+	// HostLeftAllocatedReason means an out-of-service HCP host was left Deployed and owned
+	// instead of being released or marked Broken.
+	HostLeftAllocatedReason = "HostLeftAllocated"
+
+	// HostMarkedBrokenReason means an out-of-service HCP host was marked Broken in
+	// MAAS when its evacuation completed, and MAAS confirmed it Broken and powered
+	// off. MAAS releases a Deployed machine it marks Broken, which powers it off.
+	HostMarkedBrokenReason = "HostMarkedBroken"
+
+	// HostMarkBrokenUnconfirmedReason means MAAS accepted Mark Broken but did not
+	// confirm the host Broken and powered off. When the power-off fails (for
+	// example the BMC is unreachable) MAAS returns the machine to Deployed, so
+	// the host is not fenced and boots its local OS if it comes back.
+	HostMarkBrokenUnconfirmedReason = "HostMarkBrokenUnconfirmed"
 )

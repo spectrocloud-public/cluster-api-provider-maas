@@ -50,7 +50,7 @@ const (
 	// ReleaseStuckEvent is emitted once when the retry budget is exhausted.
 	ReleaseStuckEvent = "ReleaseStuck"
 	// VMRecordOrphanedEvent marks a VM whose finalizer was released but whose
-	// MAAS record was left behind on a dead parent.
+	// MAAS record was left behind on an out-of-service parent.
 	VMRecordOrphanedEvent = "VMRecordOrphaned"
 )
 
@@ -105,16 +105,16 @@ func (r *MaasMachineReconciler) releaseConfig() maint.ReleaseConfig {
 	if r.ReleaseRetryBudget > 0 {
 		cfg.RetryBudget = r.ReleaseRetryBudget
 	}
-	if r.DeadParentReleaseGrace > 0 {
-		cfg.DeadParentReleaseGrace = r.DeadParentReleaseGrace
+	if r.OutOfServiceParentReleaseGrace > 0 {
+		cfg.OutOfServiceParentReleaseGrace = r.OutOfServiceParentReleaseGrace
 	}
-	cfg.OrphanOnDeadHost = r.OrphanOnDeadHost
+	cfg.OrphanOnOutOfServiceHost = r.OrphanOnOutOfServiceHost
 	return cfg
 }
 
 // releaseMachineWithPolicy submits at most one release per reconcile, then
 // polls state, applies jittered retries, raises a stuck alert, and orphans a
-// VM on a dead parent.
+// VM on an out-of-service parent.
 // The bool result reports that the finalizer was released with the MAAS record
 // intentionally left behind.
 func (r *MaasMachineReconciler) releaseMachineWithPolicy(
@@ -247,13 +247,18 @@ func (r *MaasMachineReconciler) handleReleaseResult(
 		r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseFailedReason,
 			clusterv1.ConditionSeverityWarning,
 			fmt.Sprintf("release submit is ambiguous (%s); polling state: %v", class, err))
-		res, rerr := r.retryReleaseWithState(ctx, mm, state, err)
+		// The next step is a state read, not another submit, so wait the poll
+		// interval rather than the submit backoff. With the backoff (up to 10m by
+		// the fourth attempt) a release MAAS had already rolled back sat unobserved,
+		// and an orphan that was due waited for it: 12m53s late in the T3 lab run.
+		// The next submit is still spaced by the backoff once the poll fails.
+		res, rerr := r.retryReleaseAfter(ctx, mm, state, err, withJitter(pollInterval(cfg), cfg.Jitter))
 		return res, false, rerr
 	}
 
 	state := r.recordReleaseAttempt(ctx, mm, class)
 	if r.orphanEligible(machineScope, cfg, state) {
-		if orphaned := r.orphanOnDeadParent(ctx, machineScope, machineSvc, m, state, cfg, err); orphaned {
+		if orphaned := r.orphanOnOutOfServiceParent(ctx, machineScope, machineSvc, m, state, cfg, err); orphaned {
 			return ctrl.Result{}, true, nil
 		}
 	}
@@ -302,23 +307,23 @@ func (r *MaasMachineReconciler) orphanEligible(
 	cfg maint.ReleaseConfig,
 	state releaseAttempts,
 ) bool {
-	if !cfg.OrphanOnDeadHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
+	if !cfg.OrphanOnOutOfServiceHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
 		return false
 	}
 	if !eligibleReleaseClass(state.Class) || state.EligibleSince == "" {
 		return false
 	}
 	first, err := time.Parse(time.RFC3339, state.EligibleSince)
-	if err != nil || time.Since(first) < cfg.DeadParentReleaseGrace {
+	if err != nil || time.Since(first) < cfg.OutOfServiceParentReleaseGrace {
 		return false
 	}
 	return true
 }
 
-// orphanOnDeadParent releases the finalizer and leaves the MAAS record when
+// orphanOnOutOfServiceParent releases the finalizer and leaves the MAAS record when
 // release has kept failing for the grace period and the parent has a second
 // signal: noschedule or a power state other than on.
-func (r *MaasMachineReconciler) orphanOnDeadParent(
+func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 	ctx context.Context,
 	machineScope *scope.MachineScope,
 	machineSvc releaseService,
@@ -356,10 +361,10 @@ func (r *MaasMachineReconciler) orphanOnDeadParent(
 		tagState = fmt.Sprintf("orphan tag failed: %v", err)
 		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
 	}
-	message := fmt.Sprintf("orphaned VM %s (%s) on dead parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
+	message := fmt.Sprintf("orphaned VM %s (%s) on out-of-service parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
 		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
 		tagState, state.Class, state.Count, cause)
-	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnDeadParentReason,
+	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnOutOfServiceParentReason,
 		clusterv1.ConditionSeverityWarning, message)
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mm, corev1.EventTypeWarning, VMRecordOrphanedEvent,
@@ -457,7 +462,7 @@ func (r *MaasMachineReconciler) retryPollFailure(
 	cause error,
 ) (ctrl.Result, bool, error) {
 	if r.orphanEligible(machineScope, cfg, state) {
-		if r.orphanOnDeadParent(ctx, machineScope, machineSvc, m, state, cfg, cause) {
+		if r.orphanOnOutOfServiceParent(ctx, machineScope, machineSvc, m, state, cfg, cause) {
 			return ctrl.Result{}, true, nil
 		}
 	}
@@ -481,8 +486,28 @@ func (r *MaasMachineReconciler) retryReleaseWithState(
 	state releaseAttempts,
 	cause error,
 ) (ctrl.Result, error) {
+	return r.retryReleaseAfter(ctx, mm, state, cause, releaseBackoff(state, r.releaseConfig()))
+}
+
+// pollInterval is how soon to read the machine state while a release may be in
+// flight. It matches the requeue used while MAAS reports Releasing.
+func pollInterval(cfg maint.ReleaseConfig) time.Duration {
+	if cfg.InitialBackoff > 0 {
+		return cfg.InitialBackoff
+	}
+	return time.Minute
+}
+
+// retryReleaseAfter records the failure and defers the next attempt by d (or by
+// MaxBackoff once ReleaseStuck has been reported).
+func (r *MaasMachineReconciler) retryReleaseAfter(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	state releaseAttempts,
+	cause error,
+	d time.Duration,
+) (ctrl.Result, error) {
 	cfg := r.releaseConfig()
-	d := releaseBackoff(state, cfg)
 	if r.reportReleaseStuckIfNeeded(ctx, mm, &state, cfg) {
 		d = cfg.MaxBackoff
 	} else {

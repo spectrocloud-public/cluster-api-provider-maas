@@ -32,6 +32,9 @@ var (
 	// MachineStateFailedReleasing is the string representing a failed release.
 	MachineStateFailedReleasing = MachineState("Failed releasing")
 
+	// MachineStateBroken is the state of a machine marked Broken in MAAS.
+	MachineStateBroken = MachineState("Broken")
+
 	// MachineStateNew is the string representing an instance which is not yet commissioned
 	MachineStateNew = MachineState("New")
 

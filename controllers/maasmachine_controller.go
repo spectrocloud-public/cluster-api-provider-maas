@@ -60,6 +60,30 @@ var ErrRequeueDNS = errors.New("need to requeue DNS")
 // phase after a successful release.
 const NoScheduleCleanupPendingAnnotation = "maas.lxd.io/noschedule-cleanup-pending"
 
+// setAnnotation sets key to value on the MaasMachine, or removes it when value is
+// empty, patching only the metadata it changed.
+func (r *MaasMachineReconciler) setAnnotation(ctx context.Context, mm *infrav1beta1.MaasMachine, key, value string) error {
+	if mm.Annotations == nil && value == "" {
+		return nil
+	}
+	patch := client.MergeFrom(mm.DeepCopy())
+	if value == "" {
+		delete(mm.Annotations, key)
+	} else {
+		if mm.Annotations == nil {
+			mm.Annotations = map[string]string{}
+		}
+		mm.Annotations[key] = value
+	}
+	return r.Patch(ctx, mm, patch)
+}
+
+// TagCleanupPendingAnnotation records that a freshly deployed host still owes the
+// one-time cleanup of tags left by a previous occupant. Scoping the cleanup to the
+// deployment transition keeps it from stripping tags an operator set later, while
+// the annotation makes the obligation survive a restart until it succeeds.
+const TagCleanupPendingAnnotation = "maas.lxd.io/tag-cleanup-pending"
+
 // MaasMachineReconciler reconciles a MaasMachine object
 type MaasMachineReconciler struct {
 	client.Client
@@ -73,10 +97,16 @@ type MaasMachineReconciler struct {
 	evacuationState evacuationStateTracker
 
 	// Release policy. Zero values fall back to maint.DefaultReleaseConfig.
-	ReleaseAPITimeout      time.Duration
-	ReleaseRetryBudget     time.Duration
-	OrphanOnDeadHost       bool
-	DeadParentReleaseGrace time.Duration
+	ReleaseAPITimeout              time.Duration
+	ReleaseRetryBudget             time.Duration
+	OrphanOnOutOfServiceHost       bool
+	OutOfServiceParentReleaseGrace time.Duration
+
+	// MarkOutOfServiceHostBroken marks an out-of-service host Broken in MAAS when its
+	// evacuation completes. MAAS then releases and powers it off.
+	MarkOutOfServiceHostBroken bool
+	// brokenMarker is the test seam for marking a host Broken; nil uses MAAS.
+	brokenMarker func(*scope.MachineScope) hostBrokenMarker
 
 	// Test seams for the out-of-band guest path; nil uses the MAAS client.
 	listGuestVMsFunc   func(context.Context, *scope.ClusterScope, string, time.Duration) ([]guestVM, error)
@@ -199,7 +229,7 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 	// Once this controller has released its own finalizer it must stop acting on
 	// the machine, even when another finalizer keeps the object around. A later
 	// reconcile would otherwise release the VM and delete the MAAS record that
-	// orphaning (OrphanedOnDeadParent) promises to preserve.
+	// orphaning (OrphanedOnOutOfServiceParent) promises to preserve.
 	if !controllerutil.ContainsFinalizer(maasMachine, infrav1beta1.MachineFinalizer) {
 		return ctrl.Result{}, nil
 	}
@@ -237,6 +267,54 @@ func (r *MaasMachineReconciler) reconcileDelete(ctx context.Context, machineScop
 				"systemID", *maasMachine.Spec.SystemID, "reason", reason)
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+
+	// An out-of-service HCP host is never released through the normal path. With
+	// MarkOutOfServiceHostBroken it is marked Broken in MAAS (which releases and
+	// powers it off); otherwise it is left allocated. Either way the admin retires
+	// it through the runbook.
+	if hostOutOfServiceOp := maasMachine.Annotations[HostOutOfServiceAnnotation]; hostOutOfServiceOp != "" {
+		systemID := ""
+		if maasMachine.Spec.SystemID != nil {
+			systemID = *maasMachine.Spec.SystemID
+		}
+		reason := infrav1beta1.HostLeftAllocatedReason
+		msg := fmt.Sprintf("out-of-service host %s left allocated (opID %s); Mark Broken is off, so CAPMAAS did not power it off: "+
+			"power it off out of band before anything else if it may still be running, then release it through the runbook", systemID, hostOutOfServiceOp)
+		if r.MarkOutOfServiceHostBroken && systemID != "" {
+			wait, done, outcome := r.markOutOfServiceHostBroken(ctx, machineScope, systemID, hostOutOfServiceOp)
+			if !done {
+				return ctrl.Result{RequeueAfter: wait}, nil
+			}
+			reason, msg = outcome.reason, outcome.message
+		}
+		statusPatch := client.MergeFrom(maasMachine.DeepCopy())
+		conditions.MarkFalse(maasMachine, infrav1beta1.ReleaseReadyCondition, reason,
+			clusterv1.ConditionSeverityWarning, "%s", msg)
+		if err := r.Status().Patch(ctx, maasMachine, statusPatch); err != nil {
+			machineScope.Error(err, "failed to set ReleaseReady HostLeftAllocated")
+			return ctrl.Result{RequeueAfter: time.Minute}, err
+		}
+		if r.Recorder != nil {
+			// The reason is the outcome, so the retirement result can be found by
+			// reason: the ReleaseReady condition that also carries it is deleted
+			// with the MaasMachine moments later.
+			eventType := corev1.EventTypeWarning
+			if reason == infrav1beta1.HostMarkedBrokenReason {
+				eventType = corev1.EventTypeNormal
+			}
+			r.Recorder.Eventf(maasMachine, eventType, reason, "%s", msg)
+		}
+		finalizerPatch := client.MergeFrom(maasMachine.DeepCopy())
+		controllerutil.RemoveFinalizer(maasMachine, infrav1beta1.MachineFinalizer)
+		if err := r.Patch(ctx, maasMachine, finalizerPatch); err != nil {
+			machineScope.Error(err, "failed to remove Machine finalizer for out-of-service host")
+			return ctrl.Result{}, err
+		}
+		// The object is gone once its last finalizer is removed; patching it again
+		// on close only fails with NotFound.
+		machineScope.SkipPatchOnClose()
+		return ctrl.Result{}, nil
 	}
 
 	// Enforce the deadline the release policy persisted before touching MAAS. A
@@ -474,6 +552,16 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		return ctrl.Result{}, nil
 	}
 
+	// A host under an out-of-service host verdict is left allocated for an operator. Normal
+	// reconciliation must not power it on, deploy to it or rewrite its tags; the
+	// deletion path owns finalizer removal. HMC can publish the verdict while the
+	// owner Machine is already deleting but this MaasMachine is not yet, so this
+	// cannot key off a deletionTimestamp.
+	if maasMachine.Annotations[HostOutOfServiceAnnotation] != "" {
+		machineScope.Info("Host is under an out-of-service host verdict; leaving it allocated")
+		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
+
 	// For host machines in HCP clusters (where LXD is enabled), proactively add the evacuation
 	// finalizer so VMs are evacuated before the host is deleted. A host machine without the
 	// finalizer returns here either way. The add is suppressed only after HMC has recorded a
@@ -548,6 +636,16 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			}
 		}
 		m, err = r.deployMachine(machineScope, machineSvc)
+		if err == nil && m != nil {
+			// The host is being (re)deployed, so whatever tags it carries now belong
+			// to a previous occupant. Record the obligation to clean them; the
+			// cleanup below runs until it succeeds and is not retried on later
+			// reconciles once it has.
+			if perr := r.setAnnotation(ctx, machineScope.MaasMachine, TagCleanupPendingAnnotation, "true"); perr != nil {
+				machineScope.Error(perr, "failed to record tag cleanup obligation")
+				return ctrl.Result{}, perr
+			}
+		}
 		if err != nil {
 			if errors.Is(err, maasmachine.ErrBrokenMachine) {
 				machineScope.Info("Broken machine; backing off and retrying")
@@ -577,13 +675,23 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			return ctrl.Result{}, err
 		}
 
-		// HMC will not know when machine is Deployed.
-		// So MAAS Machine controller only will remove the stale tags.
-		// Clean up stale maintenance tags after successful deployment
-		// This ensures new machines start with a clean tag state
+	}
+
+	// One-time cleanup of a previous occupant's tags, retried until it succeeds.
+	// It is deliberately not run on every Deployed reconcile: that would remove a
+	// noschedule tag an operator set on a healthy host later. It is also skipped
+	// while the owner Machine is deleting, because an in-flight evacuation keeps
+	// its operation tag until the session completes.
+	if m != nil && m.State == infrav1beta1.MachineStateDeployed &&
+		machineScope.Machine.DeletionTimestamp.IsZero() &&
+		maasMachine.Annotations[TagCleanupPendingAnnotation] != "" {
 		if err := r.cleanupStaleTagsAfterDeployment(machineScope, clusterScope, m.ID); err != nil {
 			machineScope.Error(err, "failed to cleanup stale tags after deployment", "systemID", m.ID)
-			// Don't fail the deployment for tag cleanup errors
+			return ctrl.Result{RequeueAfter: time.Minute}, err
+		}
+		if err := r.setAnnotation(ctx, maasMachine, TagCleanupPendingAnnotation, ""); err != nil {
+			machineScope.Error(err, "failed to clear tag cleanup obligation")
+			return ctrl.Result{RequeueAfter: time.Minute}, err
 		}
 	}
 
@@ -929,47 +1037,99 @@ func (r *MaasMachineReconciler) cleanupStaleTagsAfterDeployment(machineScope *sc
 	maintenanceTags := []string{
 		maintenance.TagHostMaintenance,
 		maintenance.TagHostNoSchedule,
+		maintenance.TagHostOutOfService,
 		maintenance.TagVMControlPlane, // VM control plane tag
+	}
+
+	// A Deployed host is not automatically a clean one. HMC deliberately holds
+	// tags on hosts that stay Deployed: an unhealthy host carries noschedule,
+	// and an out-of-service host left allocated carries host-out-of-service plus maintenance and
+	// noschedule. Removing those here would fight HMC and strip the tag within
+	// one reconcile. Only tags with no current owner are stale.
+	skip := staleTagExemptions(machineScope.MaasMachine)
+
+	// Try every removal, but report failures: the caller keeps the one-time
+	// cleanup marker until all of them succeed, so a transient MAAS error cannot
+	// leave stale tags behind permanently.
+	var failed []string
+	var firstErr error
+	remove := func(tag, kind string) {
+		if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
+			if maintenance.IsTagNotFound(err) {
+				return
+			}
+			machineScope.Error(err, "failed to remove stale tag", "kind", kind, "tag", tag, "systemID", systemID)
+			failed = append(failed, tag)
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
+		}
+		machineScope.Info("Cleaned up stale tag", "kind", kind, "tag", tag, "systemID", systemID)
 	}
 
 	// Remove any existing static maintenance tags
 	for _, tag := range maintenanceTags {
-		if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-			machineScope.Error(err, "failed to remove stale maintenance tag", "tag", tag, "systemID", systemID)
-			// Continue with other tags even if one fails
-		} else {
-			machineScope.Info("Cleaned up stale maintenance tag", "tag", tag, "systemID", systemID)
+		if skip[tag] {
+			machineScope.V(1).Info("Keeping owned maintenance tag", "tag", tag, "systemID", systemID)
+			continue
 		}
+		if !containsTag(machine.Tags, tag) {
+			continue
+		}
+		remove(tag, "maintenance")
 	}
 
 	// Remove any dynamic tags with prefixes (operation ID tags, VM cluster tags, VM ready tags)
 	for _, tag := range machine.Tags {
-		if strings.HasPrefix(tag, maintenance.TagHostOpPrefix) {
-			// Remove operation ID tags (maas-lxd-hcp-op-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove operation ID tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up operation ID tag", "tag", tag, "systemID", systemID)
-			}
-		} else if strings.HasPrefix(tag, maintenance.TagVMClusterPrefix) {
-			// Remove VM cluster tags (maas-lxd-wlc-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove VM cluster tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up VM cluster tag", "tag", tag, "systemID", systemID)
-			}
-		} else if strings.HasPrefix(tag, maintenance.TagVMReadyOpPrefix) {
-			// Remove VM ready operation tags (maas-lxd-ready-op-*)
-			if err := tagService.RemoveTagFromHost(systemID, tag); err != nil {
-				machineScope.Error(err, "failed to remove VM ready operation tag", "tag", tag, "systemID", systemID)
-				// Continue with other tags even if one fails
-			} else {
-				machineScope.Info("Cleaned up VM ready operation tag", "tag", tag, "systemID", systemID)
-			}
+		switch {
+		case strings.HasPrefix(tag, maintenance.TagHostOpPrefix):
+			remove(tag, "operation")
+		case strings.HasPrefix(tag, maintenance.TagVMClusterPrefix):
+			remove(tag, "vm-cluster")
+		case strings.HasPrefix(tag, maintenance.TagVMReadyOpPrefix):
+			remove(tag, "vm-ready-op")
 		}
 	}
 
+	if firstErr != nil {
+		return fmt.Errorf("failed to remove %d stale tag(s) %v: %w", len(failed), failed, firstErr)
+	}
 	return nil
+}
+
+// staleTagExemptions reports which static maintenance tags currently have an
+// owner and so must not be treated as stale leftovers.
+//
+// A tag is owned when:
+//   - the host is under an out-of-service host verdict (HostOutOfServiceAnnotation): host-out-of-service,
+//     maintenance and noschedule all belong to that verdict;
+//   - HMC itself added noschedule because the node was unhealthy
+//     (NoScheduleUnhealthyOwnedAnnotation). The observation clock alone is not
+//     ownership: it starts before HMC adds the tag.
+//
+// Operation tags are not ownership here. This cleanup runs only after a
+// deployment while the owner Machine is not deleting, so an operation tag on
+// the host belongs to a previous occupant and is removed below; keeping
+// maintenance and noschedule because of it would exclude the host from
+// placement permanently.
+//
+// Anything else is a leftover from a previous occupant, which is what this
+// cleanup exists to remove.
+func staleTagExemptions(maasMachine *infrav1beta1.MaasMachine) map[string]bool {
+	skip := map[string]bool{}
+	if maasMachine == nil {
+		return skip
+	}
+	ann := maasMachine.Annotations
+
+	if ann[HostOutOfServiceAnnotation] != "" {
+		skip[maintenance.TagHostOutOfService] = true
+		skip[maintenance.TagHostMaintenance] = true
+		skip[maintenance.TagHostNoSchedule] = true
+	}
+	if ann[NoScheduleUnhealthyOwnedAnnotation] != "" {
+		skip[maintenance.TagHostNoSchedule] = true
+	}
+	return skip
 }

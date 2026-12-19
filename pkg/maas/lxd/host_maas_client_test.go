@@ -43,7 +43,8 @@ type fakeVMHost struct {
 	vmHostMachines  maasclient.VMHostMachines
 }
 
-func (h *fakeVMHost) Get(context.Context) (maasclient.VMHost, error) { return h, nil }
+func (h *fakeVMHost) Get(context.Context) (maasclient.VMHost, error)     { return h, nil }
+func (h *fakeVMHost) Refresh(context.Context) (maasclient.VMHost, error) { return h, nil }
 func (h *fakeVMHost) Update(context.Context, maasclient.Params) (maasclient.VMHost, error) {
 	return h, nil
 }
@@ -118,30 +119,31 @@ func (m *fakeMachine) Delete(context.Context) error                        { ret
 func (m *fakeMachine) MarkBroken(context.Context, string) (maasclient.Machine, error) {
 	return m, nil
 }
-func (m *fakeMachine) Releaser() maasclient.MachineReleaser                { return nil }
-func (m *fakeMachine) Modifier() maasclient.MachineModifier                { return nil }
-func (m *fakeMachine) Deployer() maasclient.MachineDeployer                { return nil }
-func (m *fakeMachine) SystemID() string                                    { return m.systemID }
-func (m *fakeMachine) FQDN() string                                        { return "" }
-func (m *fakeMachine) Zone() maasclient.Zone                               { return nil }
-func (m *fakeMachine) PowerState() string                                  { return m.powerState }
-func (m *fakeMachine) PowerType() string                                   { return "" }
-func (m *fakeMachine) Hostname() string                                    { return "" }
-func (m *fakeMachine) IPAddresses() []net.IP                               { return nil }
-func (m *fakeMachine) State() string                                       { return m.state }
-func (m *fakeMachine) OSSystem() string                                    { return "" }
-func (m *fakeMachine) DeployedInMemory() bool                              { return false }
-func (m *fakeMachine) DistroSeries() string                                { return "" }
-func (m *fakeMachine) SwapSize() int                                       { return 0 }
-func (m *fakeMachine) PowerManagerOn() maasclient.PowerManagerOn           { return nil }
-func (m *fakeMachine) BootInterfaceID() string                             { return "" }
-func (m *fakeMachine) TotalStorageGB() float64                             { return 0 }
-func (m *fakeMachine) GetBootInterfaceType() string                        { return "" }
-func (m *fakeMachine) ResourcePoolName() string                            { return "" }
-func (m *fakeMachine) ZoneName() string                                    { return "" }
-func (m *fakeMachine) BootInterfaceName() string                           { return "" }
-func (m *fakeMachine) Tags() []string                                      { return m.tags }
-func (m *fakeMachine) Parent() string                                      { return "" }
+func (m *fakeMachine) Releaser() maasclient.MachineReleaser            { return nil }
+func (m *fakeMachine) Modifier() maasclient.MachineModifier            { return nil }
+func (m *fakeMachine) Deployer() maasclient.MachineDeployer            { return nil }
+func (m *fakeMachine) SystemID() string                                { return m.systemID }
+func (m *fakeMachine) FQDN() string                                    { return "" }
+func (m *fakeMachine) Zone() maasclient.Zone                           { return nil }
+func (m *fakeMachine) PowerState() string                              { return m.powerState }
+func (m *fakeMachine) PowerType() string                               { return "" }
+func (m *fakeMachine) Hostname() string                                { return "" }
+func (m *fakeMachine) IPAddresses() []net.IP                           { return nil }
+func (m *fakeMachine) State() string                                   { return m.state }
+func (m *fakeMachine) OSSystem() string                                { return "" }
+func (m *fakeMachine) DeployedInMemory() bool                          { return false }
+func (m *fakeMachine) DistroSeries() string                            { return "" }
+func (m *fakeMachine) SwapSize() int                                   { return 0 }
+func (m *fakeMachine) PowerManagerOn() maasclient.PowerManagerOn       { return nil }
+func (m *fakeMachine) BootInterfaceID() string                         { return "" }
+func (m *fakeMachine) TotalStorageGB() float64                         { return 0 }
+func (m *fakeMachine) GetBootInterfaceType() string                    { return "" }
+func (m *fakeMachine) ResourcePoolName() string                        { return "" }
+func (m *fakeMachine) ZoneName() string                                { return "" }
+func (m *fakeMachine) BootInterfaceName() string                       { return "" }
+func (m *fakeMachine) Tags() []string                                  { return m.tags }
+func (m *fakeMachine) Parent() string                                  { return "" }
+func (m *fakeMachine) QueryPowerState(context.Context) (string, error) { return m.powerState, nil }
 
 // fakeMachineWithParent extends fakeMachine to support Parent() for VM counting tests
 type fakeMachineWithParent struct {
