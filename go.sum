@@ -166,8 +166,8 @@ github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
 github.com/shopspring/decimal v1.4.0 h1:bxl37RwXBklmTi0C79JfXCEBD1cqqHt0bbgBAGFp81k=
 github.com/shopspring/decimal v1.4.0/go.mod h1:gawqmDU56v4yIKSwfBSFip1HdCCXN8/+DMd9qYNcwME=
-github.com/spectrocloud-public/maas-client-go v0.1.10-beta1 h1:j/DTYC5As0EzSGlZxZs1rJaNlt1D/GezkkH/6Sc3Z5Y=
-github.com/spectrocloud-public/maas-client-go v0.1.10-beta1/go.mod h1:LSxLlmaNCmkaldtysbp7Beq/O2wptBb6qE5iKj+Y7Lw=
+github.com/spectrocloud-public/maas-client-go v0.1.11-beta1 h1:EtLtkzZs8FvkIFE2VpggAw07Uex1amjyFl84Y/2LxLM=
+github.com/spectrocloud-public/maas-client-go v0.1.11-beta1/go.mod h1:LSxLlmaNCmkaldtysbp7Beq/O2wptBb6qE5iKj+Y7Lw=
 github.com/spectrocloud/cluster-api v1.13.3-beta1 h1:4LNt4oD+jlElpDJ2cqDADNNsl4ZrBElubCwaajuXY6c=
 github.com/spectrocloud/cluster-api v1.13.3-beta1/go.mod h1:oX9hfxwsiivBx9o3Qnfki49NZMgDQatdtIjLOibYV20=
 github.com/spf13/cast v1.10.0 h1:h2x0u2shc1QuLHfxi+cTJvs30+ZAHOGRic8uyGTDWxY=

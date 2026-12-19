@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/go-logr/logr"
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -89,11 +90,11 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	if err != nil {
 		return false, nil, "", fmt.Errorf("failed to get host details: %w", err)
 	}
-	deadHost := containsTag(host.Tags, maint.TagHostDead)
+	outOfServiceHost := containsTag(host.Tags, maint.TagHostOutOfService)
 
-	// Gate 1: replacement acknowledgement. A dead host skips this gate; its
+	// Gate 1: replacement acknowledgement. An out-of-service host skips this gate; its
 	// VM records are handled by the orphan exemption below.
-	if !deadHost {
+	if !outOfServiceHost {
 		ready, err := s.checkWLCReadyTags(ctx, hostSystemID, vms, host, log)
 		if err != nil {
 			return false, vms, "replacement", fmt.Errorf("failed to check WLC ready tags: %w", err)
@@ -104,26 +105,26 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 		}
 	}
 
-	// Gate 2: no VM records left. On a dead host, records tagged
+	// Gate 2: no VM records left. On an out-of-service host, records tagged
 	// maas-lxd-orphaned do not block; an untagged record still does. On a live
 	// host the tag is not an exemption.
-	remaining := emptyGateRemaining(vms, deadHost)
+	remaining := emptyGateRemaining(vms, outOfServiceHost)
 	if len(remaining) > 0 {
 		log.V(1).Info("Host not empty, evacuation blocked",
-			"host", hostSystemID, "vmCount", len(remaining), "deadHost", deadHost)
+			"host", hostSystemID, "vmCount", len(remaining), "outOfServiceHost", outOfServiceHost)
 		return false, remaining, "empty", nil
 	}
 
-	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "deadHost", deadHost)
+	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "outOfServiceHost", outOfServiceHost)
 	return true, vms, "", nil
 }
 
-// emptyGateRemaining applies the D26 orphan exemption: only on a dead host do
+// emptyGateRemaining applies the D26 orphan exemption: only on an out-of-service host do
 // records tagged maas-lxd-orphaned stop blocking evacuation.
-func emptyGateRemaining(vms []maint.Machine, deadHost bool) []maint.Machine {
+func emptyGateRemaining(vms []maint.Machine, outOfServiceHost bool) []maint.Machine {
 	remaining := make([]maint.Machine, 0, len(vms))
 	for _, vm := range vms {
-		if deadHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
+		if outOfServiceHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
 			continue
 		}
 		remaining = append(remaining, vm)
@@ -138,6 +139,127 @@ func containsTag(tags []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// ListHostVMs exposes the host inventory for the out-of-service host verdict.
+func (s *HostMaintenanceService) ListHostVMs(hostSystemID string) ([]maint.Machine, error) {
+	return s.inventoryService.ListHostVMs(hostSystemID)
+}
+
+// HostDetails returns the host's MAAS details, including its power driver.
+func (s *HostMaintenanceService) HostDetails(systemID string) (maint.Machine, error) {
+	return s.inventoryService.GetHost(systemID)
+}
+
+// GuardOptions is the peer set a guard compares a host against.
+type GuardOptions struct {
+	Scope    string // "any", "zone" or "pool"
+	MinPeers int    // peers that must answer; 0 means the guard is not required
+	MaxPeers int    // stop after inspecting this many peers
+	Zone     string // the current host's zone, for scope=zone
+	Pool     string // the current host's pool, for scope=pool
+}
+
+// RackGuardOK reports whether enough VMs on other HCP hosts report a definite
+// on/off power state in the same check. If too few do, the rack or power monitor is
+// failing, not this host, and the LXD signal is not trusted.
+// PeerLXDProbe asks a peer's LXD, through one of its VMs, whether it answers.
+// It reports true when the VM's power state came back on or off.
+type PeerLXDProbe func(ctx context.Context, vmSystemID string) (bool, error)
+
+func (s *HostMaintenanceService) RackGuardOK(ctx context.Context, currentHost string, opts GuardOptions, probe PeerLXDProbe) (bool, error) {
+	if opts.MinPeers <= 0 {
+		return true, nil
+	}
+	list := &infrav1beta1.MaasMachineList{}
+	if err := s.client.List(ctx, list, client.InNamespace(s.namespace)); err != nil {
+		return false, err
+	}
+	peers := guardPeers(list.Items, currentHost, opts)
+	var firstErr error
+	answered := 0
+	for _, mm := range peers {
+		vms, err := s.inventoryService.ListHostVMs(*mm.Spec.SystemID)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		// One live answer per peer is enough; a peer without VMs cannot answer.
+		for _, vm := range vms {
+			if vm.SystemID == "" {
+				continue
+			}
+			ok, perr := probe(ctx, vm.SystemID)
+			if perr != nil {
+				if firstErr == nil {
+					firstErr = perr
+				}
+				break
+			}
+			if ok {
+				answered++
+			}
+			break
+		}
+		if answered >= opts.MinPeers {
+			return true, nil
+		}
+	}
+	// A read failure is unknown, not proof that the rack guard failed.
+	if firstErr != nil && answered == 0 {
+		return false, firstErr
+	}
+	return false, nil
+}
+
+// guardPeers filters other host MaasMachines by scope and caps the sample.
+func guardPeers(items []infrav1beta1.MaasMachine, currentHost string, opts GuardOptions) []*infrav1beta1.MaasMachine {
+	out := make([]*infrav1beta1.MaasMachine, 0, len(items))
+	for i := range items {
+		mm := &items[i]
+		if mm.Spec.SystemID == nil || *mm.Spec.SystemID == "" || *mm.Spec.SystemID == currentHost {
+			continue
+		}
+		if mm.Spec.Parent != nil && *mm.Spec.Parent != "" {
+			continue
+		}
+		switch opts.Scope {
+		case "zone":
+			if mm.Spec.FailureDomain == nil || *mm.Spec.FailureDomain != opts.Zone {
+				continue
+			}
+		case "pool":
+			if mm.Spec.ResourcePool == nil || *mm.Spec.ResourcePool != opts.Pool {
+				continue
+			}
+		}
+		out = append(out, mm)
+	}
+	// Deterministic sample: the first MaxPeers by name.
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	if opts.MaxPeers > 0 && len(out) > opts.MaxPeers {
+		out = out[:opts.MaxPeers]
+	}
+	return out
+}
+
+// lxdUnreachableSignal reports whether the host's VM records show an unreachable LXD:
+// at least one VM at power_state=error and none at on/off. unknown counts as
+// neither.
+func lxdUnreachableSignal(vms []maint.Machine) bool {
+	hasError := false
+	hasOnOff := false
+	for _, vm := range vms {
+		switch vm.PowerState {
+		case "error":
+			hasError = true
+		case "on", "off":
+			hasOnOff = true
+		}
+	}
+	return hasError && !hasOnOff
 }
 
 // ClearMaintenanceTags removes the maintenance and session op tags from the
@@ -359,7 +481,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 // clearMaintenanceTags clears maintenance-related tags from the host
 func (s *HostMaintenanceService) clearMaintenanceTags(ctx context.Context, hostSystemID, opID string, log logr.Logger) error {
 	// Clear only the proven current operation. Other op tags may belong to a
-	// parallel dead-host operation and must not be erased here.
+	// parallel out-of-service host operation and must not be erased here.
 	for _, tag := range []string{maint.TagHostMaintenance, maint.BuildOpTag(opID)} {
 		if err := s.tagService.RemoveTagFromHost(hostSystemID, tag); err != nil {
 			log.Error(err, "failed to remove maintenance tag", "tag", tag, "host", hostSystemID)

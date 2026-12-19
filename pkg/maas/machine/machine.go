@@ -191,6 +191,33 @@ func (s *Service) TagMachine(ctx context.Context, systemID, tag string, timeout 
 	return tags.Assign(cctx, tag, systemID)
 }
 
+// MarkBroken marks a machine Broken in MAAS with a comment. On a Deployed
+// machine MAAS releases it first, which powers it off; a lab run on MAAS 3.6.6
+// showed Broken and power off within seconds. Repeating the call is harmless.
+func (s *Service) MarkBroken(ctx context.Context, systemID, comment string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err := s.maasClient.Machines().Machine(systemID).MarkBroken(cctx, comment)
+	return err
+}
+
+// PowerAndState reads a machine's power state and MAAS status.
+func (s *Service) PowerAndState(ctx context.Context, systemID string, timeout time.Duration) (string, infrav1beta1.MachineState, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
+	if err != nil {
+		return "", "", err
+	}
+	return m.PowerState(), infrav1beta1.MachineState(m.State()), nil
+}
+
 // DeleteDynamicLXDVM deletes the MAAS record for a dynamically composed LXD VM.
 func (s *Service) DeleteDynamicLXDVM(ctx context.Context, systemID string, timeout time.Duration) error {
 	if timeout <= 0 {

@@ -64,6 +64,10 @@ type MachineScope struct {
 
 	controllerName string
 	tracker        clustercache.ClusterCache
+
+	// skipPatchOnClose is set once the controller has removed the last finalizer
+	// itself: the object is then deleted and a patch on close would fail.
+	skipPatchOnClose bool
 }
 
 // NewMachineScope creates a new Scope from the supplied parameters.
@@ -117,7 +121,16 @@ func (m *MachineScope) PatchObject() error {
 
 // Close closes the current scope persisting the cluster configuration and status.
 func (m *MachineScope) Close() error {
+	if m.skipPatchOnClose {
+		return nil
+	}
 	return m.PatchObject()
+}
+
+// SkipPatchOnClose stops Close from patching the MaasMachine. Call it after the
+// controller has removed the last finalizer with its own patch.
+func (m *MachineScope) SkipPatchOnClose() {
+	m.skipPatchOnClose = true
 }
 
 // SetAddresses sets the MAAS Machine address status.

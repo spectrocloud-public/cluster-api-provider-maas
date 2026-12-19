@@ -37,7 +37,7 @@ func newDeleteGuardReconciler(t *testing.T, mm *infrav1beta1.MaasMachine) (*Maas
 	r := &MaasMachineReconciler{
 		Client: c, Log: logr.Discard(), Recorder: record.NewFakeRecorder(32),
 		ReleaseAPITimeout: time.Second, ReleaseRetryBudget: 30 * time.Minute,
-		DeadParentReleaseGrace: 30 * time.Minute,
+		OutOfServiceParentReleaseGrace: 30 * time.Minute,
 	}
 	ms := &scope.MachineScope{Logger: logr.Discard(), MaasMachine: mm, Machine: &clusterv1.Machine{}}
 	return r, ms
@@ -122,7 +122,7 @@ func TestReconcileDeleteLookupFailureIsAnObservation(t *testing.T) {
 	if cond == nil || cond.Status != corev1.ConditionFalse {
 		t.Fatalf("expected ReleaseReady=False, got %+v", cond)
 	}
-	if cond.Reason == infrav1beta1.OrphanedOnDeadParentReason {
+	if cond.Reason == infrav1beta1.OrphanedOnOutOfServiceParentReason {
 		t.Fatalf("a read failure must not orphan: %+v", cond)
 	}
 }

@@ -84,7 +84,7 @@ func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan
 	return &MaasMachineReconciler{
 		Client: c, Log: logr.Discard(), Recorder: record.NewFakeRecorder(20),
 		ReleaseAPITimeout: 2 * time.Minute, ReleaseRetryBudget: 30 * time.Minute,
-		OrphanOnDeadHost: orphan, DeadParentReleaseGrace: 30 * time.Minute,
+		OrphanOnOutOfServiceHost: orphan, OutOfServiceParentReleaseGrace: 30 * time.Minute,
 	}, mm
 }
 
@@ -208,7 +208,7 @@ func TestReleaseServerErrorRetries(t *testing.T) {
 	}
 }
 
-func TestReleaseOrphanOnDeadParent(t *testing.T) {
+func TestReleaseOrphanOnOutOfServiceParent(t *testing.T) {
 	mm := deletingVM("orphan", 31*time.Minute)
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
@@ -230,7 +230,7 @@ func TestReleaseOrphanOnDeadParent(t *testing.T) {
 		t.Fatal("finalizer was not removed")
 	}
 	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
-	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnDeadParentReason {
+	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnOutOfServiceParentReason {
 		t.Fatalf("condition=%+v", cond)
 	}
 	if svc.tagCalls != 1 || svc.lastTag != maint.TagVMOrphaned {
@@ -367,7 +367,7 @@ func TestReleaseAnnotationWakeHonoursDeadline(t *testing.T) {
 	}
 }
 
-func TestReleaseTimeoutOrphansOnDeadParent(t *testing.T) {
+func TestReleaseTimeoutOrphansOnOutOfServiceParent(t *testing.T) {
 	mm := deletingVM("timeout-orphan", 31*time.Minute)
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
@@ -389,7 +389,7 @@ func TestReleaseTimeoutOrphansOnDeadParent(t *testing.T) {
 		t.Fatal("finalizer was not removed")
 	}
 	cond := conditions.Get(got, infrav1beta1.ReleaseReadyCondition)
-	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnDeadParentReason ||
+	if cond == nil || cond.Reason != infrav1beta1.OrphanedOnOutOfServiceParentReason ||
 		!strings.Contains(cond.Message, "timeout") ||
 		!strings.Contains(cond.Message, maint.TagVMOrphaned) {
 		t.Fatalf("condition=%+v", cond)
@@ -572,7 +572,7 @@ func TestReleaseStuckKeepsErrorWhileStillReleasing(t *testing.T) {
 	}
 }
 
-func TestReleaseSubmittedPollOrphansOnDeadParent(t *testing.T) {
+func TestReleaseSubmittedPollOrphansOnOutOfServiceParent(t *testing.T) {
 	first := time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
 	mm := deletingVM("poll-orphan", 31*time.Minute)
 	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
@@ -585,6 +585,48 @@ func TestReleaseSubmittedPollOrphansOnDeadParent(t *testing.T) {
 	_, orphaned, err := runRelease(t, r, mm, svc)
 	if err != nil || !orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+}
+
+// An ambiguous submit (MAAS 500 or timeout) is followed by a state read, not
+// another submit, so it waits the poll interval, not the submit backoff. In the
+// T3 lab run the fourth attempt backed off ~9m while MAAS had already rolled the
+// release back, and an orphan that was due came 12m53s late.
+func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
+	// Lab timings: 10m orphan grace, failures began 12m ago (inside the 30m
+	// retry budget, so ReleaseStuck does not apply).
+	first := time.Now().Add(-12 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("ambiguous", 12*time.Minute)
+	// Three failed attempts already: the submit backoff for the fourth is 8m.
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"failed-releasing","count":3,"firstFailure":%q,"eligibleSince":%q}`, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		state:      infrav1beta1.MachineStateDeployed,
+		releaseErr: errors.New("status: 500, message: ExitError: exit status 1"),
+	}
+	res, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || orphaned {
+		t.Fatalf("an ambiguous submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
+	}
+	if res.after > 72*time.Second {
+		t.Fatalf("requeue after an ambiguous submit = %s, want the poll interval, not the submit backoff", res.after)
+	}
+	state := r.loadReleaseAttempts(mm)
+	if next, perr := time.Parse(time.RFC3339, state.NextAttempt); perr != nil || time.Until(next) > 73*time.Second {
+		t.Fatalf("nextAttempt=%q, want about one poll interval away", state.NextAttempt)
+	}
+
+	// The poll finds MAAS rolled the release back (Deployed): the window is long
+	// open, so the VM is orphaned on this poll, not one backoff later.
+	_, orphaned, err = runRelease(t, r, allowReleaseNow(t, r, "ambiguous"), svc)
+	if err != nil || !orphaned {
+		t.Fatalf("the poll after an ambiguous submit must orphan when eligible: orphaned=%v err=%v", orphaned, err)
+	}
+	if svc.releaseCalls != 1 {
+		t.Fatalf("release calls=%d, want no second submit before the poll", svc.releaseCalls)
 	}
 }
 

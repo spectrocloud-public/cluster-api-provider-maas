@@ -142,6 +142,9 @@ func TestHMCTimeoutDefaults(t *testing.T) {
 	if got := r.evacuationTimeout(); got != 120*time.Minute {
 		t.Errorf("evacuationTimeout = %s, want 120m", got)
 	}
+	if got := r.unhealthyNoScheduleAfter(); got != 5*time.Minute {
+		t.Errorf("unhealthyNoScheduleAfter = %s, want 5m", got)
+	}
 
 	started := maint.State{StartedAt: time.Now().Add(-121 * time.Minute)}
 	if !r.evacuationTimedOut(started) {
@@ -149,6 +152,12 @@ func TestHMCTimeoutDefaults(t *testing.T) {
 	}
 	if r.evacuationTimedOut(maint.State{StartedAt: time.Now().Add(-10 * time.Minute)}) {
 		t.Error("10m-old session should not be timed out")
+	}
+
+	// An explicit flag overrides the default.
+	r.EvacuationTimeout = 30 * time.Minute
+	if got := r.evacuationTimeout(); got != 30*time.Minute {
+		t.Errorf("flag override = %s, want 30m", got)
 	}
 }
 
@@ -384,14 +393,14 @@ func TestReplacementGateSnapshotPersists(t *testing.T) {
 func TestEmptyGateOrphanExemption(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
-		name   string
-		dead   bool
-		orphan bool
-		want   bool
+		name         string
+		outOfService bool
+		orphan       bool
+		want         bool
 	}{
-		{name: "orphan on dead host passes", dead: true, orphan: true, want: true},
-		{name: "untagged VM on dead host blocks", dead: true, orphan: false, want: false},
-		{name: "orphan on live host blocks", dead: false, orphan: true, want: false},
+		{name: "orphan on out-of-service host passes", outOfService: true, orphan: true, want: true},
+		{name: "untagged VM on out-of-service host blocks", outOfService: true, orphan: false, want: false},
+		{name: "orphan on live host blocks", outOfService: false, orphan: true, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -402,8 +411,8 @@ func TestEmptyGateOrphanExemption(t *testing.T) {
 				tags = append(tags, maint.TagVMOrphaned)
 			}
 			hostTags := []string{}
-			if tt.dead {
-				hostTags = append(hostTags, maint.TagHostDead)
+			if tt.outOfService {
+				hostTags = append(hostTags, maint.TagHostOutOfService)
 			}
 			inventory := &gateInventory{
 				host: maint.Machine{SystemID: "host-1", Tags: hostTags},
