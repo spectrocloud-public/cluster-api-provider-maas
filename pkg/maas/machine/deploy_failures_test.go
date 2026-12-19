@@ -84,7 +84,7 @@ func TestIsMachineDeployFailure(t *testing.T) {
 	}
 }
 
-// First failure: release and move on. Second failure of the same system ID:
+// First failure: release and move on. Second failure in a row of the same system ID:
 // mark it Broken (not released) so MAAS does not hand it out again. A success
 // resets the count.
 func TestDeployFailureReleasesThenMarksBroken(t *testing.T) {
@@ -99,9 +99,9 @@ func TestDeployFailureReleasesThenMarksBroken(t *testing.T) {
 
 	err = s.handleMachineDeployFailure(context.Background(), m, errFailedDeployment)
 	if !errors.As(err, &dfe) || dfe.Failures != 2 || !dfe.MarkedBroken || m.released != 1 || m.marked != 1 {
-		t.Fatalf("second failure must mark Broken, not release: err=%v released=%d marked=%d", err, m.released, m.marked)
+		t.Fatalf("second failure in a row must mark Broken, not release: err=%v released=%d marked=%d", err, m.released, m.marked)
 	}
-	for _, want := range []string{"deploy failed 2 times", "ns/hcp-worker", "Failed deployment"} {
+	for _, want := range []string{"deploy failed 2 times in a row", "ns/hcp-worker", "Failed deployment"} {
 		if !strings.Contains(m.markedWith, want) {
 			t.Fatalf("Broken comment must contain %q: %q", want, m.markedWith)
 		}
@@ -110,15 +110,34 @@ func TestDeployFailureReleasesThenMarksBroken(t *testing.T) {
 		t.Fatalf("the error must say it was marked Broken: %v", err)
 	}
 
-	// A different machine starts its own count.
-	other := &fakeFailedMachine{id: "def456"}
-	_ = s.handleMachineDeployFailure(context.Background(), other, errFailedDeployment)
-	if other.released != 1 || other.marked != 0 {
-		t.Fatalf("counts are per system ID: released=%d marked=%d", other.released, other.marked)
-	}
-
-	if !ClearDeployFailures(s.scope.MaasMachine, "abc123") || deployFailures(s.scope.MaasMachine)["abc123"] != 0 {
+	if !ClearDeployFailures(s.scope.MaasMachine, "abc123") || loadDeployFailure(s.scope.MaasMachine).Count != 0 {
 		t.Fatal("a successful deploy must reset the machine's count")
+	}
+}
+
+// Review on #474: only failures in a row count. A, B, A points to the image,
+// userdata or network, not to A, so A must not be marked Broken.
+func TestDeployFailureOnlyConsecutiveFailuresMarkBroken(t *testing.T) {
+	s := deployFailureService()
+	a := &fakeFailedMachine{id: "aaa"}
+	b := &fakeFailedMachine{id: "bbb"}
+	for _, m := range []*fakeFailedMachine{a, b, a} {
+		_ = s.handleMachineDeployFailure(context.Background(), m, errFailedDeployment)
+	}
+	if a.marked != 0 || b.marked != 0 || a.released != 2 || b.released != 1 {
+		t.Fatalf("A, B, A must release each time and mark nothing Broken: a.marked=%d b.marked=%d a.released=%d b.released=%d",
+			a.marked, b.marked, a.released, b.released)
+	}
+	if got := loadDeployFailure(s.scope.MaasMachine); got.SystemID != "aaa" || got.Count != 1 {
+		t.Fatalf("only the last machine and its streak are kept: %+v", got)
+	}
+	// Now A fails again in a row: that is two consecutive failures of A.
+	_ = s.handleMachineDeployFailure(context.Background(), a, errFailedDeployment)
+	if a.marked != 1 {
+		t.Fatalf("A, A must mark A Broken: marked=%d", a.marked)
+	}
+	if ClearDeployFailures(s.scope.MaasMachine, "bbb") {
+		t.Fatal("a success of another machine must not clear A's streak")
 	}
 }
 
@@ -126,7 +145,7 @@ func TestDeployFailureReleasesThenMarksBroken(t *testing.T) {
 // machine; any other Mark Broken error is retried on the same machine.
 func TestDeployFailureMarkBrokenRefused(t *testing.T) {
 	s := deployFailureService()
-	s.scope.MaasMachine.Annotations = map[string]string{DeployFailuresAnnotation: `{"abc123":1}`}
+	s.scope.MaasMachine.Annotations = map[string]string{DeployFailuresAnnotation: `{"systemID":"abc123","count":1}`}
 	m := &fakeFailedMachine{id: "abc123", markErr: errors.New("status: 403, message: forbidden")}
 	err := s.handleMachineDeployFailure(context.Background(), m, errFailedDeployment)
 	var dfe *DeployFailedError
@@ -135,7 +154,7 @@ func TestDeployFailureMarkBrokenRefused(t *testing.T) {
 	}
 
 	s = deployFailureService()
-	s.scope.MaasMachine.Annotations = map[string]string{DeployFailuresAnnotation: `{"abc123":1}`}
+	s.scope.MaasMachine.Annotations = map[string]string{DeployFailuresAnnotation: `{"systemID":"abc123","count":1}`}
 	m = &fakeFailedMachine{id: "abc123", markErr: errors.New("status: 500, message: busy")}
 	err = s.handleMachineDeployFailure(context.Background(), m, errFailedDeployment)
 	if errors.As(err, &dfe) || err == nil || m.released != 0 {

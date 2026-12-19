@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -95,11 +94,7 @@ func CountsAsHostFailure(err error) bool {
 			return false
 		}
 	}
-	m := statusRE.FindStringSubmatch(msg)
-	if m == nil {
-		return false
-	}
-	code, _ := strconv.Atoi(m[1])
+	code := httpStatus(err)
 	return code >= 500 && code <= 599
 }
 

@@ -34,16 +34,18 @@ import (
 // in "Failed deployment" and the next reconcile reaches it again through the
 // stored system ID. Deploying it again is refused, the deploy cleanup releases
 // it back to Ready, and MAAS can hand the same bad machine out again, so the
-// Machine kept cycling through it. Failures are now counted per system ID: the
-// first one releases the machine and allocates another, as before; a second
-// failure of the same system ID marks it Broken in MAAS instead of releasing
-// it, so it is not allocated again.
+// Machine kept cycling through it. Consecutive failures of the same machine are
+// now counted: the first one releases the machine and allocates another, as
+// before; if the same system ID fails again in a row it is marked Broken in MAAS
+// instead of being released, so it is not allocated again. A failure of another
+// machine in between resets the count (that pattern points to the image,
+// userdata or network, not to one machine).
 const (
-	// DeployFailuresAnnotation records deploy failures per MAAS system ID as a
-	// JSON map of system ID to count.
+	// DeployFailuresAnnotation records the machine that failed to deploy most
+	// recently and how many times in a row: {"systemID": "...", "count": N}.
 	DeployFailuresAnnotation = "maas.lxd.io/deploy-failures"
-	// DeployFailuresBeforeBroken is the failure count at which a machine is
-	// marked Broken rather than released.
+	// DeployFailuresBeforeBroken is the number of consecutive failures of the
+	// same machine at which it is marked Broken rather than released.
 	DeployFailuresBeforeBroken = 2
 
 	machineStateFailedDeployment = "Failed deployment"
@@ -86,10 +88,15 @@ func isMachineDeployFailure(state string, err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), strings.ToLower(machineStateFailedDeployment))
 }
 
-// httpStatus extracts a MAAS HTTP status from an error message, or 0.
+// httpStatus returns the MAAS HTTP status carried by err, or 0. It prefers the
+// typed status from maas-client-go and falls back to the "status: NNN" text for
+// errors that were flattened into a string on the way.
 func httpStatus(err error) int {
 	if err == nil {
 		return 0
+	}
+	if code, ok := maasclient.HTTPStatus(err); ok {
+		return code
 	}
 	m := statusRE.FindStringSubmatch(err.Error())
 	if m == nil {
@@ -99,49 +106,58 @@ func httpStatus(err error) int {
 	return code
 }
 
-func deployFailures(mm *infrav1beta1.MaasMachine) map[string]int {
-	out := map[string]int{}
-	if mm == nil || mm.Annotations[DeployFailuresAnnotation] == "" {
-		return out
-	}
-	_ = json.Unmarshal([]byte(mm.Annotations[DeployFailuresAnnotation]), &out)
-	return out
+// lastDeployFailure is the machine that failed most recently and how many
+// times in a row it has failed. A failure of a different machine replaces it,
+// so only consecutive failures of the same machine count: a sequence like A, B,
+// A points to the image, userdata or network, not to A.
+type lastDeployFailure struct {
+	SystemID string `json:"systemID"`
+	Count    int    `json:"count"`
 }
 
-func setDeployFailures(mm *infrav1beta1.MaasMachine, failures map[string]int) {
-	if len(failures) == 0 {
+func loadDeployFailure(mm *infrav1beta1.MaasMachine) lastDeployFailure {
+	var f lastDeployFailure
+	if mm != nil && mm.Annotations[DeployFailuresAnnotation] != "" {
+		_ = json.Unmarshal([]byte(mm.Annotations[DeployFailuresAnnotation]), &f)
+	}
+	return f
+}
+
+func saveDeployFailure(mm *infrav1beta1.MaasMachine, f lastDeployFailure) {
+	if f.SystemID == "" || f.Count == 0 {
 		delete(mm.Annotations, DeployFailuresAnnotation)
 		return
 	}
-	raw, _ := json.Marshal(failures)
+	raw, _ := json.Marshal(f)
 	if mm.Annotations == nil {
 		mm.Annotations = map[string]string{}
 	}
 	mm.Annotations[DeployFailuresAnnotation] = string(raw)
 }
 
-// recordDeployFailure increments and returns the failure count for systemID.
+// recordDeployFailure returns how many times in a row systemID has now failed.
 func recordDeployFailure(mm *infrav1beta1.MaasMachine, systemID string) int {
-	f := deployFailures(mm)
-	f[systemID]++
-	setDeployFailures(mm, f)
-	return f[systemID]
+	f := loadDeployFailure(mm)
+	if f.SystemID != systemID {
+		f = lastDeployFailure{SystemID: systemID}
+	}
+	f.Count++
+	saveDeployFailure(mm, f)
+	return f.Count
 }
 
-// ClearDeployFailures forgets systemID's failures after a successful deploy.
-// It reports whether anything was removed.
+// ClearDeployFailures forgets the failure streak after systemID deploys
+// successfully. It reports whether anything was removed.
 func ClearDeployFailures(mm *infrav1beta1.MaasMachine, systemID string) bool {
-	f := deployFailures(mm)
-	if _, ok := f[systemID]; !ok {
+	if loadDeployFailure(mm).SystemID != systemID {
 		return false
 	}
-	delete(f, systemID)
-	setDeployFailures(mm, f)
+	delete(mm.Annotations, DeployFailuresAnnotation)
 	return true
 }
 
 // handleMachineDeployFailure counts a deploy failure of m and either releases it
-// (first failure) or marks it Broken (second failure of the same system ID). It
+// or, on its second failure in a row, marks it Broken. It
 // returns a *DeployFailedError when the caller should clear the stored IDs and
 // allocate another machine, or a plain error when marking Broken failed
 // transiently and should be retried on the same machine.
@@ -157,7 +173,7 @@ func (s *Service) handleMachineDeployFailure(ctx context.Context, m maasclient.M
 		}
 		return dfe
 	}
-	comment := fmt.Sprintf("CAPMAAS: deploy failed %d times for MaasMachine %s/%s (last: %s); marked Broken so it is not allocated again. Inspect it before marking it fixed.",
+	comment := fmt.Sprintf("CAPMAAS: deploy failed %d times in a row for MaasMachine %s/%s (last: %s); marked Broken so it is not allocated again. Inspect it before marking it fixed.",
 		n, mm.Namespace, mm.Name, truncate(cause.Error(), 200))
 	if _, err := m.MarkBroken(ctx, comment); err != nil {
 		if httpStatus(err) == 403 {
