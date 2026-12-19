@@ -157,6 +157,7 @@ func (s *Service) GetMachineState(ctx context.Context, systemID string, timeout 
 // host that owns an LXD VM. SystemID is empty for bare metal.
 type ParentHostInfo struct {
 	SystemID   string
+	Hostname   string
 	Tags       []string
 	PowerState string
 }
@@ -179,7 +180,7 @@ func (s *Service) ParentHostInfo(ctx context.Context, systemID string, timeout t
 	if err != nil {
 		return ParentHostInfo{SystemID: parent}, err
 	}
-	return ParentHostInfo{SystemID: parent, Tags: host.Tags(), PowerState: host.PowerState()}, nil
+	return ParentHostInfo{SystemID: parent, Hostname: host.Hostname(), Tags: host.Tags(), PowerState: host.PowerState()}, nil
 }
 
 // TagMachine applies a tag to a machine record, creating the tag definition if

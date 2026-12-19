@@ -650,14 +650,14 @@ func TestReleaseServerErrorCountsTowardParentCooldown(t *testing.T) {
 			ms := newReleaseMachineScope(mm)
 			ms.ClusterScope = &scope.ClusterScope{Logger: logr.Discard(),
 				Cluster: &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "wlc", Namespace: "default", UID: "uid-1"}}}
-			svc := &fakeReleaseService{parent: maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"}, releaseErr: tc.err}
+			svc := &fakeReleaseService{parent: maasmachine.ParentHostInfo{SystemID: "host-1", Hostname: "bm-host-1", PowerState: "on"}, releaseErr: tc.err}
 			if _, _, err := r.releaseMachineWithPolicy(context.Background(), ms, nil, svc, &infrav1beta1.Machine{ID: "vm-rel-5xx"}, infrav1beta1.EraseModeFull); err != nil {
 				t.Fatal(err)
 			}
 			cm := &corev1.ConfigMap{}
 			gerr := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: placementConfigMapPrefix + "wlc"}, cm)
 			if tc.counts {
-				if gerr != nil || !strings.Contains(cm.Data[placementConfigMapKey], `"host-1":{"name":"host-1","failures":1}`) {
+				if gerr != nil || !strings.Contains(cm.Data[placementConfigMapKey], `"host-1":{"name":"bm-host-1","failures":1}`) {
 					t.Fatalf("a release 5xx must count once against host-1: err=%v data=%v", gerr, cm.Data)
 				}
 			} else if gerr == nil {

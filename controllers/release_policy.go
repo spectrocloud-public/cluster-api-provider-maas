@@ -954,5 +954,9 @@ func (r *MaasMachineReconciler) countReleaseFailureOnParent(
 	if err != nil || parent.SystemID == "" {
 		return
 	}
-	tracker.ReleaseFailed(ctx, parent.SystemID, parent.SystemID, cause)
+	name := parent.Hostname
+	if name == "" {
+		name = parent.SystemID
+	}
+	tracker.ReleaseFailed(ctx, parent.SystemID, name, cause)
 }
