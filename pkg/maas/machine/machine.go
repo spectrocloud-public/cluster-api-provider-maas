@@ -644,7 +644,7 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 		var fellBack bool
 		selectedHost, fellBack, err = selectAvoiding(hosts, avoid, time.Now(), selectHost)
 		if err == nil {
-			s.Placement.AllHostsCoolingDown(ctx, fellBack, selectedHost.SystemID())
+			s.Placement.AllHostsCoolingDown(ctx, fellBack, HostKey(selectedHost))
 		}
 		if len(avoid) > 0 {
 			s.scope.Info("Placement avoided vm-hosts after compose failures", "avoided", len(avoid), "fellBack", fellBack)
@@ -732,11 +732,11 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	// Create the VM on the selected host
 	m, err := selectedHost.Composer().Compose(ctx, params)
 	if err != nil && s.Placement != nil {
-		counted := s.Placement.ComposeFailed(ctx, selectedHost.SystemID(), selectedHost.Name(), err)
-		err = &ComposeError{HostID: selectedHost.SystemID(), HostName: selectedHost.Name(), Counted: counted, Err: err}
+		counted := s.Placement.ComposeFailed(ctx, HostKey(selectedHost), selectedHost.Name(), err)
+		err = &ComposeError{HostID: HostKey(selectedHost), HostName: selectedHost.Name(), Counted: counted, Err: err}
 	}
 	if err == nil && s.Placement != nil {
-		s.Placement.ComposeSucceeded(ctx, selectedHost.SystemID(), selectedHost.Name())
+		s.Placement.ComposeSucceeded(ctx, HostKey(selectedHost), selectedHost.Name())
 	}
 	if err != nil {
 		errStr := err.Error()

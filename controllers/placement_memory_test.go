@@ -99,7 +99,7 @@ func TestPlacementPerVMAvoidanceAndClusterCooldown(t *testing.T) {
 	}
 	newVM("vm-3").ComposeFailed(ctx, "h1", "host-1", errCompose500)
 	ev := drainPlacementEvents(rec)
-	if len(ev) != 1 || !strings.Contains(ev[0], HostCooldownStartedEvent) || !strings.Contains(ev[0], "for 5m0s after 3 compose failures") {
+	if len(ev) != 1 || !strings.Contains(ev[0], HostCooldownStartedEvent) || !strings.Contains(ev[0], "for 5m0s after 3 failures (last: compose)") {
 		t.Fatalf("want one HostCooldownStarted after 3 failures, got %v", ev)
 	}
 	until, ok := newVM("vm-9").Avoid(ctx)["h1"]
@@ -183,5 +183,28 @@ func TestPlacementAllHostsCoolingDownOnStateChange(t *testing.T) {
 	newVM("vm-d").AllHostsCoolingDown(ctx, true, "h1")
 	if ev := drainPlacementEvents(rec); len(ev) != 1 {
 		t.Fatalf("a new fallback after recovery is reported again, got %v", ev)
+	}
+}
+
+// Review on #474: a MAAS 5xx while releasing a VM counts toward the host's
+// cluster cooldown, alongside compose failures; a timeout does not.
+func TestPlacementReleaseFailuresCountTowardCooldown(t *testing.T) {
+	newVM, _, rec, _ := placementFixture(t)
+	ctx := context.Background()
+	if newVM("vm-1").ReleaseFailed(ctx, "h1", "host-1", errors.New("context deadline exceeded")) {
+		t.Fatal("a release timeout must not count")
+	}
+	newVM("vm-1").ComposeFailed(ctx, "h1", "host-1", errCompose500)
+	newVM("vm-2").ReleaseFailed(ctx, "h1", "host-1", errors.New("status: 500, message: ExitError: exit status 1"))
+	if ev := drainPlacementEvents(rec); len(ev) != 0 {
+		t.Fatalf("no cooldown before 3 failures: %v", ev)
+	}
+	if _, ok := newVM("vm-3").Avoid(ctx)["h1"]; ok {
+		t.Fatal("a release failure must not add per-VM avoidance for other VMs")
+	}
+	newVM("vm-3").ReleaseFailed(ctx, "h1", "host-1", errors.New("status: 500, message: ExitError: exit status 1"))
+	ev := drainPlacementEvents(rec)
+	if len(ev) != 1 || !strings.Contains(ev[0], "after 3 failures (last: VM release)") {
+		t.Fatalf("want one HostCooldownStarted after compose + release failures, got %v", ev)
 	}
 }

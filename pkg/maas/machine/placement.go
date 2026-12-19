@@ -56,6 +56,9 @@ type PlacementTracker interface {
 	ComposeFailed(ctx context.Context, hostID, hostName string, err error) bool
 	// ComposeSucceeded clears the vm-host's failure memory.
 	ComposeSucceeded(ctx context.Context, hostID, hostName string)
+	// ReleaseFailed counts a MAAS 5xx while releasing a VM of the vm-host
+	// toward the cluster cooldown. It reports whether it counted.
+	ReleaseFailed(ctx context.Context, hostID, hostName string, err error) bool
 	// AllHostsCoolingDown records whether placement had to fall back to a
 	// vm-host in cooldown because every candidate was excluded.
 	AllHostsCoolingDown(ctx context.Context, cooling bool, chosen string)
@@ -111,6 +114,17 @@ func CooldownFor(level int) time.Duration {
 	return d
 }
 
+// HostKey is the key failure memory uses for a vm-host: the system ID of the
+// machine backing it, so compose failures (seen through the vm-host) and VM
+// release failures (seen through the VM's parent machine) count against the
+// same host. It falls back to the vm-host ID when the host is unknown.
+func HostKey(h maasclient.VMHost) string {
+	if id := h.HostSystemID(); id != "" {
+		return id
+	}
+	return h.SystemID()
+}
+
 // hostSelector picks a vm-host from the candidates.
 type hostSelector func(hosts []maasclient.VMHost) (maasclient.VMHost, error)
 
@@ -121,7 +135,7 @@ type hostSelector func(hosts []maasclient.VMHost) (maasclient.VMHost, error)
 func selectAvoiding(hosts []maasclient.VMHost, avoid map[string]time.Time, now time.Time, sel hostSelector) (host maasclient.VMHost, fellBack bool, err error) {
 	var allowed, avoided []maasclient.VMHost
 	for _, h := range hosts {
-		if until, ok := avoid[h.SystemID()]; ok && until.After(now) {
+		if until, ok := avoid[HostKey(h)]; ok && until.After(now) {
 			avoided = append(avoided, h)
 			continue
 		}
@@ -132,7 +146,7 @@ func selectAvoiding(hosts []maasclient.VMHost, avoid map[string]time.Time, now t
 		return host, false, err
 	}
 	sort.SliceStable(avoided, func(i, j int) bool {
-		return avoid[avoided[i].SystemID()].Before(avoid[avoided[j].SystemID()])
+		return avoid[HostKey(avoided[i])].Before(avoid[HostKey(avoided[j])])
 	})
 	for _, h := range avoided {
 		if picked, serr := sel([]maasclient.VMHost{h}); serr == nil {

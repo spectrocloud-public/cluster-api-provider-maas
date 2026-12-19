@@ -59,7 +59,8 @@ type fakeHost struct {
 	id string
 }
 
-func (f fakeHost) SystemID() string { return f.id }
+func (f fakeHost) SystemID() string     { return "pod-" + f.id }
+func (f fakeHost) HostSystemID() string { return f.id }
 
 // pickFirst stands in for the real selector: it picks the first candidate.
 func pickFirst(hosts []maasclient.VMHost) (maasclient.VMHost, error) {
@@ -76,26 +77,37 @@ func TestSelectAvoiding(t *testing.T) {
 
 	// An avoided host is skipped even when the ranking would pick it first.
 	got, fellBack, err := selectAvoiding(hosts, map[string]time.Time{"a": now.Add(time.Minute)}, now, pickFirst)
-	if err != nil || fellBack || got.SystemID() != "b" {
+	if err != nil || fellBack || HostKey(got) != "b" {
 		t.Fatalf("got %v fellBack=%v err=%v, want b", got, fellBack, err)
 	}
 
 	// An expired avoidance no longer applies.
 	got, _, _ = selectAvoiding(hosts, map[string]time.Time{"a": now.Add(-time.Minute)}, now, pickFirst)
-	if got.SystemID() != "a" {
-		t.Fatalf("expired avoidance must not apply, got %s", got.SystemID())
+	if HostKey(got) != "a" {
+		t.Fatalf("expired avoidance must not apply, got %s", HostKey(got))
 	}
 
 	// Every host avoided: placement does not stall; it tries the host whose
 	// cooldown ends first.
 	avoid := map[string]time.Time{"a": now.Add(3 * time.Minute), "b": now.Add(time.Minute), "c": now.Add(2 * time.Minute)}
 	got, fellBack, err = selectAvoiding(hosts, avoid, now, pickFirst)
-	if err != nil || !fellBack || got.SystemID() != "b" {
+	if err != nil || !fellBack || HostKey(got) != "b" {
 		t.Fatalf("got %v fellBack=%v err=%v, want b (earliest expiry)", got, fellBack, err)
 	}
 
 	// Nothing to fall back to: the selector's error is returned.
 	if _, _, err := selectAvoiding(nil, nil, now, pickFirst); err == nil {
 		t.Fatal("no hosts must return the selector error")
+	}
+}
+
+// Failure memory is keyed by the machine backing the vm-host, so release
+// failures seen through a VM's parent machine count against the same host.
+func TestHostKeyUsesBackingMachine(t *testing.T) {
+	if got := HostKey(fakeHost{id: "dmeten"}); got != "dmeten" {
+		t.Fatalf("HostKey = %q, want the backing machine's system ID", got)
+	}
+	if got := HostKey(fakeHost{}); got != "pod-" {
+		t.Fatalf("HostKey must fall back to the vm-host ID, got %q", got)
 	}
 }

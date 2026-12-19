@@ -76,6 +76,9 @@ func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan
 	if err := infrav1beta1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&infrav1beta1.MaasMachine{}).
@@ -627,6 +630,40 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 	}
 	if svc.releaseCalls != 1 {
 		t.Fatalf("release calls=%d, want no second submit before the poll", svc.releaseCalls)
+	}
+}
+
+// Review on #474: a MAAS 5xx while releasing a VM counts toward the parent
+// host's placement cooldown for the cluster; a timeout does not.
+func TestReleaseServerErrorCountsTowardParentCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		counts bool
+	}{
+		{"server error", errors.New("status: 500, message: ExitError: exit status 1"), true},
+		{"timeout", errors.New("context deadline exceeded"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := deletingVM("rel-5xx", time.Minute)
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			ms := newReleaseMachineScope(mm)
+			ms.ClusterScope = &scope.ClusterScope{Logger: logr.Discard(),
+				Cluster: &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "wlc", Namespace: "default", UID: "uid-1"}}}
+			svc := &fakeReleaseService{parent: maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"}, releaseErr: tc.err}
+			if _, _, err := r.releaseMachineWithPolicy(context.Background(), ms, nil, svc, &infrav1beta1.Machine{ID: "vm-rel-5xx"}, infrav1beta1.EraseModeFull); err != nil {
+				t.Fatal(err)
+			}
+			cm := &corev1.ConfigMap{}
+			gerr := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: placementConfigMapPrefix + "wlc"}, cm)
+			if tc.counts {
+				if gerr != nil || !strings.Contains(cm.Data[placementConfigMapKey], `"host-1":{"name":"host-1","failures":1}`) {
+					t.Fatalf("a release 5xx must count once against host-1: err=%v data=%v", gerr, cm.Data)
+				}
+			} else if gerr == nil {
+				t.Fatalf("a release timeout must not be counted: %v", cm.Data)
+			}
+		})
 	}
 }
 

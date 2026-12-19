@@ -222,11 +222,27 @@ func (p *placementMemory) ComposeFailed(ctx context.Context, hostID, hostName st
 	if !maasmachine.CountsAsHostFailure(cause) {
 		return false
 	}
-	now := p.now()
 	vm := p.vmAvoid()
-	vm[hostID] = now.Add(maasmachine.ComposeCooldownBase)
+	vm[hostID] = p.now().Add(maasmachine.ComposeCooldownBase)
 	p.setVMAvoid(vm)
+	p.hostFailed(ctx, hostID, hostName, "compose")
+	return true
+}
 
+// ReleaseFailed counts a MAAS 5xx while releasing one of the host's VMs toward
+// the cluster cooldown. There is no per-VM avoidance: the VM is going away.
+func (p *placementMemory) ReleaseFailed(ctx context.Context, hostID, hostName string, cause error) bool {
+	if !maasmachine.CountsAsHostFailure(cause) {
+		return false
+	}
+	p.hostFailed(ctx, hostID, hostName, "VM release")
+	return true
+}
+
+// hostFailed counts one failure of the host for the cluster and starts or
+// extends its cooldown when due.
+func (p *placementMemory) hostFailed(ctx context.Context, hostID, hostName, what string) {
+	now := p.now()
 	var started *clusterHostMemory
 	var startedAfter string
 	err := p.update(ctx, func(state *clusterPlacementState) bool {
@@ -250,7 +266,7 @@ func (p *placementMemory) ComposeFailed(ctx context.Context, hostID, hostName st
 				return true
 			}
 			h.Level = 1
-			startedAfter = fmt.Sprintf("%d compose failures", h.Failures)
+			startedAfter = fmt.Sprintf("%d failures (last: %s)", h.Failures, what)
 		}
 		h.Failures = 0
 		h.Until = now.Add(maasmachine.CooldownFor(h.Level)).UTC().Format(time.RFC3339)
@@ -259,15 +275,14 @@ func (p *placementMemory) ComposeFailed(ctx context.Context, hostID, hostName st
 		return true
 	})
 	if err != nil {
-		p.machine.Error(err, "cannot record compose failure for placement", "vmHost", hostID)
-		return true
+		p.machine.Error(err, "cannot record host failure for placement", "host", hostID, "failure", what)
+		return
 	}
 	if started != nil {
 		p.event(corev1.EventTypeWarning, HostCooldownStartedEvent,
 			"vm-host %s (%s) excluded from placement for cluster %s for %s after %s (until %s)",
 			hostName, hostID, p.cluster.Cluster.Name, maasmachine.CooldownFor(started.Level), startedAfter, started.Until)
 	}
-	return true
 }
 
 func (p *placementMemory) ComposeSucceeded(ctx context.Context, hostID, hostName string) {
