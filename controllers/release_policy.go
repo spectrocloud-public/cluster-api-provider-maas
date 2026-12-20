@@ -247,6 +247,9 @@ func (r *MaasMachineReconciler) handleReleaseResult(
 		r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.ReleaseFailedReason,
 			clusterv1.ConditionSeverityWarning,
 			fmt.Sprintf("release submit is ambiguous (%s); polling state: %v", class, err))
+		if class == releaseClassServerError {
+			r.countReleaseFailureOnParent(ctx, machineScope, machineSvc, m, cfg, err)
+		}
 		// The next step is a state read, not another submit, so wait the poll
 		// interval rather than the submit backoff. With the backoff (up to 10m by
 		// the fourth attempt) a release MAAS had already rolled back sat unobserved,
@@ -926,4 +929,34 @@ func deleteGuestVMs(ctx context.Context, clusterScope *scope.ClusterScope, guest
 		return fmt.Errorf("failed to delete guest VMs: %s", strings.Join(failures, "; "))
 	}
 	return nil
+}
+
+// countReleaseFailureOnParent counts a MAAS 5xx while releasing a VM toward the
+// failure memory of the vm-host it runs on (PCP-8306), so a host whose VMs
+// cannot be released is also kept out of placement for the cluster. It is best
+// effort: a failure to read the parent only skips the count.
+func (r *MaasMachineReconciler) countReleaseFailureOnParent(
+	ctx context.Context,
+	machineScope *scope.MachineScope,
+	machineSvc releaseService,
+	m *infrav1beta1.Machine,
+	cfg maint.ReleaseConfig,
+	cause error,
+) {
+	if !machineScope.GetDynamicLXD() || machineScope.ClusterScope == nil {
+		return
+	}
+	tracker := r.placementTracker(machineScope, machineScope.ClusterScope)
+	if tracker == nil {
+		return
+	}
+	parent, err := machineSvc.ParentHostInfo(ctx, m.ID, cfg.APITimeout)
+	if err != nil || parent.SystemID == "" {
+		return
+	}
+	name := parent.Hostname
+	if name == "" {
+		name = parent.SystemID
+	}
+	tracker.ReleaseFailed(ctx, parent.SystemID, name, cause)
 }
