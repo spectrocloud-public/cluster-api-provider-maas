@@ -152,10 +152,11 @@ func recordDeployFailure(mm *infrav1beta1.MaasMachine, systemID string) int {
 	return f.Count
 }
 
-// ClearDeployFailures forgets the failure streak after systemID deploys
-// successfully. It reports whether anything was removed.
-func ClearDeployFailures(mm *infrav1beta1.MaasMachine, systemID string) bool {
-	if loadDeployFailure(mm).SystemID != systemID {
+// ClearDeployFailures forgets the failure streak after any machine deploys
+// successfully: a success in between means the failures were not in a row.
+// It reports whether anything was removed.
+func ClearDeployFailures(mm *infrav1beta1.MaasMachine) bool {
+	if _, ok := mm.Annotations[DeployFailuresAnnotation]; !ok {
 		return false
 	}
 	delete(mm.Annotations, DeployFailuresAnnotation)

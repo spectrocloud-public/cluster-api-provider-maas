@@ -40,6 +40,11 @@ const (
 	// composeRetryDelay spaces the next attempt after a counted compose failure.
 	composeRetryDelay = 10 * time.Second
 
+	// ComposeRetryAfterAnnotation holds the earliest time (RFC3339) this VM may
+	// compose again after a counted compose failure. RequeueAfter alone does not
+	// space attempts: the avoidance patch wakes the MaasMachine watch at once.
+	ComposeRetryAfterAnnotation = "maas.lxd.io/compose-retry-after"
+
 	// ComposeAvoidAnnotation holds this VM's vm-hosts to avoid after a counted
 	// compose failure: a JSON map of vm-host system ID to RFC3339 expiry.
 	ComposeAvoidAnnotation = "maas.lxd.io/compose-avoid"
@@ -108,6 +113,41 @@ func (r *MaasMachineReconciler) placementTracker(ms *scope.MachineScope, cs *sco
 func countedComposeFailure(err error) bool {
 	var ce *maasmachine.ComposeError
 	return errors.As(err, &ce) && ce.Counted
+}
+
+// composeRetryWait reports how long this VM must wait before composing again,
+// capped at composeRetryDelay so a skewed clock cannot hold it longer.
+func composeRetryWait(mm *infrav1beta1.MaasMachine, now time.Time) (time.Duration, bool) {
+	raw := mm.Annotations[ComposeRetryAfterAnnotation]
+	if raw == "" {
+		return 0, false
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return 0, false
+	}
+	wait := t.Sub(now)
+	if wait <= 0 {
+		return 0, false
+	}
+	if wait > composeRetryDelay {
+		wait = composeRetryDelay
+	}
+	return wait, true
+}
+
+// setComposeRetryAfter records the earliest next compose; the scope patch
+// persists it.
+func setComposeRetryAfter(mm *infrav1beta1.MaasMachine, now time.Time) {
+	if mm.Annotations == nil {
+		mm.Annotations = map[string]string{}
+	}
+	// Round up: RFC3339 drops sub-second precision.
+	mm.Annotations[ComposeRetryAfterAnnotation] = now.Add(composeRetryDelay + time.Second).UTC().Format(time.RFC3339)
+}
+
+func clearComposeRetryAfter(mm *infrav1beta1.MaasMachine) {
+	delete(mm.Annotations, ComposeRetryAfterAnnotation)
 }
 
 func (p *placementMemory) read() client.Reader {
@@ -371,6 +411,9 @@ func (p *placementMemory) ComposeSucceeded(ctx context.Context, hostID, hostName
 	}
 	cleared := false
 	err := p.update(ctx, func(state *clusterPlacementState) bool {
+		// Reset on every attempt: after a conflict the reloaded state may show
+		// another reconcile already cleared it, and that one reports it.
+		cleared = false
 		h, ok := state.Hosts[hostID]
 		if !ok {
 			return false
@@ -392,10 +435,10 @@ func (p *placementMemory) ComposeSucceeded(ctx context.Context, hostID, hostName
 func (p *placementMemory) AllHostsCoolingDown(ctx context.Context, cooling bool, chosen string) {
 	changed := false
 	err := p.update(ctx, func(state *clusterPlacementState) bool {
+		changed = false
+		// No ConfigMap reads as AllCooling false, so recovery never creates one;
+		// a true flag is reset even when no host entry is left.
 		if state.AllCooling == cooling {
-			return false
-		}
-		if !cooling && len(state.Hosts) == 0 {
 			return false
 		}
 		state.AllCooling = cooling
