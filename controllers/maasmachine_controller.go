@@ -87,10 +87,14 @@ const TagCleanupPendingAnnotation = "maas.lxd.io/tag-cleanup-pending"
 // MaasMachineReconciler reconciles a MaasMachine object
 type MaasMachineReconciler struct {
 	client.Client
-	Log      logr.Logger
-	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
-	Tracker  clustercache.ClusterCache
+	// APIReader reads without the informer cache. Placement memory uses it so a
+	// retry right after a compose failure sees the avoidance just written. Nil
+	// falls back to Client.
+	APIReader client.Reader
+	Log       logr.Logger
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
+	Tracker   clustercache.ClusterCache
 
 	// evacuationState deduplicates the "waiting for HMC" log: one line per
 	// distinct HostEvacuationReady state, not one every 10s.
@@ -118,6 +122,7 @@ type MaasMachineReconciler struct {
 
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=maasmachines/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters;machines,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch;create;update;patch
@@ -600,6 +605,9 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 	}
 
 	machineSvc := maasmachine.NewService(machineScope)
+	if machineScope.GetDynamicLXD() {
+		machineSvc.Placement = r.placementTracker(machineScope, clusterScope)
+	}
 
 	// Find existing instance
 	m, err := r.findMachine(ctx, machineScope, machineSvc)
@@ -628,7 +636,8 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		}
 
 		// Avoid a flickering condition between Started and Failed if there's a persistent failure with createInstance
-		if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.MachineDeployFailedReason {
+		if reason := conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition); reason != infrav1beta1.MachineDeployFailedReason &&
+			reason != infrav1beta1.ComposeFailedReason && reason != infrav1beta1.DeployFailedRetryingReason {
 			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployStartedReason, clusterv1.ConditionSeverityInfo, "")
 			if patchErr := machineScope.PatchObject(); patchErr != nil {
 				machineScope.Error(patchErr, "failed to patch conditions")
@@ -670,8 +679,35 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			// visible to someone reading the MaasMachine object, so a machine that cannot
 			// deploy - a static IP that is already taken, no eligible host - otherwise looks
 			// stuck with no explanation in the event stream. See PCP-6208.
-			r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, "MachineDeployFailed", "%s", err.Error())
-			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployFailedReason, clusterv1.ConditionSeverityError, "%s", err.Error())
+			var deployErr *maasmachine.DeployFailedError
+			if errors.As(err, &deployErr) || errors.Is(err, maasmachine.ErrStaleSystemID) {
+				// The deployment failed on the machine itself, or the stored machine no
+				// longer exists in MAAS; the stored IDs are cleared and the next reconcile
+				// allocates another machine.
+				machineScope.Info("Deployment failed on the machine; allocating another", "detail", err.Error())
+				if conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != infrav1beta1.DeployFailedRetryingReason ||
+					conditions.GetMessage(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition) != err.Error() {
+					r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, infrav1beta1.DeployFailedRetryingReason, "%s", err.Error())
+				}
+				conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.DeployFailedRetryingReason, clusterv1.ConditionSeverityWarning, "%s", err.Error())
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+			}
+			reason := infrav1beta1.MachineDeployFailedReason
+			var composeErr *maasmachine.ComposeError
+			if errors.As(err, &composeErr) {
+				// Name the vm-host and whether it counts against it, so the condition
+				// explains why the next attempt goes elsewhere.
+				reason = infrav1beta1.ComposeFailedReason
+			}
+			r.Recorder.Eventf(machineScope.MaasMachine, corev1.EventTypeWarning, reason, "%s", err.Error())
+			conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, reason, clusterv1.ConditionSeverityError, "%s", err.Error())
+			if countedComposeFailure(err) {
+				// The host answered with a server error. Do not return the error: the
+				// rate limiter would retry within milliseconds against MAAS that just
+				// failed. The avoidance is already recorded, so the next attempt goes
+				// to another host.
+				return ctrl.Result{RequeueAfter: composeRetryDelay}, nil
+			}
 			return ctrl.Result{}, err
 		}
 
@@ -748,6 +784,8 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		machineScope.SetNotReady()
 		conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployingReason, clusterv1.ConditionSeverityWarning, "")
 	case s == infrav1beta1.MachineStateDeployed:
+		// A successful deploy resets the machine's deploy-failure count (PCP-8306).
+		maasmachine.ClearDeployFailures(machineScope.MaasMachine, m.ID)
 		if !m.Powered {
 			// PCP-7384: power state is not a confirmed "off" (error/unknown/"") — the BMC query
 			// failed, so the node is very likely still running. Power-on is intentionally skipped;
