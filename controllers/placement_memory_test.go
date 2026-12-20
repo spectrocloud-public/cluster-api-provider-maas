@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	maasmachine "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/machine"
@@ -301,5 +303,138 @@ func TestCountedComposeFailureIsRequeuedNotReturned(t *testing.T) {
 	uncounted := pkgerrors.Wrap(&maasmachine.ComposeError{HostID: "h1", Counted: false, Err: errors.New("no free IP in pool")}, "compose failed")
 	if countedComposeFailure(uncounted) || countedComposeFailure(errors.New("status: 503")) {
 		t.Fatal("only counted compose failures skip the error return")
+	}
+}
+
+// Review on #474 (follow-up): RequeueAfter does not space compose attempts,
+// because the avoidance patch wakes the MaasMachine watch at once. A counted
+// failure records the earliest next compose, and the reconcile waits for it.
+func TestComposeRetryGate(t *testing.T) {
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	mm := &infrav1beta1.MaasMachine{}
+	if _, ok := composeRetryWait(mm, now); ok {
+		t.Fatal("no gate before any failure")
+	}
+	setComposeRetryAfter(mm, now)
+	wait, ok := composeRetryWait(mm, now.Add(500*time.Millisecond))
+	if !ok || wait <= 0 || wait > composeRetryDelay {
+		t.Fatalf("an immediate reconcile must wait, at most %v: %v %v", composeRetryDelay, wait, ok)
+	}
+	if _, ok := composeRetryWait(mm, now.Add(composeRetryDelay+2*time.Second)); ok {
+		t.Fatal("the gate must open after the delay")
+	}
+	mm.Annotations[ComposeRetryAfterAnnotation] = now.Add(time.Hour).Format(time.RFC3339)
+	if wait, _ := composeRetryWait(mm, now); wait != composeRetryDelay {
+		t.Fatalf("a far-future value (clock skew) is capped at %v: %v", composeRetryDelay, wait)
+	}
+	mm.Annotations[ComposeRetryAfterAnnotation] = "garbage"
+	if _, ok := composeRetryWait(mm, now); ok {
+		t.Fatal("an unparsable value must not block composing")
+	}
+	clearComposeRetryAfter(mm)
+	if _, ok := mm.Annotations[ComposeRetryAfterAnnotation]; ok {
+		t.Fatal("a successful compose must clear the gate")
+	}
+}
+
+// conflictOnce makes vm's first ConfigMap Update run race against the store
+// and then fail with a conflict, as when another VM's reconcile wrote the
+// ConfigMap in between; the retry reloads what race wrote.
+func conflictOnce(t *testing.T, vm *placementMemory, race func(*clusterPlacementState)) {
+	t.Helper()
+	fired := false
+	vm.client = interceptor.NewClient(vm.client.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok && !fired {
+				fired = true
+				editPlacementState(t, cl, race)
+				return apierrors.NewConflict(corev1.Resource("configmaps"), obj.GetName(), errors.New("modified"))
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+}
+
+func editPlacementState(t *testing.T, c client.Client, fn func(*clusterPlacementState)) {
+	t.Helper()
+	ctx := context.Background()
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: placementConfigMapPrefix + "wlc"}, cm); err != nil {
+		t.Fatal(err)
+	}
+	state := clusterPlacementState{}
+	if err := json.Unmarshal([]byte(cm.Data[placementConfigMapKey]), &state); err != nil {
+		t.Fatal(err)
+	}
+	fn(&state)
+	raw, _ := json.Marshal(state)
+	cm.Data[placementConfigMapKey] = string(raw)
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review on #474 (follow-up): when a conflicting reconcile already cleared the
+// host, the retry changes nothing and must not report it a second time.
+func TestPlacementClearedNotReportedTwiceAfterConflict(t *testing.T) {
+	newVM, _, rec, _ := placementFixture(t)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		newVM("vm").ComposeFailed(ctx, "h1", "host-1", errCompose500)
+	}
+	drainPlacementEvents(rec)
+
+	vm := newVM("vm-ok")
+	conflictOnce(t, vm, func(s *clusterPlacementState) { delete(s.Hosts, "h1") })
+	vm.ComposeSucceeded(ctx, "h1", "host-1")
+	if ev := drainPlacementEvents(rec); len(ev) != 0 {
+		t.Fatalf("the other reconcile reports the clear; this one must not: %v", ev)
+	}
+}
+
+// Review on #474 (follow-up): a fallback a conflicting reconcile already
+// recorded is not reported again.
+func TestPlacementAllCoolingNotReportedTwiceAfterConflict(t *testing.T) {
+	newVM, _, rec, _ := placementFixture(t)
+	ctx := context.Background()
+	newVM("vm").ComposeFailed(ctx, "h1", "host-1", errCompose500)
+	drainPlacementEvents(rec)
+
+	vm := newVM("vm-a")
+	conflictOnce(t, vm, func(s *clusterPlacementState) { s.AllCooling = true })
+	vm.AllHostsCoolingDown(ctx, true, "h1")
+	if ev := drainPlacementEvents(rec); len(ev) != 0 {
+		t.Fatalf("the other reconcile reports the fallback; this one must not: %v", ev)
+	}
+}
+
+// Review on #474 (follow-up): a successful fallback compose can remove the last
+// host entry while AllCooling is still true. Recovery must still reset it, so
+// the next fallback is reported.
+func TestPlacementAllCoolingResetWhenNoHostsLeft(t *testing.T) {
+	newVM, _, rec, _ := placementFixture(t)
+	ctx := context.Background()
+	fail3 := func() {
+		for i := 0; i < 3; i++ {
+			newVM("vm").ComposeFailed(ctx, "h1", "host-1", errCompose500)
+		}
+	}
+	fail3()
+	newVM("vm-a").AllHostsCoolingDown(ctx, true, "h1")
+	newVM("vm-a").ComposeSucceeded(ctx, "h1", "host-1") // last entry removed
+	newVM("vm-b").AllHostsCoolingDown(ctx, false, "h2")
+	drainPlacementEvents(rec)
+
+	fail3()
+	newVM("vm-c").AllHostsCoolingDown(ctx, true, "h1")
+	ev := drainPlacementEvents(rec)
+	n := 0
+	for _, e := range ev {
+		if strings.Contains(e, AllHostsCoolingDownEvent) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the second fallback must be reported: %v", ev)
 	}
 }

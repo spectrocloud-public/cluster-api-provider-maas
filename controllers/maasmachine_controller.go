@@ -635,6 +635,15 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 			machineScope.Info("Network interfaces verified successfully, proceeding with deployment", "machineID", m.ID)
 		}
 
+		// After a counted compose failure, wait composeRetryDelay before the next
+		// compose. The avoidance patch wakes this reconcile at once; without the
+		// gate an all-hosts-avoided fallback retries a failing host every second.
+		if m == nil {
+			if wait, ok := composeRetryWait(machineScope.MaasMachine, time.Now()); ok {
+				return ctrl.Result{RequeueAfter: wait}, nil
+			}
+		}
+
 		// Avoid a flickering condition between Started and Failed if there's a persistent failure with createInstance
 		if reason := conditions.GetReason(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition); reason != infrav1beta1.MachineDeployFailedReason &&
 			reason != infrav1beta1.ComposeFailedReason && reason != infrav1beta1.DeployFailedRetryingReason {
@@ -646,6 +655,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		}
 		m, err = r.deployMachine(machineScope, machineSvc)
 		if err == nil && m != nil {
+			clearComposeRetryAfter(machineScope.MaasMachine)
 			// The host is being (re)deployed, so whatever tags it carries now belong
 			// to a previous occupant. Record the obligation to clean them; the
 			// cleanup below runs until it succeeds and is not retried on later
@@ -706,6 +716,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 				// rate limiter would retry within milliseconds against MAAS that just
 				// failed. The avoidance is already recorded, so the next attempt goes
 				// to another host.
+				setComposeRetryAfter(machineScope.MaasMachine, time.Now())
 				return ctrl.Result{RequeueAfter: composeRetryDelay}, nil
 			}
 			return ctrl.Result{}, err
@@ -785,7 +796,7 @@ func (r *MaasMachineReconciler) reconcileNormal(ctx context.Context, machineScop
 		conditions.MarkFalse(machineScope.MaasMachine, infrav1beta1.MachineDeployedCondition, infrav1beta1.MachineDeployingReason, clusterv1.ConditionSeverityWarning, "")
 	case s == infrav1beta1.MachineStateDeployed:
 		// A successful deploy resets the machine's deploy-failure count (PCP-8306).
-		maasmachine.ClearDeployFailures(machineScope.MaasMachine, m.ID)
+		maasmachine.ClearDeployFailures(machineScope.MaasMachine)
 		if !m.Powered {
 			// PCP-7384: power state is not a confirmed "off" (error/unknown/"") — the BMC query
 			// failed, so the node is very likely still running. Power-on is intentionally skipped;

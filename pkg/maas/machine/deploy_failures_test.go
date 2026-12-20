@@ -110,7 +110,7 @@ func TestDeployFailureReleasesThenMarksBroken(t *testing.T) {
 		t.Fatalf("the error must say it was marked Broken: %v", err)
 	}
 
-	if !ClearDeployFailures(s.scope.MaasMachine, "abc123") || loadDeployFailure(s.scope.MaasMachine).Count != 0 {
+	if !ClearDeployFailures(s.scope.MaasMachine) || loadDeployFailure(s.scope.MaasMachine).Count != 0 {
 		t.Fatal("a successful deploy must reset the machine's count")
 	}
 }
@@ -136,8 +136,24 @@ func TestDeployFailureOnlyConsecutiveFailuresMarkBroken(t *testing.T) {
 	if a.marked != 1 {
 		t.Fatalf("A, A must mark A Broken: marked=%d", a.marked)
 	}
-	if ClearDeployFailures(s.scope.MaasMachine, "bbb") {
-		t.Fatal("a success of another machine must not clear A's streak")
+}
+
+// Review on #474 (follow-up): a successful deploy of any machine ends the
+// streak. A fails, B deploys, B vanishes before its node joins and A comes back:
+// A's next failure is its first in a row, so A is released, not marked Broken.
+func TestDeployFailureSuccessOfAnotherMachineEndsStreak(t *testing.T) {
+	s := deployFailureService()
+	a := &fakeFailedMachine{id: "aaa"}
+	_ = s.handleMachineDeployFailure(context.Background(), a, errFailedDeployment)
+	if !ClearDeployFailures(s.scope.MaasMachine) {
+		t.Fatal("B's successful deploy must clear A's streak")
+	}
+	_ = s.handleMachineDeployFailure(context.Background(), a, errFailedDeployment)
+	if a.marked != 0 || a.released != 2 {
+		t.Fatalf("A must be released again, not marked Broken: marked=%d released=%d", a.marked, a.released)
+	}
+	if ClearDeployFailures(&infrav1beta1.MaasMachine{}) {
+		t.Fatal("nothing to clear must report false")
 	}
 }
 
