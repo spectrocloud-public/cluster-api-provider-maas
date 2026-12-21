@@ -64,6 +64,10 @@ func splitImage(image string) (osystem, distroSeries string) {
 type Service struct {
 	scope      *scope.MachineScope
 	maasClient maasclient.ClientSetInterface
+
+	// Placement remembers vm-hosts where composing failed (PCP-8306). Nil
+	// disables failure-aware placement.
+	Placement PlacementTracker
 }
 
 // DNS service returns a new helper for managing a MaaS "DNS" (DNS client loadbalancing)
@@ -153,6 +157,7 @@ func (s *Service) GetMachineState(ctx context.Context, systemID string, timeout 
 // host that owns an LXD VM. SystemID is empty for bare metal.
 type ParentHostInfo struct {
 	SystemID   string
+	Hostname   string
 	Tags       []string
 	PowerState string
 }
@@ -175,7 +180,7 @@ func (s *Service) ParentHostInfo(ctx context.Context, systemID string, timeout t
 	if err != nil {
 		return ParentHostInfo{SystemID: parent}, err
 	}
-	return ParentHostInfo{SystemID: parent, Tags: host.Tags(), PowerState: host.PowerState()}, nil
+	return ParentHostInfo{SystemID: parent, Hostname: host.Hostname(), Tags: host.Tags(), PowerState: host.PowerState()}, nil
 }
 
 // TagMachine applies a tag to a machine record, creating the tag definition if
@@ -189,6 +194,33 @@ func (s *Service) TagMachine(ctx context.Context, systemID, tag string, timeout 
 	tags := s.maasClient.Tags()
 	_ = tags.Create(cctx, tag)
 	return tags.Assign(cctx, tag, systemID)
+}
+
+// MarkBroken marks a machine Broken in MAAS with a comment. On a Deployed
+// machine MAAS releases it first, which powers it off; a lab run on MAAS 3.6.6
+// showed Broken and power off within seconds. Repeating the call is harmless.
+func (s *Service) MarkBroken(ctx context.Context, systemID, comment string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err := s.maasClient.Machines().Machine(systemID).MarkBroken(cctx, comment)
+	return err
+}
+
+// PowerAndState reads a machine's power state and MAAS status.
+func (s *Service) PowerAndState(ctx context.Context, systemID string, timeout time.Duration) (string, infrav1beta1.MachineState, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	m, err := s.maasClient.Machines().Machine(systemID).Get(cctx)
+	if err != nil {
+		return "", "", err
+	}
+	return m.PowerState(), infrav1beta1.MachineState(m.State()), nil
 }
 
 // DeleteDynamicLXDVM deletes the MAAS record for a dynamically composed LXD VM.
@@ -321,6 +353,9 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 	} else {
 		m, err = s.maasClient.Machines().Machine(*s.scope.GetInstanceID()).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*s.scope.GetInstanceID(), err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrapf(err, "unable to find machine %s", *s.scope.GetInstanceID())
 		}
 
@@ -362,6 +397,22 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 				return
 			}
 
+			// The deployment itself failed on this machine: count it, and on the
+			// second failure of the same system ID mark it Broken instead of releasing
+			// it, so MAAS does not hand it out again (PCP-8306).
+			if isMachineDeployFailure(m.State(), rerr) {
+				rerr = s.handleMachineDeployFailure(ctx, m, rerr)
+				var dfe *DeployFailedError
+				if !errors.As(rerr, &dfe) {
+					// Marking it Broken failed transiently: keep the IDs and retry.
+					return
+				}
+				s.scope.MaasMachine.Spec.ProviderID = nil
+				s.scope.MaasMachine.Spec.SystemID = nil
+				_ = s.scope.PatchObject()
+				return
+			}
+
 			s.scope.Info("Attempting to release machine which failed to deploy")
 			_, err := m.Releaser().Release(ctx)
 			if err != nil {
@@ -376,6 +427,12 @@ func (s *Service) DeployMachine(userDataB64 string) (_ *infrav1beta1.Machine, re
 			_ = s.scope.PatchObject()
 		}
 	}()
+
+	// A stored system ID whose deployment failed in MAAS is not deployed again:
+	// the cleanup above counts the failure and moves on to another machine.
+	if isMachineDeployFailure(m.State(), nil) {
+		return nil, fmt.Errorf("machine %s is in %q", m.SystemID(), machineStateFailedDeployment)
+	}
 
 	// TODO need to revisit if we need to set the hostname OR not
 	//Hostname: &mm.Name,
@@ -423,6 +480,9 @@ func (s *Service) createVMViaMAAS(ctx context.Context, userDataB64 string) (*inf
 	if id := s.scope.GetInstanceID(); id != nil && *id != "" {
 		m, err := s.maasClient.Machines().Machine(*id).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*id, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id")
 		}
 		// Verify and fix network interfaces (eth0/eth1 subnets) before deploy so that even if MAAS
@@ -503,6 +563,9 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	if mm.Spec.SystemID != nil && *mm.Spec.SystemID != "" {
 		m, err := s.maasClient.Machines().Machine(*mm.Spec.SystemID).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*mm.Spec.SystemID, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id (pre-bootstrap)")
 		}
 		return fromSDKTypeToMachine(m), nil
@@ -511,6 +574,9 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	if id := s.scope.GetInstanceID(); id != nil && *id != "" {
 		m, err := s.maasClient.Machines().Machine(*id).Get(ctx)
 		if err != nil {
+			if stale := s.clearStaleSystemID(*id, err); stale != nil {
+				return nil, stale
+			}
 			return nil, errors.Wrap(err, "failed to get existing VM by system-id (pre-bootstrap)")
 		}
 		return fromSDKTypeToMachine(m), nil
@@ -582,7 +648,23 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 		selectOpts.ClusterID = s.deriveClusterID()
 	}
 
-	selectedHost, err := lxd.SelectLXDHostWithMaasClient(s.maasClient, hosts, selectOpts)
+	selectHost := func(candidates []maasclient.VMHost) (maasclient.VMHost, error) {
+		return lxd.SelectLXDHostWithMaasClient(s.maasClient, candidates, selectOpts)
+	}
+	var selectedHost maasclient.VMHost
+	if s.Placement != nil {
+		avoid := s.Placement.Avoid(ctx)
+		var fellBack bool
+		selectedHost, fellBack, err = selectAvoiding(hosts, avoid, time.Now(), selectHost)
+		if err == nil {
+			s.Placement.AllHostsCoolingDown(ctx, fellBack, HostKey(selectedHost))
+		}
+		if len(avoid) > 0 {
+			s.scope.Info("Placement avoided vm-hosts after compose failures", "avoided", len(avoid), "fellBack", fellBack)
+		}
+	} else {
+		selectedHost, err = selectHost(hosts)
+	}
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to select LXD VM host")
 	}
@@ -662,6 +744,13 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 
 	// Create the VM on the selected host
 	m, err := selectedHost.Composer().Compose(ctx, params)
+	if err != nil && s.Placement != nil {
+		counted := s.Placement.ComposeFailed(ctx, HostKey(selectedHost), selectedHost.Name(), err)
+		err = &ComposeError{HostID: HostKey(selectedHost), HostName: selectedHost.Name(), Counted: counted, Err: err}
+	}
+	if err == nil && s.Placement != nil {
+		s.Placement.ComposeSucceeded(ctx, HostKey(selectedHost), selectedHost.Name())
+	}
 	if err != nil {
 		errStr := err.Error()
 

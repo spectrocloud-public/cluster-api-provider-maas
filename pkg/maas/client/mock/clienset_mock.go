@@ -618,6 +618,21 @@ func (mr *MockMachineMockRecorder) PowerType() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PowerType", reflect.TypeOf((*MockMachine)(nil).PowerType))
 }
 
+// QueryPowerState mocks base method.
+func (m *MockMachine) QueryPowerState(arg0 context.Context) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QueryPowerState", arg0)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QueryPowerState indicates an expected call of QueryPowerState.
+func (mr *MockMachineMockRecorder) QueryPowerState(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryPowerState", reflect.TypeOf((*MockMachine)(nil).QueryPowerState), arg0)
+}
+
 // Releaser mocks base method.
 func (m *MockMachine) Releaser() maasclient.MachineReleaser {
 	m.ctrl.T.Helper()
@@ -1967,6 +1982,21 @@ func (m *MockVMHost) Projects() []string {
 func (mr *MockVMHostMockRecorder) Projects() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Projects", reflect.TypeOf((*MockVMHost)(nil).Projects))
+}
+
+// Refresh mocks base method.
+func (m *MockVMHost) Refresh(arg0 context.Context) (maasclient.VMHost, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Refresh", arg0)
+	ret0, _ := ret[0].(maasclient.VMHost)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Refresh indicates an expected call of Refresh.
+func (mr *MockVMHostMockRecorder) Refresh(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Refresh", reflect.TypeOf((*MockVMHost)(nil).Refresh), arg0)
 }
 
 // ResourcePool mocks base method.
