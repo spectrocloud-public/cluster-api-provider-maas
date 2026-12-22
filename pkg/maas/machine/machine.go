@@ -736,6 +736,12 @@ func (s *Service) PrepareLXDVM(ctx context.Context) (*infrav1beta1.Machine, erro
 	// fail early with an error that names the conflict instead. See PCP-6208.
 	if s.scope.IsControlPlane() {
 		if staticIPToCheck := s.scope.GetStaticIP(); staticIPToCheck != "" {
+			// A VM of this MaasMachine deleted in MAAS can leave the address
+			// reserved; release it first when it is only our own leftover
+			// (PCP-8326).
+			if err := s.releaseStaticIPLeftByDeletedVM(ctx); err != nil {
+				return nil, err
+			}
 			if err := s.validateStaticIPAvailable(ctx, staticIPToCheck); err != nil {
 				return nil, err
 			}
