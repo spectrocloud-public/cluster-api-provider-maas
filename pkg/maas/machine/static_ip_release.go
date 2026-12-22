@@ -67,9 +67,9 @@ func (s *Service) markStaticIPReleasePending() {
 
 // releaseStaticIPLeftByDeletedVM releases the static IP recorded by the 404
 // handling when MAAS still holds it only as this user's leftover reservation.
-// It returns an error only when the release itself failed, so the reconcile
-// retries; every other outcome clears the record and lets the availability
-// check decide.
+// It returns an error only when the release itself failed. A failed MAAS read
+// keeps the record for the next reconcile; a definite answer clears it and lets
+// the availability check decide.
 func (s *Service) releaseStaticIPLeftByDeletedVM(ctx context.Context) error {
 	mm := s.scope.MaasMachine
 	if mm == nil || mm.Annotations[StaticIPReleasePendingAnnotation] == "" {
@@ -89,15 +89,20 @@ func (s *Service) releaseStaticIPLeftByDeletedVM(ctx context.Context) error {
 		return done("not a valid IP address")
 	}
 
+	// A failed MAAS read keeps the record so the next reconcile retries; only a
+	// definite answer (released, free, or not ours) clears it. The availability
+	// check that follows refuses the compose meanwhile, with its own message.
+	retry := func(what string, err error) error {
+		s.scope.Info("Cannot "+what+"; will retry the static IP release", "ip", ip, "error", err.Error())
+		return nil
+	}
 	subnetID, err := s.findSubnetIDForIP(ctx, parsed)
 	if err != nil {
-		return done(fmt.Sprintf("cannot find its subnet: %v", err))
+		return retry("find the static IP's subnet", err)
 	}
 	allocs, err := s.maasClient.Subnets().GetIPAddresses(ctx, subnetID)
 	if err != nil {
-		// Keep the record: the read may succeed on the next reconcile.
-		s.scope.Info("Cannot read subnet allocations; will retry the static IP release", "ip", ip, "subnetID", subnetID, "error", err.Error())
-		return nil
+		return retry("read the subnet's allocations", err)
 	}
 	var owner string
 	allocType := -1
@@ -116,8 +121,7 @@ func (s *Service) releaseStaticIPLeftByDeletedVM(ctx context.Context) error {
 
 	me, err := s.maasClient.Users().WhoAmI(ctx)
 	if err != nil {
-		s.scope.Info("Cannot read the MAAS user; will retry the static IP release", "ip", ip, "error", err.Error())
-		return nil
+		return retry("read the MAAS user", err)
 	}
 	if owner == "" || (!strings.EqualFold(owner, me.UserName()) && !strings.EqualFold(owner, me.Email())) {
 		return done(fmt.Sprintf("owned by %q, not by the MAAS user CAPMAAS uses", owner))
@@ -125,7 +129,7 @@ func (s *Service) releaseStaticIPLeftByDeletedVM(ctx context.Context) error {
 
 	addr, err := s.maasClient.IPAddresses().Get(ctx, ip)
 	if err != nil {
-		return done(fmt.Sprintf("cannot read its interfaces: %v", err))
+		return retry("read the static IP's interfaces", err)
 	}
 	if n := len(addr.InterfaceSet()); n > 0 {
 		return done(fmt.Sprintf("%d interface(s) attached", n))

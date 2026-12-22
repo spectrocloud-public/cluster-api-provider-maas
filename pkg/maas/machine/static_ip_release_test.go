@@ -86,12 +86,13 @@ func (f *fakeIPAddresses) ForceRelease(context.Context, string) error {
 
 const leftIP = "10.0.0.103"
 
-func leftoverService(t *testing.T, allocs []maasclient.SubnetIPAddress, users fakeUsers, ips *fakeIPAddresses, pending string) (*Service, *infrav1beta1.MaasMachine) {
+func leftoverService(t *testing.T, allocs []maasclient.SubnetIPAddress, users fakeUsers, ips *fakeIPAddresses, pending string, listErr error) (*Service, *infrav1beta1.MaasMachine) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	cs := mockclientset.NewMockClientSetInterface(ctrl)
 	sn := freeSubnet()
 	sn.allocs = map[int][]maasclient.SubnetIPAddress{7: allocs}
+	sn.listErr = listErr
 	cs.EXPECT().Subnets().Return(sn).AnyTimes()
 	cs.EXPECT().Users().Return(users).AnyTimes()
 	cs.EXPECT().IPAddresses().Return(ips).AnyTimes()
@@ -116,6 +117,7 @@ func TestReleaseStaticIPLeftByDeletedVM(t *testing.T) {
 		pending     string
 		allocs      []maasclient.SubnetIPAddress
 		users       fakeUsers
+		listErr     error
 		ips         *fakeIPAddresses
 		wantRelease bool
 		wantErr     bool
@@ -137,8 +139,10 @@ func TestReleaseStaticIPLeftByDeletedVM(t *testing.T) {
 			users:  me, ips: &fakeIPAddresses{addr: fakeIPAddress{ip: leftIP}}},
 		{name: "an attached interface is left alone", pending: leftIP, allocs: ours, users: me,
 			ips: &fakeIPAddresses{addr: fakeIPAddress{ip: leftIP, ifaces: 1}}},
-		{name: "unreadable interfaces are left alone", pending: leftIP, allocs: ours, users: me,
-			ips: &fakeIPAddresses{getErr: errors.New("no IP address found")}},
+		{name: "unreadable interfaces keep the record for a retry", pending: leftIP, allocs: ours, users: me,
+			ips: &fakeIPAddresses{getErr: errors.New("503")}, wantPending: true},
+		{name: "subnet lookup failing keeps the record for a retry", pending: leftIP, allocs: ours, users: me,
+			listErr: errors.New("503"), ips: &fakeIPAddresses{addr: fakeIPAddress{ip: leftIP}}, wantPending: true},
 		{name: "the MaasMachine moved to another address", pending: "10.0.0.99", allocs: ours, users: me,
 			ips: &fakeIPAddresses{addr: fakeIPAddress{ip: leftIP}}},
 		{name: "whoami failing keeps the record for a retry", pending: leftIP, allocs: ours,
@@ -147,7 +151,7 @@ func TestReleaseStaticIPLeftByDeletedVM(t *testing.T) {
 			ips: &fakeIPAddresses{addr: fakeIPAddress{ip: leftIP}, releaseErr: errors.New("500")}, wantErr: true, wantPending: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			svc, mm := leftoverService(t, tc.allocs, tc.users, tc.ips, tc.pending)
+			svc, mm := leftoverService(t, tc.allocs, tc.users, tc.ips, tc.pending, tc.listErr)
 			err := svc.releaseStaticIPLeftByDeletedVM(context.Background())
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
@@ -185,5 +189,29 @@ func TestClearStaleSystemIDMarksStaticIPForRelease(t *testing.T) {
 				t.Fatalf("pending=%q want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Review on #477: a transient MAAS read failure must not lose the record; the
+// next reconcile releases the address once MAAS answers.
+func TestReleaseStaticIPLeftByDeletedVMRetriesAfterReadFailure(t *testing.T) {
+	me := fakeUsers{me: fakeUser{name: "capmaas"}}
+	ours := []maasclient.SubnetIPAddress{{IP: leftIP, AllocType: maasAllocTypeUserReserved, User: "capmaas"}}
+	ips := &fakeIPAddresses{getErr: errors.New("503")}
+	svc, mm := leftoverService(t, ours, me, ips, leftIP, nil)
+
+	if err := svc.releaseStaticIPLeftByDeletedVM(context.Background()); err != nil {
+		t.Fatalf("a read failure is retried, not returned: %v", err)
+	}
+	if mm.Annotations[StaticIPReleasePendingAnnotation] != leftIP || len(ips.released) != 0 {
+		t.Fatalf("first pass must keep the record and release nothing: %v %v", mm.Annotations, ips.released)
+	}
+
+	ips.getErr, ips.addr = nil, fakeIPAddress{ip: leftIP}
+	if err := svc.releaseStaticIPLeftByDeletedVM(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ips.released) != 1 || mm.Annotations[StaticIPReleasePendingAnnotation] != "" {
+		t.Fatalf("the retry must release and clear the record: %v %v", ips.released, mm.Annotations)
 	}
 }
