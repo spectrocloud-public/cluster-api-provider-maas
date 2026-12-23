@@ -423,10 +423,9 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 		"configMapExists", cm != nil,
 		"namespace", s.namespace)
 
-	log.Info("Checking for replacement VMs in same resource pool and zone",
+	log.Info("Checking for replacement VMs in the same resource pool",
 		"host", hostSystemID,
 		"resourcePool", hostDetails.ResourcePool,
-		"zone", hostDetails.Zone,
 		"sessionOpID", session.OpID,
 		"sessionActiveSince", session.StartedAt)
 
@@ -450,7 +449,12 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 	for _, clusterTag := range requiredClusters {
 		found := false
 		for _, candidate := range allVMs {
-			if candidate.ResourcePool != hostDetails.ResourcePool || candidate.Zone != hostDetails.Zone {
+			// Pool, not zone: KCP places the replacement in the failure domain
+			// with the fewest control planes, which on a multi-zone WLC is often
+			// another zone than the evacuated host's (PCP-8332). The exact-opID
+			// ready tag and the snapshot already tie the match to this
+			// evacuation's replacement.
+			if candidate.ResourcePool != hostDetails.ResourcePool {
 				continue
 			}
 			if pending[candidate.SystemID] {
@@ -469,7 +473,7 @@ func (s *HostMaintenanceService) checkWLCReadyTags(
 		if !found {
 			log.Info("No replacement VM with the current ready-op tag; replacement gate blocks",
 				"clusterTag", clusterTag, "opID", session.OpID,
-				"resourcePool", hostDetails.ResourcePool, "zone", hostDetails.Zone)
+				"resourcePool", hostDetails.ResourcePool)
 			return false, nil
 		}
 	}
