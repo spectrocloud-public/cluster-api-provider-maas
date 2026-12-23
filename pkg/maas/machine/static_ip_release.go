@@ -19,126 +19,53 @@ package machine
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
+
+	"github.com/spectrocloud/maas-client-go/maasclient"
 )
 
-// A static-IP VM deleted directly in MAAS (PCP-8326).
+// maasAllocTypeUserReserved is MAAS's IPADDRESS_TYPE.USER_RESERVED.
+const maasAllocTypeUserReserved = 4
+
+// releaseOwnUnattachedReservation releases ip when MAAS holds it only as a
+// leftover: a user reservation owned by the MAAS user CAPMAAS authenticates as,
+// with no interface attached (PCP-8326).
 //
-// When a VM composed with a static IP is deleted in MAAS - rather than released
-// by CAPMAAS - MAAS removes the machine but keeps the address as a user
-// reservation owned by the MAAS user CAPMAAS authenticates as, with nothing
-// attached to it. The 404 handling (clearStaleSystemID) then clears the stored
-// IDs, and the next compose is refused by validateStaticIPAvailable because the
-// address is still allocated. The replacement Machine gets the same address
-// from the static IP pool, so the control plane stays a replica short until an
-// operator releases the address by hand.
+// That is what MAAS leaves when a VM composed with the address is deleted in
+// MAAS rather than released by CAPMAAS. Without this, the availability check
+// refused the address on every compose, and the replacement Machine got the
+// same address from the static IP pool, so the control plane stayed a replica
+// short until an operator released it by hand.
 //
-// The 404 handling records the address in StaticIPReleasePendingAnnotation; the
-// compose path then releases it before the availability check, but only when
-// MAAS shows it as this user's reservation with nothing attached. Anything else
-// - another owner, another allocation type, an attached interface, or a MAAS
-// read that fails - leaves the address alone and the availability check reports
-// it as before. The general check is not loosened: an unattached reservation is
-// also exactly what an operator's deliberate reservation looks like, and only
-// here does CAPMAAS know its own VM held the address and is gone.
-const (
-	// StaticIPReleasePendingAnnotation holds the static IP of a VM that was
-	// deleted in MAAS before its node joined; it is released before the next
-	// compose.
-	StaticIPReleasePendingAnnotation = "maas.lxd.io/static-ip-release-pending"
-
-	// maasAllocTypeUserReserved is MAAS's IPADDRESS_TYPE.USER_RESERVED.
-	maasAllocTypeUserReserved = 4
-)
-
-// markStaticIPReleasePending records this MaasMachine's static IP for release
-// after its VM was found deleted in MAAS. The scope patch persists it.
-func (s *Service) markStaticIPReleasePending() {
-	mm := s.scope.MaasMachine
-	if mm == nil || mm.Spec.StaticIP == nil || mm.Spec.StaticIP.IP == "" {
-		return
+// The address is the one assigned to this MaasMachine, so a reservation of it
+// by CAPMAAS's own user with nothing attached has no other holder. Another
+// owner, another allocation type or an attached interface is a real conflict
+// and is left alone (false, nil). A failed MAAS read or release returns an
+// error, so the compose is refused and retried. Force-release is never used.
+func (s *Service) releaseOwnUnattachedReservation(ctx context.Context, ip string, alloc maasclient.SubnetIPAddress) (bool, error) {
+	if alloc.AllocType != maasAllocTypeUserReserved || alloc.User == "" {
+		return false, nil
 	}
-	if mm.Annotations == nil {
-		mm.Annotations = map[string]string{}
-	}
-	mm.Annotations[StaticIPReleasePendingAnnotation] = mm.Spec.StaticIP.IP
-}
-
-// releaseStaticIPLeftByDeletedVM releases the static IP recorded by the 404
-// handling when MAAS still holds it only as this user's leftover reservation.
-// It returns an error only when the release itself failed. A failed MAAS read
-// keeps the record for the next reconcile; a definite answer clears it and lets
-// the availability check decide.
-func (s *Service) releaseStaticIPLeftByDeletedVM(ctx context.Context) error {
-	mm := s.scope.MaasMachine
-	if mm == nil || mm.Annotations[StaticIPReleasePendingAnnotation] == "" {
-		return nil
-	}
-	ip := mm.Annotations[StaticIPReleasePendingAnnotation]
-	done := func(reason string) error {
-		s.scope.Info("Static IP of the VM deleted in MAAS: not releasing it", "ip", ip, "reason", reason)
-		delete(mm.Annotations, StaticIPReleasePendingAnnotation)
-		return nil
-	}
-	if mm.Spec.StaticIP == nil || mm.Spec.StaticIP.IP != ip {
-		return done("the MaasMachine no longer uses this address")
-	}
-	parsed := net.ParseIP(ip)
-	if parsed == nil {
-		return done("not a valid IP address")
-	}
-
-	// A failed MAAS read keeps the record so the next reconcile retries; only a
-	// definite answer (released, free, or not ours) clears it. The availability
-	// check that follows refuses the compose meanwhile, with its own message.
-	retry := func(what string, err error) error {
-		s.scope.Info("Cannot "+what+"; will retry the static IP release", "ip", ip, "error", err.Error())
-		return nil
-	}
-	subnetID, err := s.findSubnetIDForIP(ctx, parsed)
-	if err != nil {
-		return retry("find the static IP's subnet", err)
-	}
-	allocs, err := s.maasClient.Subnets().GetIPAddresses(ctx, subnetID)
-	if err != nil {
-		return retry("read the subnet's allocations", err)
-	}
-	var owner string
-	allocType := -1
-	for _, a := range allocs {
-		if p := net.ParseIP(a.IP); p != nil && p.Equal(parsed) {
-			owner, allocType = a.User, a.AllocType
-			break
-		}
-	}
-	if allocType == -1 {
-		return done("already free")
-	}
-	if allocType != maasAllocTypeUserReserved {
-		return done(fmt.Sprintf("allocation type %d is not a user reservation", allocType))
-	}
-
 	me, err := s.maasClient.Users().WhoAmI(ctx)
 	if err != nil {
-		return retry("read the MAAS user", err)
+		return false, fmt.Errorf("could not read the MAAS user while checking static IP %s: %w", ip, err)
 	}
-	if owner == "" || (!strings.EqualFold(owner, me.UserName()) && !strings.EqualFold(owner, me.Email())) {
-		return done(fmt.Sprintf("owned by %q, not by the MAAS user CAPMAAS uses", owner))
+	// The owner keeps an operator's reservation (a VIP, a device outside MAAS)
+	// from being released when CAPMAAS runs with an admin key.
+	if !strings.EqualFold(alloc.User, me.UserName()) {
+		return false, nil
 	}
-
 	addr, err := s.maasClient.IPAddresses().Get(ctx, ip)
 	if err != nil {
-		return retry("read the static IP's interfaces", err)
+		return false, fmt.Errorf("could not read the interfaces of static IP %s: %w", ip, err)
 	}
 	if n := len(addr.InterfaceSet()); n > 0 {
-		return done(fmt.Sprintf("%d interface(s) attached", n))
+		s.scope.Info("Static IP is reserved by the CAPMAAS user but attached; not releasing it", "ip", ip, "interfaces", n)
+		return false, nil
 	}
-
 	if err := s.maasClient.IPAddresses().Release(ctx, ip); err != nil {
-		return fmt.Errorf("release static IP %s left reserved by the VM deleted in MAAS: %w", ip, err)
+		return false, fmt.Errorf("could not release static IP %s left reserved in MAAS: %w", ip, err)
 	}
-	s.scope.Info("Released the static IP left reserved by the VM deleted in MAAS", "ip", ip, "subnetID", subnetID)
-	delete(mm.Annotations, StaticIPReleasePendingAnnotation)
-	return nil
+	s.scope.Info("Released static IP left reserved in MAAS by a deleted VM", "ip", ip)
+	return true, nil
 }
