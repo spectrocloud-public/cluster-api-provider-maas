@@ -352,6 +352,46 @@ func TestReplacementGateRequiresExactOpID(t *testing.T) {
 	}
 }
 
+// PCP-8332: KCP placed the replacement CP in another failure domain (zone)
+// than the evacuated host. A replacement in the same pool with the current
+// ready-op tag passes whatever its zone; one in another pool does not.
+func TestReplacementGateAcceptsReplacementInAnotherZone(t *testing.T) {
+	ctx := context.Background()
+	clusterTag := "maas-lxd-wlc-abc"
+	tests := []struct {
+		name string
+		pool string
+		zone string
+		want bool
+	}{
+		{name: "same pool, same zone", pool: "pool", zone: "az1", want: true},
+		{name: "same pool, another zone", pool: "pool", zone: "az2", want: true},
+		{name: "another pool", pool: "other-pool", zone: "az1", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+			st := activeGateSession(t, c, []string{clusterTag}, []string{"old-vm"})
+			inventory := &gateInventory{
+				host: maint.Machine{SystemID: "host-1", ResourcePool: "pool", Zone: "az1"},
+				all: []maint.Machine{{
+					SystemID: "replacement", HostSystemID: "host-2", ResourcePool: tt.pool, Zone: tt.zone,
+					Tags: []string{maint.TagVMControlPlane, clusterTag, maint.BuildVMReadyOpTag(st.OpID)},
+				}},
+			}
+			svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+			mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
+			ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
+			if err != nil {
+				t.Fatalf("CheckEvacuationGates: %v", err)
+			}
+			if ready != tt.want {
+				t.Fatalf("ready=%v want %v", ready, tt.want)
+			}
+		})
+	}
+}
+
 func TestReplacementGateSnapshotPersists(t *testing.T) {
 	ctx := context.Background()
 	clusterTag := "maas-lxd-wlc-abc"
