@@ -126,6 +126,9 @@ func newStaticIPService(t *testing.T, subnets maasclient.Subnets, ranges ...maas
 		ipr = ranges[0]
 	}
 	clientSet.EXPECT().IPRanges().Return(ipr).AnyTimes()
+	// A reservation by another user is a conflict; these tests run as "capmaas".
+	clientSet.EXPECT().Users().Return(fakeUsers{me: fakeUser{name: "capmaas"}}).AnyTimes()
+	clientSet.EXPECT().IPAddresses().Return(&fakeIPAddresses{getErr: errors.New("not expected")}).AnyTimes()
 	return &Service{
 		scope:      &scope.MachineScope{Logger: klogr.New()},
 		maasClient: clientSet,
