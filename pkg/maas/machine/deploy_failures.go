@@ -227,8 +227,5 @@ func (s *Service) clearStaleSystemID(systemID string, err error) error {
 	s.scope.Info("Stored machine no longer exists in MAAS; clearing it to allocate another", "system-id", systemID)
 	s.scope.MaasMachine.Spec.ProviderID = nil
 	s.scope.MaasMachine.Spec.SystemID = nil
-	// MAAS keeps a deleted VM's static IP reserved; release it before the next
-	// compose (PCP-8326).
-	s.markStaticIPReleasePending()
 	return fmt.Errorf("%w: %s; cleared the stored ID, allocating another machine", ErrStaleSystemID, systemID)
 }
