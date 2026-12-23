@@ -19,7 +19,10 @@ package machine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -151,6 +154,107 @@ func TestValidateStaticIPAvailableReleasesOwnLeftover(t *testing.T) {
 			}
 			if released := len(tc.ips.released) == 1 && tc.ips.released[0] == leftIP; released != tc.wantRelease {
 				t.Fatalf("released=%v want %v (%v)", released, tc.wantRelease, tc.ips.released)
+			}
+		})
+	}
+}
+
+// fakeMAAS serves the MAAS API endpoints the static IP release walks through,
+// with the request shapes and JSON fields MAAS uses, so the real maas-client-go
+// client (whoami included) is exercised end to end.
+type fakeMAAS struct {
+	whoamiUser string
+	owner      string
+	attached   bool
+	released   []string
+	whoamiHits int
+	requests   []string
+}
+
+func (f *fakeMAAS) handler(t *testing.T) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "OAuth ") {
+			t.Errorf("%s %s sent without OAuth", r.Method, r.URL)
+		}
+		q := r.URL.Query()
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path+"?op="+q.Get("op"))
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/MAAS/api/2.0/users/" && q.Get("op") == "whoami":
+			f.whoamiHits++
+			fmt.Fprintf(w, `{"is_superuser": true, "username": %q, "email": "someone@example.com", "is_local": true, "resource_uri": "/MAAS/api/2.0/users/x/"}`, f.whoamiUser)
+		case r.Method == http.MethodGet && r.URL.Path == "/MAAS/api/2.0/subnets/":
+			fmt.Fprint(w, `[{"id": 7, "name": "mgmt", "space": "undefined", "cidr": "10.0.0.0/24", "vlan": {"id": 1, "vid": 0, "name": "untagged", "fabric": "fabric-0"}}]`)
+		case r.Method == http.MethodGet && r.URL.Path == "/MAAS/api/2.0/subnets/7/" && q.Get("op") == "ip_addresses":
+			if q.Get("with_username") != "1" {
+				t.Errorf("ip_addresses must ask for usernames, got %q", r.URL.RawQuery)
+			}
+			if len(f.released) > 0 {
+				fmt.Fprint(w, `[]`)
+				return
+			}
+			fmt.Fprintf(w, `[{"ip": %q, "alloc_type": 4, "created": "2026-12-22T16:39:14", "updated": "2026-12-22T16:39:14", "user": %q}]`, leftIP, f.owner)
+		case r.Method == http.MethodGet && r.URL.Path == "/MAAS/api/2.0/ipaddresses/" && q.Get("ip") == leftIP:
+			ifaces := "[]"
+			if f.attached {
+				ifaces = `[{"id": 11, "name": "eth1", "type": "physical", "links": []}]`
+			}
+			fmt.Fprintf(w, `[{"ip": %q, "alloc_type": 4, "alloc_type_name": "User reserved", "interface_set": %s}]`, leftIP, ifaces)
+		case r.Method == http.MethodPost && r.URL.Path == "/MAAS/api/2.0/ipaddresses/":
+			_ = r.ParseForm()
+			if r.Form.Get("op") != "release" || r.Form.Get("ip") != leftIP || r.Form.Get("force") != "" {
+				t.Errorf("unexpected release request: %v", r.Form)
+			}
+			f.released = append(f.released, r.Form.Get("ip"))
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/MAAS/api/2.0/subnets/7/" && q.Get("op") == "unreserved_ip_ranges":
+			fmt.Fprint(w, `[{"start": "10.0.0.2", "end": "10.0.0.254", "num_addresses": 253}]`)
+		default:
+			t.Errorf("unexpected MAAS request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+}
+
+// PCP-8326 review: whoami had never been called by CAPMAAS and maas-client-go
+// only covers it with a live-MAAS integration test. Run the real client against
+// a fake MAAS so the whoami request and its username decoding, and the owner
+// compare against the ip_addresses "user" field, are covered by a unit test.
+func TestValidateStaticIPAvailableWithRealMAASClient(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		whoami      string
+		owner       string
+		attached    bool
+		wantRelease bool
+	}{
+		{name: "whoami username equals the reservation owner: released", whoami: "capmaas@example.com", owner: "capmaas@example.com", wantRelease: true},
+		{name: "another owner: conflict", whoami: "capmaas", owner: "operator"},
+		{name: "attached interface: conflict", whoami: "capmaas", owner: "capmaas", attached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maas := &fakeMAAS{whoamiUser: tc.whoami, owner: tc.owner, attached: tc.attached}
+			srv := httptest.NewServer(maas.handler(t))
+			defer srv.Close()
+			svc := &Service{
+				scope:      &scope.MachineScope{Logger: klogr.New()},
+				maasClient: maasclient.NewAuthenticatedClientSet(srv.URL+"/MAAS", "consumer:token:secret"),
+			}
+
+			err := svc.validateStaticIPAvailable(context.Background(), leftIP)
+
+			if maas.whoamiHits != 1 {
+				t.Fatalf("whoami must be asked exactly once, got %d (requests %v)", maas.whoamiHits, maas.requests)
+			}
+			if tc.wantRelease {
+				if err != nil || len(maas.released) != 1 {
+					t.Fatalf("want released and allowed: err=%v released=%v requests=%v", err, maas.released, maas.requests)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "already allocated") || len(maas.released) != 0 {
+				t.Fatalf("want a conflict and no release: err=%v released=%v", err, maas.released)
 			}
 		})
 	}
