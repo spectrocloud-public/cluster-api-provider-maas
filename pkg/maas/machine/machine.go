@@ -1322,6 +1322,10 @@ func (s *Service) setMachineStaticIP(systemID string, config *infrav1beta1.Stati
 // A nil return means the address is free. A non-nil return is a requeue: the reconciler
 // retries, so a conflict clears by itself once the address is released in MAAS.
 //
+// One allocation is cleared here instead of reported: this user's own reservation of
+// the address with nothing attached, which is what MAAS leaves behind when a VM
+// composed with it is deleted in MAAS (PCP-8326).
+//
 // The check is deliberately fail-closed. If MAAS cannot be reached, or answers with
 // something we cannot interpret, then we do not know whether the address is free - and
 // composing on a guess is the very outcome this check exists to prevent.
@@ -1357,6 +1361,16 @@ func (s *Service) validateStaticIPAvailable(ctx context.Context, ip string) erro
 		}
 		if !allocIP.Equal(parsedIP) {
 			continue
+		}
+		// A VM composed with this address and then deleted in MAAS leaves it
+		// user-reserved by the CAPMAAS user with nothing attached; release that
+		// leftover and carry on (PCP-8326). Anything else is still a conflict.
+		released, err := s.releaseOwnUnattachedReservation(ctx, ip, alloc)
+		if err != nil {
+			return err
+		}
+		if released {
+			break
 		}
 		holder := alloc.User
 		if holder == "" {
