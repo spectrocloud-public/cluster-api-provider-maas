@@ -37,8 +37,14 @@ type fakeReleaseService struct {
 	stateErr   error
 	tagErr     error
 	dynamicErr error
+	ipReleased bool
+	ipReason   string
+	ipErr      error
 
 	releaseCalls int
+	ipCalls      int
+	lastIP       string
+	lastIPParent string
 	tagCalls     int
 	dynamicCalls int
 	lastOpts     maasmachine.ReleaseOptions
@@ -68,6 +74,12 @@ func (f *fakeReleaseService) TagMachine(_ context.Context, _, tag string, _ time
 func (f *fakeReleaseService) DeleteDynamicLXDVM(context.Context, string, time.Duration) error {
 	f.dynamicCalls++
 	return f.dynamicErr
+}
+func (f *fakeReleaseService) ReleaseOrphanStaticIP(_ context.Context, _, parent, ip string, _ time.Duration) (bool, string, error) {
+	f.ipCalls++
+	f.lastIP = ip
+	f.lastIPParent = parent
+	return f.ipReleased, f.ipReason, f.ipErr
 }
 
 func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan bool) (*MaasMachineReconciler, *infrav1beta1.MaasMachine) {
