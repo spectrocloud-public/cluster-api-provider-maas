@@ -96,6 +96,7 @@ type releaseService interface {
 	TagMachine(ctx context.Context, systemID, tag string, timeout time.Duration) error
 	DeleteDynamicLXDVM(ctx context.Context, systemID string, timeout time.Duration) error
 	ReleaseOrphanStaticIP(ctx context.Context, vmSystemID, parentSystemID, ip string, timeout time.Duration) (bool, string, error)
+	QueryHostPower(ctx context.Context, systemID string, timeout time.Duration) (string, error)
 }
 
 func (r *MaasMachineReconciler) releaseConfig() maint.ReleaseConfig {
@@ -325,8 +326,9 @@ func (r *MaasMachineReconciler) orphanEligible(
 }
 
 // orphanOnOutOfServiceParent releases the finalizer and leaves the MAAS record when
-// release has kept failing for the grace period and the parent has a second
-// signal: noschedule or a power state other than on.
+// release has kept failing for the grace period and the parent is out of service:
+// it carries the out-of-service verdict tag, or its power controller reports it
+// off right now (see parentOutOfService).
 func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 	ctx context.Context,
 	machineScope *scope.MachineScope,
@@ -348,7 +350,10 @@ func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 	if parent.SystemID == "" {
 		return false
 	}
-	if !hasTag(parent.Tags, maint.TagHostNoSchedule) && parent.PowerState == "on" {
+	signal, ok := r.parentOutOfService(ctx, machineSvc, parent, cfg)
+	if !ok {
+		r.Log.V(1).Info("parent is not out of service; keeping finalizer and retrying release",
+			"maasMachine", mm.Name, "parent", parent.SystemID, "reason", signal)
 		return false
 	}
 
@@ -366,8 +371,8 @@ func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
 	}
 	ipState := r.releaseOrphanStaticIP(ctx, machineSvc, mm, systemID, parent.SystemID, cfg)
-	message := fmt.Sprintf("orphaned VM %s (%s) on out-of-service parent %s after %s of failed release; finalizer released and MAAS record left (%s%s, class=%s, attempts=%d): %v",
-		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
+	message := fmt.Sprintf("orphaned VM %s (%s) on parent %s (%s) after %s of failed release; finalizer released and MAAS record left (%s%s, class=%s, attempts=%d): %v",
+		systemID, hostname, parent.SystemID, signal, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
 		tagState, ipState, state.Class, state.Count, cause)
 	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnOutOfServiceParentReason,
 		clusterv1.ConditionSeverityWarning, message)
@@ -381,6 +386,38 @@ func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 		r.Log.Error(err, "failed to remove finalizer after orphaning VM", "maasMachine", mm.Name)
 	}
 	return true
+}
+
+// parentOutOfService reports whether a VM's parent host is out of service, and
+// which signal says so. The evacuation gate uses the same test
+// (HostMaintenanceService.hostOutOfService), so a VM orphaned here never blocks
+// its host's evacuation (PCP-8352):
+//   - the out-of-service verdict tag, which the HMC publishes only when it has
+//     decided the host is out of service (never in dryRun), or
+//   - the host's power controller reporting it off on a live query.
+//
+// The noschedule tag is not a signal: the HMC adds it to any host whose node is
+// unhealthy, for example only because kubelet stopped, while the host and its
+// VMs may still be running. The power_state MAAS caches on the record is not
+// one either. A host that is on, or whose power cannot be read, is not out of
+// service: its VM may still be running, and the release is retried.
+func (r *MaasMachineReconciler) parentOutOfService(
+	ctx context.Context,
+	machineSvc releaseService,
+	parent maasmachine.ParentHostInfo,
+	cfg maint.ReleaseConfig,
+) (string, bool) {
+	if hasTag(parent.Tags, maint.TagHostOutOfService) {
+		return fmt.Sprintf("declared out of service: %s", maint.TagHostOutOfService), true
+	}
+	power, err := machineSvc.QueryHostPower(ctx, parent.SystemID, cfg.APITimeout)
+	if err != nil {
+		return fmt.Sprintf("no out-of-service verdict and power could not be read: %v", err), false
+	}
+	if power != "off" {
+		return fmt.Sprintf("no out-of-service verdict and power is %q", power), false
+	}
+	return "confirmed powered off", true
 }
 
 // releaseOrphanStaticIP frees the orphan's static IP so the replacement Machine,
