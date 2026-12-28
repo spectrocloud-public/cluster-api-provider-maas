@@ -118,8 +118,12 @@ each VM is gone or orphaned:
    its records: the VM and its host are never contacted. The event says whether
    the IP was released or kept, and why. When it is kept (the host is on, its
    BMC cannot be read, or the release was refused), the replacement's compose
-   fails with "static IP ... is already allocated" and names the orphan case;
-   free the address with `ipaddresses release ip=<ip> force=true` as a MAAS admin.
+   fails with "static IP ... is already allocated" and names the orphan case.
+   The orphan may still be running, so first confirm the host is powered off and
+   keep it off (for example, marked Broken). Then free the address with
+   `ipaddresses release ip=<ip> force=true` as a MAAS admin. If the event says
+   the release is unconfirmed, the address may already be free and in use by
+   the replacement: keep the host off and delete the orphan before powering it on.
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
    are removed and the MachineSet replaces it.
 

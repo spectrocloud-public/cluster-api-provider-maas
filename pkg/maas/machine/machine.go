@@ -1400,8 +1400,9 @@ func staticIPConflictAction(ip string, allocType int) string {
 		return "release the address in MAAS or choose a different static IP"
 	}
 	return fmt.Sprintf("it is assigned to a machine's interface in MAAS. If that machine is a VM tagged %s "+
-		"(left on an out-of-service host), a MAAS admin can free the address with "+
-		"'ipaddresses release ip=%s force=true'; delete that VM before its host is powered back on, "+
+		"(left on an out-of-service host), the VM may still be running: first confirm its host is powered off "+
+		"and keep it off (for example, marked Broken), then a MAAS admin can free the address with "+
+		"'ipaddresses release ip=%s force=true'. Delete that VM before its host is powered back on, "+
 		"or the VM returns with this address. Otherwise choose a different static IP",
 		maintenance.TagVMOrphaned, ip)
 }

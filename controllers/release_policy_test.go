@@ -852,9 +852,9 @@ func TestOrphanReleasesStaticIP(t *testing.T) {
 		{name: "kept with the reason the service gives", staticIP: ip,
 			svc:       fakeReleaseService{ipReason: `parent host-1 power is "on", not off; the VM may still be running`},
 			wantCalls: 1, wantEvent: `static IP 10.11.150.232 kept: parent host-1 power is "on", not off`},
-		{name: "a failed release is reported and does not block the orphan", staticIP: ip,
+		{name: "a failed release is reported as unconfirmed and does not block the orphan", staticIP: ip,
 			svc:       fakeReleaseService{ipErr: errors.New("status: 403")},
-			wantCalls: 1, wantEvent: "static IP 10.11.150.232 kept: status: 403"},
+			wantCalls: 1, wantEvent: "static IP 10.11.150.232 release unconfirmed: status: 403; keep host-1 off and delete the VM before powering it back on"},
 		{name: "no static IP, no call", wantCalls: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
