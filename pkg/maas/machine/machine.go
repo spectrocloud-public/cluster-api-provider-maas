@@ -183,6 +183,21 @@ func (s *Service) ParentHostInfo(ctx context.Context, systemID string, timeout t
 	return ParentHostInfo{SystemID: parent, Hostname: host.Hostname(), Tags: host.Tags(), PowerState: host.PowerState()}, nil
 }
 
+// QueryHostPower asks MAAS to query a host's power controller now and returns
+// the state it reports ("on", "off", ...). Unlike the power_state field of the
+// machine record, which MAAS caches, this is a live BMC query (PCP-8352).
+func (s *Service) QueryHostPower(ctx context.Context, systemID string, timeout time.Duration) (string, error) {
+	if systemID == "" {
+		return "", fmt.Errorf("host system ID unknown")
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return s.maasClient.Machines().Machine(systemID).QueryPowerState(cctx)
+}
+
 // TagMachine applies a tag to a machine record, creating the tag definition if
 // it is missing. Used for the orphan marker.
 func (s *Service) TagMachine(ctx context.Context, systemID, tag string, timeout time.Duration) error {
