@@ -95,6 +95,7 @@ type releaseService interface {
 	ReleaseMachine(ctx context.Context, systemID string, opts maasmachine.ReleaseOptions) error
 	TagMachine(ctx context.Context, systemID, tag string, timeout time.Duration) error
 	DeleteDynamicLXDVM(ctx context.Context, systemID string, timeout time.Duration) error
+	ReleaseOrphanStaticIP(ctx context.Context, vmSystemID, parentSystemID, ip string, timeout time.Duration) (bool, string, error)
 }
 
 func (r *MaasMachineReconciler) releaseConfig() maint.ReleaseConfig {
@@ -364,9 +365,10 @@ func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 		tagState = fmt.Sprintf("orphan tag failed: %v", err)
 		r.Log.Error(err, "failed to tag orphaned VM record", "maasMachine", mm.Name)
 	}
-	message := fmt.Sprintf("orphaned VM %s (%s) on out-of-service parent %s after %s of failed release; finalizer released and MAAS record left (%s, class=%s, attempts=%d): %v",
+	ipState := r.releaseOrphanStaticIP(ctx, machineSvc, mm, systemID, parent.SystemID, cfg)
+	message := fmt.Sprintf("orphaned VM %s (%s) on out-of-service parent %s after %s of failed release; finalizer released and MAAS record left (%s%s, class=%s, attempts=%d): %v",
 		systemID, hostname, parent.SystemID, time.Since(mm.DeletionTimestamp.Time).Round(time.Second),
-		tagState, state.Class, state.Count, cause)
+		tagState, ipState, state.Class, state.Count, cause)
 	r.setReleaseReady(ctx, mm, corev1.ConditionFalse, infrav1beta1.OrphanedOnOutOfServiceParentReason,
 		clusterv1.ConditionSeverityWarning, message)
 	if r.Recorder != nil {
@@ -379,6 +381,37 @@ func (r *MaasMachineReconciler) orphanOnOutOfServiceParent(
 		r.Log.Error(err, "failed to remove finalizer after orphaning VM", "maasMachine", mm.Name)
 	}
 	return true
+}
+
+// releaseOrphanStaticIP frees the orphan's static IP so the replacement Machine,
+// which the static IP pool gives the same address, can compose (PCP-8345). The
+// service releases it only while the parent's power controller reports the host
+// off. The result is a clause for the orphan event; it never blocks the orphan.
+func (r *MaasMachineReconciler) releaseOrphanStaticIP(
+	ctx context.Context,
+	machineSvc releaseService,
+	mm *infrav1beta1.MaasMachine,
+	systemID, parentSystemID string,
+	cfg maint.ReleaseConfig,
+) string {
+	if mm.Spec.StaticIP == nil || mm.Spec.StaticIP.IP == "" {
+		return ""
+	}
+	ip := mm.Spec.StaticIP.IP
+	released, reason, err := machineSvc.ReleaseOrphanStaticIP(ctx, systemID, parentSystemID, ip, cfg.APITimeout)
+	switch {
+	case err != nil:
+		// An error does not prove the address was kept: a release can commit and
+		// then fail its confirmation read, and the replacement may already use it.
+		r.Log.Error(err, "release of static IP of orphaned VM is unconfirmed", "maasMachine", mm.Name, "ip", ip)
+		return fmt.Sprintf("; static IP %s release unconfirmed: %v; keep %s off and delete the VM before powering it back on", ip, err, parentSystemID)
+	case released:
+		r.Log.Info("Released static IP of orphaned VM", "maasMachine", mm.Name, "ip", ip, "vm", systemID)
+		return fmt.Sprintf("; static IP %s released in MAAS, delete the VM before powering %s back on", ip, parentSystemID)
+	default:
+		r.Log.Info("Kept static IP of orphaned VM", "maasMachine", mm.Name, "ip", ip, "reason", reason)
+		return fmt.Sprintf("; static IP %s kept: %s", ip, reason)
+	}
 }
 
 // pollRelease reads MAAS state; it never submits another release.
