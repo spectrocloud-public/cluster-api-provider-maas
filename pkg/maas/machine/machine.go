@@ -1377,13 +1377,34 @@ func (s *Service) validateStaticIPAvailable(ctx context.Context, ip string) erro
 			holder = "an unknown owner"
 		}
 		return fmt.Errorf("static IP %s is already allocated in MAAS (subnet ID: %d, owner: %s, alloc type: %d); "+
-			"refusing to compose a VM with it - release the address in MAAS or choose a different static IP",
-			ip, subnetID, holder, alloc.AllocType)
+			"refusing to compose a VM with it - %s",
+			ip, subnetID, holder, alloc.AllocType, staticIPConflictAction(ip, alloc.AllocType))
 	}
 
 	// The address is not allocated, but that alone does not make it usable: MAAS also
 	// refuses addresses it holds back for its own purposes.
 	return s.validateStaticIPIsAllocatableSpace(ctx, ip, parsedIP, subnetID)
+}
+
+// maasAllocTypeSticky is MAAS's IPADDRESS_TYPE.STICKY: an address assigned to a
+// machine's interface.
+const maasAllocTypeSticky = 1
+
+// staticIPConflictAction tells the operator how to free an address MAAS still
+// holds. An address assigned to a machine's interface cannot be released the
+// plain way. The usual holder is a VM record CAPMAAS left on an out-of-service
+// host (tagged maas-lxd-orphaned) whose IP it could not release because the
+// host's power was not confirmed off (PCP-8345).
+func staticIPConflictAction(ip string, allocType int) string {
+	if allocType != maasAllocTypeSticky {
+		return "release the address in MAAS or choose a different static IP"
+	}
+	return fmt.Sprintf("it is assigned to a machine's interface in MAAS. If that machine is a VM tagged %s "+
+		"(left on an out-of-service host), the VM may still be running: first confirm its host is powered off "+
+		"and keep it off (for example, marked Broken), then a MAAS admin can free the address with "+
+		"'ipaddresses release ip=%s force=true'. Delete that VM before its host is powered back on, "+
+		"or the VM returns with this address. Otherwise choose a different static IP",
+		maintenance.TagVMOrphaned, ip)
 }
 
 // validateStaticIPIsAllocatableSpace reports whether ip sits in space MAAS will accept a

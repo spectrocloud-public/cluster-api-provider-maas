@@ -37,8 +37,14 @@ type fakeReleaseService struct {
 	stateErr   error
 	tagErr     error
 	dynamicErr error
+	ipReleased bool
+	ipReason   string
+	ipErr      error
 
 	releaseCalls int
+	ipCalls      int
+	lastIP       string
+	lastIPParent string
 	tagCalls     int
 	dynamicCalls int
 	lastOpts     maasmachine.ReleaseOptions
@@ -68,6 +74,12 @@ func (f *fakeReleaseService) TagMachine(_ context.Context, _, tag string, _ time
 func (f *fakeReleaseService) DeleteDynamicLXDVM(context.Context, string, time.Duration) error {
 	f.dynamicCalls++
 	return f.dynamicErr
+}
+func (f *fakeReleaseService) ReleaseOrphanStaticIP(_ context.Context, _, parent, ip string, _ time.Duration) (bool, string, error) {
+	f.ipCalls++
+	f.lastIP = ip
+	f.lastIPParent = parent
+	return f.ipReleased, f.ipReason, f.ipErr
 }
 
 func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan bool) (*MaasMachineReconciler, *infrav1beta1.MaasMachine) {
@@ -820,5 +832,84 @@ func TestReleaseAcceptedSubmitKeepsFailureWindow(t *testing.T) {
 	}
 	if !state.SubmitOK || !state.Submitted {
 		t.Fatalf("submit markers not set: %+v", state)
+	}
+}
+
+// PCP-8345: the orphan keeps its static IP in MAAS, and the replacement Machine
+// gets the same address from the pool, so the orphan step frees it. Whatever the
+// IP step reports, the VM is still orphaned and the event says what happened.
+func TestOrphanReleasesStaticIP(t *testing.T) {
+	const ip = "10.11.150.232"
+	for _, tc := range []struct {
+		name      string
+		staticIP  string
+		svc       fakeReleaseService
+		wantCalls int
+		wantEvent string
+	}{
+		{name: "released when the parent is off", staticIP: ip, svc: fakeReleaseService{ipReleased: true},
+			wantCalls: 1, wantEvent: "static IP 10.11.150.232 released in MAAS, delete the VM before powering host-1 back on"},
+		{name: "kept with the reason the service gives", staticIP: ip,
+			svc:       fakeReleaseService{ipReason: `parent host-1 power is "on", not off; the VM may still be running`},
+			wantCalls: 1, wantEvent: `static IP 10.11.150.232 kept: parent host-1 power is "on", not off`},
+		{name: "a failed release is reported as unconfirmed and does not block the orphan", staticIP: ip,
+			svc:       fakeReleaseService{ipErr: errors.New("status: 403")},
+			wantCalls: 1, wantEvent: "static IP 10.11.150.232 release unconfirmed: status: 403; keep host-1 off and delete the VM before powering it back on"},
+		{name: "no static IP, no call", wantCalls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := deletingVM("cp", 31*time.Minute)
+			if tc.staticIP != "" {
+				mm.Spec.StaticIP = &infrav1beta1.StaticIPConfig{IP: tc.staticIP}
+			}
+			markEligibleSince(mm, 31*time.Minute)
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			rec := record.NewFakeRecorder(20)
+			r.Recorder = rec
+			svc := tc.svc
+			svc.parent = maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "off"}
+			svc.releaseErr = errors.New("status: 500 UNHANDLED")
+			if _, orphaned, err := runRelease(t, r, mm, &svc); err != nil || orphaned {
+				t.Fatalf("submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
+			}
+			svc.state = infrav1beta1.MachineStateDeployed
+			svc.releaseErr = nil
+			got := allowReleaseNow(t, r, "cp")
+			_, orphaned, err := runRelease(t, r, got, &svc)
+			if err != nil || !orphaned {
+				t.Fatalf("the VM must be orphaned whatever the IP step reports: orphaned=%v err=%v", orphaned, err)
+			}
+			if controllerutil.ContainsFinalizer(got, infrav1beta1.MachineFinalizer) {
+				t.Fatal("finalizer was not removed")
+			}
+			if svc.ipCalls != tc.wantCalls {
+				t.Fatalf("IP release calls=%d want %d", svc.ipCalls, tc.wantCalls)
+			}
+			if tc.wantCalls > 0 && (svc.lastIP != ip || svc.lastIPParent != "host-1") {
+				t.Fatalf("released %q on parent %q", svc.lastIP, svc.lastIPParent)
+			}
+			event := orphanEvent(t, rec)
+			if tc.wantEvent != "" && !strings.Contains(event, tc.wantEvent) {
+				t.Fatalf("event %q does not contain %q", event, tc.wantEvent)
+			}
+			if tc.wantCalls == 0 && strings.Contains(event, "static IP") {
+				t.Fatalf("event mentions a static IP the machine does not have: %q", event)
+			}
+		})
+	}
+}
+
+func orphanEvent(t *testing.T, rec *record.FakeRecorder) string {
+	t.Helper()
+	for {
+		select {
+		case e := <-rec.Events:
+			if strings.Contains(e, VMRecordOrphanedEvent) {
+				return e
+			}
+		default:
+			t.Fatal("no VMRecordOrphaned event")
+			return ""
+		}
 	}
 }
