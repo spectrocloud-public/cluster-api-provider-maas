@@ -46,6 +46,7 @@ type fakeReleaseService struct {
 	releaseCalls int
 	ipCalls      int
 	powerCalls   int
+	powerTimeout time.Duration
 	lastIP       string
 	lastIPParent string
 	tagCalls     int
@@ -85,8 +86,9 @@ func (f *fakeReleaseService) ReleaseOrphanStaticIP(_ context.Context, _, parent,
 	return f.ipReleased, f.ipReason, f.ipErr
 }
 
-func (f *fakeReleaseService) QueryHostPower(context.Context, string, time.Duration) (string, error) {
+func (f *fakeReleaseService) QueryHostPower(_ context.Context, _ string, timeout time.Duration) (string, error) {
 	f.powerCalls++
+	f.powerTimeout = timeout
 	return f.power, f.powerErr
 }
 
@@ -412,6 +414,9 @@ func TestOrphanEventNamesTheSignal(t *testing.T) {
 			}
 			if svc.powerCalls != tc.wantPowerCalls {
 				t.Fatalf("power queries=%d want %d", svc.powerCalls, tc.wantPowerCalls)
+			}
+			if tc.wantPowerCalls > 0 && svc.powerTimeout != maint.HostPowerQueryTimeout {
+				t.Fatalf("power query timeout=%s, want the shared %s", svc.powerTimeout, maint.HostPowerQueryTimeout)
 			}
 		})
 	}

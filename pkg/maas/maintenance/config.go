@@ -67,6 +67,14 @@ func DefaultVECConfig() VECConfig {
 	}
 }
 
+// HostPowerQueryTimeout bounds a live query of a host's power controller
+// (op-query_power_state). The release path, deciding whether to orphan a VM, and
+// the evacuation gate, deciding whether orphaned records still block, both use
+// it, so one host never gets an answer in one path and a timeout in the other
+// (PCP-8352). MAAS gives up on an unanswering BMC after about a minute (a 504 at
+// 61s in the lab), so this covers every answer MAAS can return.
+const HostPowerQueryTimeout = 90 * time.Second
+
 // ReleaseConfig configures VM release retries, call timeouts and orphan handling.
 type ReleaseConfig struct {
 	APITimeout                     time.Duration
@@ -82,7 +90,7 @@ type ReleaseConfig struct {
 //
 // OutOfServiceParentReleaseGrace: a VM is orphaned only after its MaasMachine was deleted,
 // every release since then failed with a 5xx or timeout, and the parent host
-// carries noschedule or is not powered on. Ten minutes outlasts a transient LXD or
+// carries the out-of-service verdict tag or its power controller reports it off. Ten minutes outlasts a transient LXD or
 // MAAS restart without holding the replacements back for half an hour.
 func DefaultReleaseConfig() ReleaseConfig {
 	return ReleaseConfig{
