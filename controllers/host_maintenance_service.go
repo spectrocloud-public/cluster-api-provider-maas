@@ -41,6 +41,9 @@ type HostMaintenanceService struct {
 	namespace        string
 	tagService       maint.TagService
 	inventoryService maint.InventoryService
+	// hostPower queries a host's power controller live. Nil means it cannot be
+	// read, so a host without the verdict tag is treated as in service.
+	hostPower func(ctx context.Context, systemID string) (string, error)
 }
 
 // NewHostMaintenanceService creates a new host maintenance service.
@@ -54,6 +57,11 @@ func NewHostMaintenanceService(k8sClient client.Client, namespace string) (*Host
 		namespace:        namespace,
 		tagService:       maint.NewTagService(maasClient),
 		inventoryService: maint.NewInventoryService(maasClient),
+		hostPower: func(ctx context.Context, systemID string) (string, error) {
+			return queryHostPowerWithin(ctx, func(qctx context.Context) (string, error) {
+				return maasClient.Machines().Machine(systemID).QueryPowerState(qctx)
+			})
+		},
 	}, nil
 }
 
@@ -107,11 +115,19 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 
 	// Gate 2: no VM records left. On an out-of-service host, records tagged
 	// maas-lxd-orphaned do not block; an untagged record still does. On a live
-	// host the tag is not an exemption.
-	remaining := emptyGateRemaining(vms, outOfServiceHost)
+	// host the tag is not an exemption. "Out of service" here is the test the
+	// release path used to orphan those records (parentOutOfService): the verdict
+	// tag, or the host's power controller reporting it off. Without the second
+	// half, a VM orphaned on a powered-off host with no verdict (dryRun) lost its
+	// owner and still blocked this gate until the evacuation timeout (PCP-8352).
+	orphansExempt := outOfServiceHost
+	if !orphansExempt && hasOrphanedRecord(vms) {
+		orphansExempt = s.hostConfirmedOff(ctx, hostSystemID, log)
+	}
+	remaining := emptyGateRemaining(vms, orphansExempt)
 	if len(remaining) > 0 {
 		log.V(1).Info("Host not empty, evacuation blocked",
-			"host", hostSystemID, "vmCount", len(remaining), "outOfServiceHost", outOfServiceHost)
+			"host", hostSystemID, "vmCount", len(remaining), "outOfServiceHost", outOfServiceHost, "orphansExempt", orphansExempt)
 		return false, remaining, "empty", nil
 	}
 
@@ -119,12 +135,56 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 	return true, vms, "", nil
 }
 
-// emptyGateRemaining applies the D26 orphan exemption: only on an out-of-service host do
-// records tagged maas-lxd-orphaned stop blocking evacuation.
-func emptyGateRemaining(vms []maint.Machine, outOfServiceHost bool) []maint.Machine {
+// queryHostPowerWithin runs a live power query bounded by
+// maint.HostPowerQueryTimeout, the bound the release path uses for the same
+// question, so the gate does not time out on an answer the release path accepted.
+func queryHostPowerWithin(ctx context.Context, query func(context.Context) (string, error)) (string, error) {
+	qctx, cancel := context.WithTimeout(ctx, maint.HostPowerQueryTimeout)
+	defer cancel()
+	return query(qctx)
+}
+
+// hasOrphanedRecord reports whether any VM record carries the orphan tag, so the
+// host's power is queried only when the answer can change the empty gate.
+func hasOrphanedRecord(vms []maint.Machine) bool {
+	for _, vm := range vms {
+		if containsTag(vm.Tags, maint.TagVMOrphaned) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostConfirmedOff reports whether the host's power controller reports it off
+// on a live query. An error or any other state is not off: the host may still
+// be running its VMs.
+func (s *HostMaintenanceService) hostConfirmedOff(ctx context.Context, hostSystemID string, log logr.Logger) bool {
+	if s.hostPower == nil {
+		return false
+	}
+	power, err := s.hostPower(ctx, hostSystemID)
+	if err != nil {
+		log.V(1).Info("Host power could not be read; orphaned VM records still block evacuation",
+			"host", hostSystemID, "error", err.Error())
+		return false
+	}
+	if power != "off" {
+		log.V(1).Info("Host is not powered off and has no out-of-service verdict; orphaned VM records still block evacuation",
+			"host", hostSystemID, "power", power)
+		return false
+	}
+	log.Info("Host has no out-of-service verdict but is powered off; orphaned VM records do not block evacuation",
+		"host", hostSystemID)
+	return true
+}
+
+// emptyGateRemaining applies the D26 orphan exemption: only on an out-of-service host
+// (verdict tag or confirmed powered off) do records tagged maas-lxd-orphaned stop
+// blocking evacuation.
+func emptyGateRemaining(vms []maint.Machine, orphansExempt bool) []maint.Machine {
 	remaining := make([]maint.Machine, 0, len(vms))
 	for _, vm := range vms {
-		if outOfServiceHost && containsTag(vm.Tags, maint.TagVMOrphaned) {
+		if orphansExempt && containsTag(vm.Tags, maint.TagVMOrphaned) {
 			continue
 		}
 		remaining = append(remaining, vm)

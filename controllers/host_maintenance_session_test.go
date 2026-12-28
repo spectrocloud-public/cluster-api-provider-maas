@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -433,14 +434,23 @@ func TestReplacementGateSnapshotPersists(t *testing.T) {
 func TestEmptyGateOrphanExemption(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
-		name         string
-		outOfService bool
-		orphan       bool
-		want         bool
+		name           string
+		outOfService   bool
+		orphan         bool
+		power          string // "" means no power reader
+		powerErr       error
+		want           bool
+		wantPowerCalls int
 	}{
-		{name: "orphan on out-of-service host passes", outOfService: true, orphan: true, want: true},
+		{name: "orphan on out-of-service host passes without a power query", outOfService: true, orphan: true, power: "on", want: true},
 		{name: "untagged VM on out-of-service host blocks", outOfService: true, orphan: false, want: false},
-		{name: "orphan on live host blocks", outOfService: false, orphan: true, want: false},
+		{name: "orphan on live host blocks", orphan: true, power: "on", want: false, wantPowerCalls: 1},
+		// PCP-8352: the release path orphans a VM on a host that is confirmed off
+		// even without a verdict (dryRun), so the gate must not count it.
+		{name: "orphan on powered-off host without a verdict passes", orphan: true, power: "off", want: true, wantPowerCalls: 1},
+		{name: "orphan blocks when the host power cannot be read", orphan: true, power: "off", powerErr: errors.New("status: 504"), want: false, wantPowerCalls: 1},
+		{name: "orphan blocks without a power reader", orphan: true, want: false},
+		{name: "untagged VM on powered-off host blocks without a power query", orphan: false, power: "off", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -459,6 +469,16 @@ func TestEmptyGateOrphanExemption(t *testing.T) {
 				vms:  []maint.Machine{{SystemID: "vm-1", Tags: tags}},
 			}
 			svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+			powerCalls := 0
+			if tt.power != "" {
+				svc.hostPower = func(_ context.Context, systemID string) (string, error) {
+					powerCalls++
+					if systemID != "host-1" {
+						t.Errorf("power queried for %q, want host-1", systemID)
+					}
+					return tt.power, tt.powerErr
+				}
+			}
 			mm := &infrav1beta1.MaasMachine{Spec: infrav1beta1.MaasMachineSpec{SystemID: ptr.To("host-1")}}
 			ready, _, _, err := svc.CheckEvacuationGates(ctx, mm, logr.Discard())
 			if err != nil {
@@ -467,7 +487,32 @@ func TestEmptyGateOrphanExemption(t *testing.T) {
 			if ready != tt.want {
 				t.Fatalf("ready=%v want %v", ready, tt.want)
 			}
+			if powerCalls != tt.wantPowerCalls {
+				t.Fatalf("power queries=%d want %d", powerCalls, tt.wantPowerCalls)
+			}
 		})
+	}
+}
+
+// Review on #483: the gate must give the power query the same time the release
+// path does. A BMC answering "off" after 40s (between the old 30s gate bound and
+// the 2m release bound) let the release path orphan a VM while every gate query
+// timed out, so the record blocked evacuation again.
+func TestGatePowerQueryUsesTheSharedTimeout(t *testing.T) {
+	var got time.Duration
+	power, err := queryHostPowerWithin(context.Background(), func(ctx context.Context) (string, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("power query has no deadline")
+		}
+		got = time.Until(deadline)
+		return "off", nil
+	})
+	if err != nil || power != "off" {
+		t.Fatalf("power=%q err=%v", power, err)
+	}
+	if got <= 40*time.Second || got > maint.HostPowerQueryTimeout {
+		t.Fatalf("gate power query deadline %s, want the shared %s", got, maint.HostPowerQueryTimeout)
 	}
 }
 

@@ -111,6 +111,13 @@ each VM is gone or orphaned:
    `--out-of-service-parent-release-grace` (10m) of failed releases, at the next
    release poll, the VM is orphaned: tagged `maas-lxd-orphaned`, finalizer
    removed, MAAS record left (`VMRecordOrphaned`).
+   A VM is orphaned only when its host is out of service: the host carries the
+   `maas-lxd-host-out-of-service` verdict tag, or its power controller reports it
+   off on a live query. The event names which one. The `noschedule` tag is not
+   enough, because CAPMAAS adds it to any host whose node is unhealthy, even one
+   that is still running its VMs. A host that is on or whose BMC cannot be read,
+   and has no verdict (for example in a dry run), keeps its VMs owned, and their
+   release is retried until LXD answers or a verdict is published.
    If the VM has a static IP, MAAS keeps it assigned to the orphan's interface,
    and the replacement Machine gets the same address from the static IP pool.
    CAPMAAS force-releases it in MAAS when the host's power controller reports
@@ -126,6 +133,16 @@ each VM is gone or orphaned:
    the replacement: keep the host off and delete the orphan before powering it on.
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
    are removed and the MachineSet replaces it.
+
+Orphaned records stop blocking a host's evacuation under the same test that
+orphaned them: the host has the verdict tag (even while it is on), or its power
+controller reports it off. Without either, they still block. Passing this gate
+does not choose how the host is retired; the verdict does. A host with a verdict
+is retired as described below. A host without one that is powered off takes the
+normal MAAS release, which stops on its orphaned guest VM records
+("release blocked by guest VM(s)") until `maas.lxd.io/skip-evacuation` is set.
+In a dry run, a host whose verdict would be published is held pending and does
+not reach this gate.
 
 On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed

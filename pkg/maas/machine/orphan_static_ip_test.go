@@ -141,6 +141,35 @@ func TestReleaseOrphanStaticIPWithRealMAASClient(t *testing.T) {
 	}
 }
 
+// PCP-8352: the orphan decision reads the parent's power live from its power
+// controller, and an unreachable BMC is an error, never "off".
+func TestQueryHostPowerWithRealMAASClient(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		power   string
+		want    string
+		wantErr bool
+	}{
+		{name: "off", power: "off", want: "off"},
+		{name: "on", power: "on", want: "on"},
+		{name: "BMC unreachable", power: "", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			maas := orphanMAAS{power: tc.power}
+			srv := httptest.NewServer(maas.handler(t))
+			defer srv.Close()
+			svc := &Service{
+				scope:      &scope.MachineScope{Logger: klogr.New()},
+				maasClient: maasclient.NewAuthenticatedClientSet(srv.URL+"/MAAS", "consumer:token:secret"),
+			}
+			got, err := svc.QueryHostPower(context.Background(), "host-1", 10*time.Second)
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("power=%q err=%v, want %q (error %v)", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
 // PCP-8345: an address assigned to a machine's interface cannot be released the
 // plain way, so the compose error names the orphan case and the force release.
 func TestStaticIPConflictErrorNamesTheOrphanCase(t *testing.T) {

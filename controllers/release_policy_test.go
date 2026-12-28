@@ -40,9 +40,13 @@ type fakeReleaseService struct {
 	ipReleased bool
 	ipReason   string
 	ipErr      error
+	power      string
+	powerErr   error
 
 	releaseCalls int
 	ipCalls      int
+	powerCalls   int
+	powerTimeout time.Duration
 	lastIP       string
 	lastIPParent string
 	tagCalls     int
@@ -80,6 +84,12 @@ func (f *fakeReleaseService) ReleaseOrphanStaticIP(_ context.Context, _, parent,
 	f.lastIP = ip
 	f.lastIPParent = parent
 	return f.ipReleased, f.ipReason, f.ipErr
+}
+
+func (f *fakeReleaseService) QueryHostPower(_ context.Context, _ string, timeout time.Duration) (string, error) {
+	f.powerCalls++
+	f.powerTimeout = timeout
+	return f.power, f.powerErr
 }
 
 func newReleaseTestReconciler(t *testing.T, mm *infrav1beta1.MaasMachine, orphan bool) (*MaasMachineReconciler, *infrav1beta1.MaasMachine) {
@@ -228,7 +238,7 @@ func TestReleaseOrphanOnOutOfServiceParent(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -280,7 +290,7 @@ func TestReleaseNoOrphanBeforeGrace(t *testing.T) {
 	markEligibleSince(mm, 29*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -299,7 +309,8 @@ func TestReleaseOrphanOnPowerOff(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "off"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		power:      "off",
 		releaseErr: errors.New("status: 500 UNHANDLED"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -310,6 +321,104 @@ func TestReleaseOrphanOnPowerOff(t *testing.T) {
 	_, orphaned, err := runRelease(t, r, allowReleaseNow(t, r, "poweroff"), svc)
 	if err != nil || !orphaned {
 		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+}
+
+// PCP-8352: kubelet and LXD stopped on a host that stays powered on. The HMC
+// adds noschedule because the node is unhealthy, and with dryRun it publishes
+// no verdict. The VM must not be orphaned: its host's evacuation gate would
+// still count the record, and nothing would be left to release it.
+func TestReleaseNoOrphanOnUnhealthyHostWithoutVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cached   string
+		power    string
+		powerErr error
+	}{
+		{name: "noschedule and powered on", cached: "on", power: "on"},
+		{name: "noschedule and power unreadable", cached: "error", powerErr: errors.New("status: 504")},
+		{name: "cached power off is not trusted when the live query says on", cached: "off", power: "on"},
+		{name: "power unknown", cached: "unknown", power: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := deletingVM("unhealthy", 31*time.Minute)
+			markEligibleSince(mm, 31*time.Minute)
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			svc := &fakeReleaseService{
+				parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: tc.cached},
+				power:      tc.power,
+				powerErr:   tc.powerErr,
+				releaseErr: errors.New("status: 500 UNHANDLED"),
+			}
+			if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+				t.Fatalf("orphaned=%v err=%v", orphaned, err)
+			}
+			svc.state = infrav1beta1.MachineStateDeployed
+			svc.releaseErr = nil
+			got := allowReleaseNow(t, r, "unhealthy")
+			_, orphaned, err := runRelease(t, r, got, svc)
+			if err != nil || orphaned {
+				t.Fatalf("a host without a verdict that is not confirmed off must not orphan: orphaned=%v err=%v", orphaned, err)
+			}
+			if !controllerutil.ContainsFinalizer(got, infrav1beta1.MachineFinalizer) {
+				t.Fatal("finalizer was removed")
+			}
+			if svc.tagCalls != 0 || svc.ipCalls != 0 {
+				t.Fatalf("tag calls=%d IP calls=%d, want none", svc.tagCalls, svc.ipCalls)
+			}
+			if svc.powerCalls == 0 {
+				t.Fatal("the host power was not queried live")
+			}
+		})
+	}
+}
+
+// The orphan event names the signal that allowed it, never a bare
+// "out-of-service parent" (PCP-8352).
+func TestOrphanEventNamesTheSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		tags           []string
+		power          string
+		want           string
+		wantPowerCalls int
+	}{
+		{name: "verdict", tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, power: "on",
+			want: "on parent host-1 (declared out of service: maas-lxd-host-out-of-service)"},
+		{name: "powered off", tags: []string{maint.TagHostNoSchedule}, power: "off",
+			want: "on parent host-1 (confirmed powered off)", wantPowerCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := deletingVM("signal", 31*time.Minute)
+			markEligibleSince(mm, 31*time.Minute)
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			rec := record.NewFakeRecorder(20)
+			r.Recorder = rec
+			svc := &fakeReleaseService{
+				parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: tc.tags, PowerState: "on"},
+				power:      tc.power,
+				releaseErr: errors.New("status: 500 UNHANDLED"),
+			}
+			if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
+				t.Fatalf("orphaned=%v err=%v", orphaned, err)
+			}
+			svc.state = infrav1beta1.MachineStateDeployed
+			svc.releaseErr = nil
+			_, orphaned, err := runRelease(t, r, allowReleaseNow(t, r, "signal"), svc)
+			if err != nil || !orphaned {
+				t.Fatalf("orphaned=%v err=%v", orphaned, err)
+			}
+			event := orphanEvent(t, rec)
+			if !strings.Contains(event, tc.want) || strings.Contains(event, "out-of-service parent") {
+				t.Fatalf("event %q, want it to contain %q", event, tc.want)
+			}
+			if svc.powerCalls != tc.wantPowerCalls {
+				t.Fatalf("power queries=%d want %d", svc.powerCalls, tc.wantPowerCalls)
+			}
+			if tc.wantPowerCalls > 0 && svc.powerTimeout != maint.HostPowerQueryTimeout {
+				t.Fatalf("power query timeout=%s, want the shared %s", svc.powerTimeout, maint.HostPowerQueryTimeout)
+			}
+		})
 	}
 }
 
@@ -387,7 +496,7 @@ func TestReleaseTimeoutOrphansOnOutOfServiceParent(t *testing.T) {
 	markEligibleSince(mm, 31*time.Minute)
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
 	if _, orphaned, err := runRelease(t, r, mm, svc); err != nil || orphaned {
@@ -416,7 +525,7 @@ func TestReleaseBareMetalIsNeverOrphaned(t *testing.T) {
 	mm.Spec.LXD = nil
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		releaseErr: errors.New("context deadline exceeded"),
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)
@@ -594,7 +703,7 @@ func TestReleaseSubmittedPollOrphansOnOutOfServiceParent(t *testing.T) {
 		`{"class":"timeout","count":1,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`, first, first, first)}
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	svc := &fakeReleaseService{
-		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		state:  infrav1beta1.MachineStateDeployed,
 	}
 	_, orphaned, err := runRelease(t, r, mm, svc)
@@ -618,7 +727,7 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
 		state:      infrav1beta1.MachineStateDeployed,
 		releaseErr: errors.New("status: 500, message: ExitError: exit status 1"),
 	}
@@ -867,7 +976,8 @@ func TestOrphanReleasesStaticIP(t *testing.T) {
 			rec := record.NewFakeRecorder(20)
 			r.Recorder = rec
 			svc := tc.svc
-			svc.parent = maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}, PowerState: "off"}
+			svc.parent = maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule}}
+			svc.power = "off"
 			svc.releaseErr = errors.New("status: 500 UNHANDLED")
 			if _, orphaned, err := runRelease(t, r, mm, &svc); err != nil || orphaned {
 				t.Fatalf("submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
