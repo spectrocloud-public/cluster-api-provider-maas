@@ -111,6 +111,15 @@ each VM is gone or orphaned:
    `--out-of-service-parent-release-grace` (10m) of failed releases, at the next
    release poll, the VM is orphaned: tagged `maas-lxd-orphaned`, finalizer
    removed, MAAS record left (`VMRecordOrphaned`).
+   If the VM has a static IP, MAAS keeps it assigned to the orphan's interface,
+   and the replacement Machine gets the same address from the static IP pool.
+   CAPMAAS force-releases it in MAAS when the host's power controller reports
+   the host off at that moment. This needs a MAAS admin key. MAAS only updates
+   its records: the VM and its host are never contacted. The event says whether
+   the IP was released or kept, and why. When it is kept (the host is on, its
+   BMC cannot be read, or the release was refused), the replacement's compose
+   fails with "static IP ... is already allocated" and names the orphan case;
+   free the address with `ipaddresses release ip=<ip> force=true` as a MAAS admin.
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
    are removed and the MachineSet replaces it.
 
@@ -135,6 +144,9 @@ Runbook to return the host:
    Ready; erase makes sure the old VM disks and credentials do not survive.
 4. Never start LXD on a host that still has its old disks without first
    stopping or deleting the orphaned VMs: they are set to start automatically.
+   An orphan whose static IP was released still has that address configured in
+   its OS, and the replacement now uses it, so a restarted orphan brings a
+   duplicate IP onto the network.
 
 ## Fixed behaviour (not configurable)
 
