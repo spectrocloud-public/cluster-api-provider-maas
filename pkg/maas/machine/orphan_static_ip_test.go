@@ -147,7 +147,7 @@ func TestStaticIPConflictErrorNamesTheOrphanCase(t *testing.T) {
 	me := fakeUsers{me: fakeUser{name: "capmaas"}}
 	assigned := maasclient.SubnetIPAddress{IP: leftIP, AllocType: maasAllocTypeSticky, User: "capmaas"}
 	err := leftoverService(t, assigned, me, &fakeIPAddresses{}).validateStaticIPAvailable(context.Background(), leftIP)
-	for _, want := range []string{"already allocated", "maas-lxd-orphaned", "ipaddresses release ip=" + leftIP + " force=true", "before its host is powered back on"} {
+	for _, want := range []string{"already allocated", "maas-lxd-orphaned", "ipaddresses release ip=" + leftIP + " force=true", "before its host is powered back on", "first confirm its host is powered off"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %v does not contain %q", err, want)
 		}

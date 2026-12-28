@@ -401,8 +401,10 @@ func (r *MaasMachineReconciler) releaseOrphanStaticIP(
 	released, reason, err := machineSvc.ReleaseOrphanStaticIP(ctx, systemID, parentSystemID, ip, cfg.APITimeout)
 	switch {
 	case err != nil:
-		r.Log.Error(err, "failed to release static IP of orphaned VM", "maasMachine", mm.Name, "ip", ip)
-		return fmt.Sprintf("; static IP %s kept: %v", ip, err)
+		// An error does not prove the address was kept: a release can commit and
+		// then fail its confirmation read, and the replacement may already use it.
+		r.Log.Error(err, "release of static IP of orphaned VM is unconfirmed", "maasMachine", mm.Name, "ip", ip)
+		return fmt.Sprintf("; static IP %s release unconfirmed: %v; keep %s off and delete the VM before powering it back on", ip, err, parentSystemID)
 	case released:
 		r.Log.Info("Released static IP of orphaned VM", "maasMachine", mm.Name, "ip", ip, "vm", systemID)
 		return fmt.Sprintf("; static IP %s released in MAAS, delete the VM before powering %s back on", ip, parentSystemID)
