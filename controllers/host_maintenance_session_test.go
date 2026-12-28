@@ -494,6 +494,28 @@ func TestEmptyGateOrphanExemption(t *testing.T) {
 	}
 }
 
+// Review on #483: the gate must give the power query the same time the release
+// path does. A BMC answering "off" after 40s (between the old 30s gate bound and
+// the 2m release bound) let the release path orphan a VM while every gate query
+// timed out, so the record blocked evacuation again.
+func TestGatePowerQueryUsesTheSharedTimeout(t *testing.T) {
+	var got time.Duration
+	power, err := queryHostPowerWithin(context.Background(), func(ctx context.Context) (string, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("power query has no deadline")
+		}
+		got = time.Until(deadline)
+		return "off", nil
+	})
+	if err != nil || power != "off" {
+		t.Fatalf("power=%q err=%v", power, err)
+	}
+	if got <= 40*time.Second || got > maint.HostPowerQueryTimeout {
+		t.Fatalf("gate power query deadline %s, want the shared %s", got, maint.HostPowerQueryTimeout)
+	}
+}
+
 func TestReplacementGateRequiresEveryAffectedWLC(t *testing.T) {
 	ctx := context.Background()
 	abc, def := "maas-lxd-wlc-abc", "maas-lxd-wlc-def"

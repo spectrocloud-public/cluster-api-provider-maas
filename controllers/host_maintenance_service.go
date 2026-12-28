@@ -58,9 +58,9 @@ func NewHostMaintenanceService(k8sClient client.Client, namespace string) (*Host
 		tagService:       maint.NewTagService(maasClient),
 		inventoryService: maint.NewInventoryService(maasClient),
 		hostPower: func(ctx context.Context, systemID string) (string, error) {
-			cctx, cancel := context.WithTimeout(ctx, bmcProbeTimeout)
-			defer cancel()
-			return maasClient.Machines().Machine(systemID).QueryPowerState(cctx)
+			return queryHostPowerWithin(ctx, func(qctx context.Context) (string, error) {
+				return maasClient.Machines().Machine(systemID).QueryPowerState(qctx)
+			})
 		},
 	}, nil
 }
@@ -133,6 +133,15 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 
 	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "outOfServiceHost", outOfServiceHost)
 	return true, vms, "", nil
+}
+
+// queryHostPowerWithin runs a live power query bounded by
+// maint.HostPowerQueryTimeout, the bound the release path uses for the same
+// question, so the gate does not time out on an answer the release path accepted.
+func queryHostPowerWithin(ctx context.Context, query func(context.Context) (string, error)) (string, error) {
+	qctx, cancel := context.WithTimeout(ctx, maint.HostPowerQueryTimeout)
+	defer cancel()
+	return query(qctx)
 }
 
 // hasOrphanedRecord reports whether any VM record carries the orphan tag, so the

@@ -410,7 +410,7 @@ func (r *MaasMachineReconciler) parentOutOfService(
 	if hasTag(parent.Tags, maint.TagHostOutOfService) {
 		return fmt.Sprintf("declared out of service: %s", maint.TagHostOutOfService), true
 	}
-	power, err := machineSvc.QueryHostPower(ctx, parent.SystemID, cfg.APITimeout)
+	power, err := machineSvc.QueryHostPower(ctx, parent.SystemID, maint.HostPowerQueryTimeout)
 	if err != nil {
 		return fmt.Sprintf("no out-of-service verdict and power could not be read: %v", err), false
 	}

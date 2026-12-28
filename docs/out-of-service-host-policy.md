@@ -132,9 +132,17 @@ each VM is gone or orphaned:
    the release is unconfirmed, the address may already be free and in use by
    the replacement: keep the host off and delete the orphan before powering it on.
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
-   are removed and the MachineSet replaces it. Orphaned records stop blocking
-   under the same test that orphaned them: the verdict tag, or the host reported
-   off by its power controller. On a host that is on, they still block.
+   are removed and the MachineSet replaces it.
+
+Orphaned records stop blocking a host's evacuation under the same test that
+orphaned them: the host has the verdict tag (even while it is on), or its power
+controller reports it off. Without either, they still block. Passing this gate
+does not choose how the host is retired; the verdict does. A host with a verdict
+is retired as described below. A host without one that is powered off takes the
+normal MAAS release, which stops on its orphaned guest VM records
+("release blocked by guest VM(s)") until `maas.lxd.io/skip-evacuation` is set.
+In a dry run, a host whose verdict would be published is held pending and does
+not reach this gate.
 
 On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed
