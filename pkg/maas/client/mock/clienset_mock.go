@@ -633,6 +633,21 @@ func (mr *MockMachineMockRecorder) QueryPowerState(arg0 interface{}) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryPowerState", reflect.TypeOf((*MockMachine)(nil).QueryPowerState), arg0)
 }
 
+// Events mocks base method.
+func (m *MockMachine) Events(arg0 context.Context, arg1 int) ([]maasclient.Event, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Events", arg0, arg1)
+	ret0, _ := ret[0].([]maasclient.Event)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Events indicates an expected call of Events.
+func (mr *MockMachineMockRecorder) Events(arg0, arg1 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Events", reflect.TypeOf((*MockMachine)(nil).Events), arg0, arg1)
+}
+
 // Releaser mocks base method.
 func (m *MockMachine) Releaser() maasclient.MachineReleaser {
 	m.ctrl.T.Helper()
