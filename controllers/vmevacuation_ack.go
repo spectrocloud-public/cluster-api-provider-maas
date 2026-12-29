@@ -33,15 +33,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// cpAckRequeue is how often VEC looks again while one of its CP Machines is
-// deleting, so it acknowledges a host session soon after the host takes it.
+// cpAckRequeue is how often VEC looks again while a host session it should
+// acknowledge is waiting for this cluster's control plane to become whole.
 const cpAckRequeue = 30 * time.Second
 
 // etcdMemberHealthyCondition is the KCP Machine condition for the Machine's etcd
 // member. It is absent with external etcd.
 const etcdMemberHealthyCondition = "EtcdMemberHealthy"
 
-// cpVM is a CP Machine of this cluster with its MAAS VM.
+// cpVM is a non-deleting CP Machine of this cluster with its MAAS VM.
 type cpVM struct {
 	machine  *clusterv1.Machine
 	systemID string
@@ -50,8 +50,8 @@ type cpVM struct {
 	tags     []string
 }
 
-// acknowledgeCPsReplacedOutsideSession answers an HCP host session for a CP this
-// cluster already replaced on its own (PCP-8361).
+// acknowledgeHostSessionsWithoutOurCP answers an HCP host session that may be
+// waiting on a CP this cluster no longer has on that host (PCP-8361).
 //
 // The HCP host records the WLC CP VMs on it when it takes a normal maintenance
 // session and waits for each WLC to tag a replacement with its ready-op tag. If
@@ -60,20 +60,28 @@ type cpVM struct {
 // evicts CP Machines that are not deleting, so nothing ever tags a replacement
 // and the host waits until its evacuation timeout.
 //
-// This tags one healthy CP VM of this cluster, in the host's resource pool, with
+// This is keyed on the host, not on a deleting Machine, so it does not depend on
+// seeing the old CP Machine before it is gone. For each host with a live
+// evacuation op (maintenance, noschedule and op tags, no out-of-service tag;
+// never during a dry-run hold, which has no op tag) in the resource pool of one
+// of this cluster's CP VMs, it tags one CP VM of this cluster in that pool with
 // the host's ready-op tag when all of these hold:
-//   - one of this cluster's CP Machines is deleting and its VM is on a host with
-//     a live evacuation op (maintenance, noschedule and op tags, no
-//     out-of-service tag; never during a dry-run hold, which has no op tag);
-//   - this cluster has no other CP on that host and no session of its own (the
-//     caller runs it only when there is none);
-//   - the control plane is whole without the deleting CP: as many non-deleting
-//     CP Machines as KCP replicas, each Ready, NodeHealthy, UpToDate and, with
-//     stacked etcd, EtcdMemberHealthy, and KCP Available and not paused.
+//   - no non-deleting CP Machine of this cluster is on that host, and every one
+//     of them resolves to a MAAS VM (otherwise the normal path owns the host);
+//   - this cluster has no session of its own (the caller runs it only then);
+//   - the control plane is whole: as many non-deleting CP Machines as KCP
+//     replicas, each Ready, NodeHealthy, UpToDate and, with stacked etcd,
+//     EtcdMemberHealthy, and KCP Available and not paused.
 //
-// The bool result reports that a CP Machine of this cluster is deleting, so the
+// The host's gate only checks the clusters in its snapshot, and the tag names
+// the host's op, so tagging for a session that never recorded this cluster
+// changes nothing; the HCP deletes the ready-op tag definition when the session
+// ends.
+//
+// The bool result reports that such a host session is still waiting on this
+// cluster (its control plane is not whole yet, or tagging failed), so the
 // caller looks again soon.
-func (r *VMEvacuationReconciler) acknowledgeCPsReplacedOutsideSession(
+func (r *VMEvacuationReconciler) acknowledgeHostSessionsWithoutOurCP(
 	ctx context.Context,
 	maasClient maasclient.ClientSetInterface,
 	cluster *clusterv1.Cluster,
@@ -87,99 +95,122 @@ func (r *VMEvacuationReconciler) acknowledgeCPsReplacedOutsideSession(
 	}); err != nil {
 		return false, errors.Wrap(err, "failed to list CP machines")
 	}
-	var deleting, live []*clusterv1.Machine
+	var live []*clusterv1.Machine
 	for i := range machines.Items {
-		m := &machines.Items[i]
-		if m.DeletionTimestamp.IsZero() {
-			live = append(live, m)
-		} else {
-			deleting = append(deleting, m)
+		if machines.Items[i].DeletionTimestamp.IsZero() {
+			live = append(live, &machines.Items[i])
 		}
 	}
-	if len(deleting) == 0 {
+	if len(live) == 0 {
 		return false, nil
 	}
 
-	if whole, why := controlPlaneWholeWithoutDeleting(kcp, live); !whole {
-		log.V(1).Info("A CP Machine is deleting but the control plane is not whole without it; not acknowledging any host session yet",
-			"reason", why)
-		return true, nil
+	// One MAAS list gives every host's tags and pool and every VM's parent.
+	all, err := maasClient.Machines().List(ctx, nil)
+	if err != nil {
+		return false, errors.Wrap(err, "failed to list MAAS machines")
+	}
+	byID := make(map[string]maasclient.Machine, len(all))
+	var opHosts []maasclient.Machine
+	for _, m := range all {
+		byID[m.SystemID()] = m
+		if _, ok := liveEvacuationOpID(m.Tags()); ok {
+			opHosts = append(opHosts, m)
+		}
+	}
+	if len(opHosts) == 0 {
+		return false, nil
 	}
 
 	liveVMs := make([]cpVM, 0, len(live))
-	liveOnHost := map[string]int{}
+	resolved := true
 	for _, m := range live {
-		vm, err := r.resolveCPVM(ctx, maasClient, m)
+		vm, err := r.resolveCPVM(ctx, m, byID)
 		if err != nil {
-			return true, err
+			return false, err
+		}
+		if vm.host == "" {
+			resolved = false
 		}
 		liveVMs = append(liveVMs, vm)
-		liveOnHost[vm.host]++
 	}
 	sort.Slice(liveVMs, func(i, j int) bool { return liveVMs[i].machine.Name < liveVMs[j].machine.Name })
 
-	for _, m := range deleting {
-		old, err := r.resolveCPVM(ctx, maasClient, m)
-		if err != nil {
-			if isMAASNotFound(err) {
-				continue // the old VM is gone, so no host session can have recorded it from now on
-			}
-			return true, err
-		}
-		if old.host == "" {
+	clusterTag := ""
+	pools := map[string]bool{}
+	onHost := map[string]bool{}
+	for _, vm := range liveVMs {
+		if vm.host == "" {
 			continue
 		}
-		clusterTag := ""
-		for _, t := range old.tags {
-			if maintenance.IsVMClusterTag(t) {
+		pools[vm.pool] = true
+		onHost[vm.host] = true
+		for _, t := range vm.tags {
+			if clusterTag == "" && maintenance.IsVMClusterTag(t) {
 				clusterTag = t
-				break
 			}
 		}
-		if clusterTag == "" {
+	}
+	if clusterTag == "" {
+		return false, nil
+	}
+
+	sort.Slice(opHosts, func(i, j int) bool { return opHosts[i].SystemID() < opHosts[j].SystemID() })
+	waiting := false
+	checkedWhole, whole, why := false, false, ""
+	for _, host := range opHosts {
+		hostID, pool := host.SystemID(), host.ResourcePoolName()
+		if !pools[pool] || onHost[hostID] {
+			// Not this cluster's pool, or a CP of this cluster is still on the
+			// host: the normal path evicts it and tags its replacement.
 			continue
 		}
-		hostMachine, err := maasClient.Machines().Machine(old.host).Get(ctx)
-		if err != nil {
-			return true, errors.Wrapf(err, "failed to get host %s", old.host)
-		}
-		opID, inSession := liveEvacuationOpID(hostMachine.Tags())
-		if !inSession {
-			continue
-		}
-		if liveOnHost[old.host] > 0 {
-			// Another CP of this cluster is still on the host: the normal path evicts
-			// it and tags its replacement.
-			continue
-		}
+		opID, _ := liveEvacuationOpID(host.Tags())
 		readyTag := maintenance.BuildVMReadyOpTag(opID)
 		var chosen *cpVM
 		for i := range liveVMs {
-			if liveVMs[i].pool == hostMachine.ResourcePoolName() {
+			if liveVMs[i].host != "" && liveVMs[i].pool == pool {
 				chosen = &liveVMs[i]
 				break
 			}
 		}
 		if chosen == nil {
-			log.Info("CP replaced outside the host's maintenance session, but no CP of this cluster is in the host's resource pool; the host waits for its evacuation timeout",
-				"opID", opID, "host", old.host, "resourcePool", hostMachine.ResourcePoolName(), "deletingMachine", m.Name)
 			continue
 		}
 		if hasTag(chosen.tags, readyTag) && hasTag(chosen.tags, maintenance.TagVMControlPlane) && hasTag(chosen.tags, clusterTag) {
 			continue
 		}
+		if !resolved {
+			// A CP whose VM is not known yet could be on this host.
+			log.V(1).Info("A host maintenance session may need an acknowledgement, but a CP Machine of this cluster has no MAAS VM yet; waiting",
+				"opID", opID, "host", hostID)
+			waiting = true
+			continue
+		}
+		if !checkedWhole {
+			whole, why = controlPlaneWhole(kcp, live)
+			checkedWhole = true
+		}
+		if !whole {
+			log.V(1).Info("A host maintenance session may need an acknowledgement, but the control plane is not whole yet",
+				"opID", opID, "host", hostID, "reason", why)
+			waiting = true
+			continue
+		}
 		if err := tagCPVMForAck(ctx, maasClient, chosen.systemID, clusterTag, opID); err != nil {
 			return true, err
 		}
-		log.Info("Acknowledged a host maintenance session for a CP this cluster already replaced outside it",
-			"opID", opID, "host", old.host, "deletingMachine", m.Name, "taggedVM", chosen.systemID,
+		log.Info("Acknowledged a host maintenance session: this cluster has no CP on the host and its control plane is whole",
+			"opID", opID, "host", hostID, "resourcePool", pool, "taggedVM", chosen.systemID,
 			"taggedMachine", chosen.machine.Name, "readyTag", readyTag)
 	}
-	return true, nil
+	return waiting, nil
 }
 
-// resolveCPVM reads a CP Machine's MAAS VM: system ID, parent host, pool and tags.
-func (r *VMEvacuationReconciler) resolveCPVM(ctx context.Context, maasClient maasclient.ClientSetInterface, m *clusterv1.Machine) (cpVM, error) {
+// resolveCPVM finds a CP Machine's MAAS VM (system ID, parent host, pool and
+// tags) in a MAAS machine list keyed by system ID. host stays empty when the
+// Machine has no VM in MAAS yet.
+func (r *VMEvacuationReconciler) resolveCPVM(ctx context.Context, m *clusterv1.Machine, byID map[string]maasclient.Machine) (cpVM, error) {
 	vm := cpVM{machine: m}
 	if m.Spec.InfrastructureRef.Name == "" {
 		return vm, nil
@@ -195,12 +226,9 @@ func (r *VMEvacuationReconciler) resolveCPVM(ctx context.Context, maasClient maa
 		return vm, nil
 	}
 	vm.systemID = extractSystemIDFromProviderID(*mm.Spec.ProviderID)
-	if vm.systemID == "" {
+	det, ok := byID[vm.systemID]
+	if vm.systemID == "" || !ok {
 		return vm, nil
-	}
-	det, err := maasClient.Machines().Machine(vm.systemID).Get(ctx)
-	if err != nil {
-		return vm, errors.Wrapf(err, "failed to get VM %s", vm.systemID)
 	}
 	vm.host = det.Parent()
 	vm.pool = det.ResourcePoolName()
@@ -234,9 +262,9 @@ func tagCPVMForAck(ctx context.Context, maasClient maasclient.ClientSetInterface
 	return nil
 }
 
-// controlPlaneWholeWithoutDeleting reports whether the control plane is whole
-// without its deleting CP Machines, and why not.
-func controlPlaneWholeWithoutDeleting(kcp *unstructured.Unstructured, live []*clusterv1.Machine) (bool, string) {
+// controlPlaneWhole reports whether the control plane is whole with its
+// non-deleting CP Machines alone, and why not.
+func controlPlaneWhole(kcp *unstructured.Unstructured, live []*clusterv1.Machine) (bool, string) {
 	if kcp == nil {
 		return false, "KubeadmControlPlane not found"
 	}
@@ -281,10 +309,4 @@ func kcpConditionTrue(kcp *unstructured.Unstructured, condType string) bool {
 		}
 	}
 	return false
-}
-
-// isMAASNotFound reports whether a MAAS client error is a 404.
-func isMAASNotFound(err error) bool {
-	code, ok := maasclient.HTTPStatus(err)
-	return ok && code == 404
 }
