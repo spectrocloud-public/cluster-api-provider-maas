@@ -144,6 +144,28 @@ normal MAAS release, which stops on its orphaned guest VM records
 In a dry run, a host whose verdict would be published is held pending and does
 not reach this gate.
 
+A host that recovers before a verdict (for example LXD restarts 11-20 minutes
+after the host failed, or the BMC reports `on`) is evacuated as normal
+maintenance: it takes the shared session and records the WLC control-plane VMs
+on it, and waits for each WLC to tag a replacement. By then the WLC's own
+MachineHealthCheck (600s by default) may already have deleted that CP and KCP
+replaced it, and the WLC does not tag a replacement for a CP it is already
+deleting. So a CP VM whose release is under way is not recorded: MAAS shows it
+Releasing, Disk erasing or Failed releasing, or it is still Deployed but its
+MAAS event log has a `Releasing` event since it was deployed (MAAS keeps a pod
+VM Deployed when it refuses the release because LXD is unreachable). Its record
+still blocks the empty gate until its release completes.
+
+If the WLC deletes that CP just after the host recorded it, the WLC answers the
+session itself: while one of its CP Machines is deleting on a host with a live
+maintenance op, it has no other CP on that host, and its control plane is whole
+without the deleting CP (as many non-deleting CP Machines as KCP replicas, each
+Ready, NodeHealthy, UpToDate and EtcdMemberHealthy, KCP Available and not
+paused), it tags one healthy CP VM in the host's resource pool with the host's
+ready-op tag. It never does this on an out-of-service host or during a dry-run
+hold (no op tag). This needs the WLC's CAPMAAS to include it; a WLC without it
+still needs `maas.lxd.io/skip-evacuation` once its KCP is healthy.
+
 On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed
 machine it marks Broken, which powers it off and keeps it from being allocated, so

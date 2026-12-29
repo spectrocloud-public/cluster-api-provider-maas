@@ -214,7 +214,22 @@ func (r *VMEvacuationReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	// Step 3: No active session - check for new maintenance hosts
+	// Step 3: No active session. First answer a host session for a CP this
+	// cluster already replaced on its own (its MachineHealthCheck deleted it):
+	// the steps below only evict CP Machines that are not deleting, so they never
+	// tag a replacement for it (PCP-8361).
+	cpDeleting := false
+	if kcp, kerr := r.getKubeadmControlPlane(ctx, cluster); kerr != nil {
+		log.V(1).Info("KubeadmControlPlane not readable; skipping the acknowledgement of CPs replaced outside a session", "error", kerr.Error())
+	} else {
+		var ackErr error
+		cpDeleting, ackErr = r.acknowledgeCPsReplacedOutsideSession(ctx, maasClient, cluster, kcp, log)
+		if ackErr != nil {
+			log.Error(ackErr, "failed to acknowledge a host session for a CP replaced outside it")
+		}
+	}
+
+	// Check for new maintenance hosts
 	cpMachinesOnMaintenanceHosts, err := r.findCPMachinesOnMaintenanceHosts(ctx, maasClient, cluster, cluster.Namespace, log)
 	if err != nil {
 		log.Error(err, "failed to find CP machines on maintenance hosts")
@@ -222,7 +237,11 @@ func (r *VMEvacuationReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if len(cpMachinesOnMaintenanceHosts) == 0 {
-		// No CP machines on maintenance hosts
+		// No CP machines on maintenance hosts. While a CP Machine is deleting, look
+		// again soon: a host may take its session at any time.
+		if cpDeleting {
+			return ctrl.Result{RequeueAfter: cpAckRequeue}, nil
+		}
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 
