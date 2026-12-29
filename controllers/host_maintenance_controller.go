@@ -556,17 +556,12 @@ func (r *HMCMaintenanceReconciler) reconcileMaasMachine(ctx context.Context, maa
 
 	if !evacuationReady {
 		if r.evacuationTimedOut(st) {
-			detail := buildHostEvacuationMessage(st.OpID, buildHostEvacuationSnapshot(vms))
-			detail = strings.TrimPrefix(detail, fmt.Sprintf("opID=%s; ", st.OpID))
-			msg := fmt.Sprintf("opID=%s; evacuation timed out after %s; %s; move or delete the VMs, or run: "+
-				"kubectl annotate maasmachine %s -n %s %s=\"timed-out\"",
-				st.OpID, r.evacuationTimeout(), detail, maasMachine.Name, maasMachine.Namespace,
-				maint.SkipEvacuationAnnotation)
+			msg := evacuationTimedOutMessage(st.OpID, "", r.evacuationTimeout(), vms, maasMachine)
 			if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
 				infrav1beta1.HostEvacuationTimedOutReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
 				log.Error(err, "failed to set HostEvacuationReady condition")
 			}
-			if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|timeout-event", st.OpID, 30*time.Minute) && r.Recorder != nil {
+			if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|timeout-event", st.OpID, evacuationHaltNoticeInterval) && r.Recorder != nil {
 				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent, "%s", msg)
 			}
 			r.reportUnmanagedVMs(ctx, maasMachine, log, hostSystemID, st.OpID, st.StartedAt, vms)
@@ -1340,16 +1335,19 @@ func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHost(
 		return ctrl.Result{}, nil
 	}
 	if !outOfServiceSince.IsZero() && time.Since(outOfServiceSince) >= r.evacuationTimeout() {
-		msg := fmt.Sprintf("opID=%s; out-of-service host %s evacuation timed out after %s; %d VM(s) remain",
-			opID, hostSystemID, r.evacuationTimeout(), len(vms))
+		// Same halt notice as the planned path: the operator must act here (for
+		// example, a 1-CP WLC cannot replace its only CP), so name the blockers
+		// and the command, and repeat it (PCP-8362).
+		msg := evacuationTimedOutMessage(opID, "out-of-service host "+hostSystemID+" ", r.evacuationTimeout(), vms, maasMachine)
 		if err := setHostEvacuationCondition(ctx, r.Client, maasMachine, corev1.ConditionFalse,
 			infrav1beta1.HostEvacuationTimedOutReason, clusterv1.ConditionSeverityWarning, msg); err != nil {
 			log.Error(err, "failed to set HostEvacuationReady condition")
 		}
-		if r.evacuationState.changed(evacuationStateKey(maasMachine)+"|out-of-service-timeout", opID) && r.Recorder != nil {
-			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent,
-				"Out-of-service host %s evacuation timed out (opID %s)", hostSystemID, opID)
+		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|out-of-service-timeout", opID, evacuationHaltNoticeInterval) && r.Recorder != nil {
+			r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, EvacuationTimedOutEvent, "%s", msg)
 		}
+		log.Info("Out-of-service host evacuation timed out; halting until an operator acts",
+			"host", hostSystemID, "opID", opID, "remainingVMs", len(vms))
 		r.reportUnmanagedVMs(ctx, maasMachine, log, hostSystemID, opID, outOfServiceSince, vms)
 		return ctrl.Result{RequeueAfter: interval}, nil
 	}
