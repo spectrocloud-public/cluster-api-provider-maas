@@ -35,6 +35,7 @@ func TestListHostVMsResolvesPodByHostMachine(t *testing.T) {
 	m.EXPECT().ResourcePoolName().Return("jayesh-hcp")
 	m.EXPECT().FQDN().Return("vm.example.sc")
 	m.EXPECT().PowerState().Return("on")
+	m.EXPECT().State().Return("Deployed")
 	m.EXPECT().PowerType().Return("lxd")
 	m.EXPECT().Hostname().Return("vm-1")
 	m.EXPECT().IPAddresses().Return(nil)
@@ -46,7 +47,7 @@ func TestListHostVMsResolvesPodByHostMachine(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 VM, got %d", len(got))
 	}
-	if got[0].SystemID != "abc123" || got[0].HostSystemID != "dmeten" || got[0].PowerState != "on" {
+	if got[0].SystemID != "abc123" || got[0].HostSystemID != "dmeten" || got[0].PowerState != "on" || got[0].Status != "Deployed" {
 		t.Fatalf("unexpected conversion: %+v", got[0])
 	}
 }

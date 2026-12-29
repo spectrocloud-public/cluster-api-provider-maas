@@ -36,6 +36,7 @@ import (
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	maint "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
+	"github.com/spectrocloud/maas-client-go/maasclient"
 )
 
 func hmcTestScheme(t *testing.T) *runtime.Scheme {
@@ -514,6 +515,112 @@ func TestGatePowerQueryUsesTheSharedTimeout(t *testing.T) {
 	if got <= 40*time.Second || got > maint.HostPowerQueryTimeout {
 		t.Fatalf("gate power query deadline %s, want the shared %s", got, maint.HostPowerQueryTimeout)
 	}
+}
+
+// PCP-8361: the WLC's MachineHealthCheck deleted a CP and KCP replaced it before
+// the host took its session. The old CP VM is still on the host while its
+// release fails, so the snapshot used to record it, and the replacement gate
+// waited for a ready-op tag the WLC never writes for a CP it is already
+// deleting. A CP VM whose release is under way is now left out of the snapshot.
+func TestSnapshotSkipsCPVMsAlreadyBeingReleased(t *testing.T) {
+	ctx := context.Background()
+	clusterTag := "maas-lxd-wlc-abc"
+	cp := func(id, status string) maint.Machine {
+		return maint.Machine{SystemID: id, Status: status, ResourcePool: "pool",
+			Tags: []string{maint.TagVMControlPlane, clusterTag}}
+	}
+	refused := []maasclient.Event{
+		{ID: 3, Type: "Failed to query node's BMC"},
+		{ID: 2, Type: "Releasing", Created: "Tue, 29 Dec. 2026 06:26:37"},
+		{ID: 1, Type: "Deployed"},
+	}
+	healthy := []maasclient.Event{{ID: 1, Type: "Deployed"}}
+
+	tests := []struct {
+		name         string
+		vms          []maint.Machine
+		events       map[string][]maasclient.Event
+		eventsErr    error
+		noReader     bool
+		wantAffected []string
+		wantPending  []string
+		wantReady    bool
+	}{
+		{name: "Deployed CP with refused releases (the QA run) is left out; the gate passes",
+			vms: []maint.Machine{cp("old-cp", "Deployed")}, events: map[string][]maasclient.Event{"old-cp": refused},
+			wantAffected: nil, wantPending: nil, wantReady: true},
+		{name: "Failed releasing CP is left out without reading events",
+			vms: []maint.Machine{cp("old-cp", "Failed releasing")}, noReader: true,
+			wantAffected: nil, wantPending: nil, wantReady: true},
+		{name: "Releasing CP is left out", vms: []maint.Machine{cp("old-cp", "Releasing")},
+			wantAffected: nil, wantPending: nil, wantReady: true},
+		{name: "healthy Deployed CP is recorded and blocks until the WLC tags a replacement",
+			vms: []maint.Machine{cp("cp-1", "Deployed")}, events: map[string][]maasclient.Event{"cp-1": healthy},
+			wantAffected: []string{clusterTag}, wantPending: []string{"cp-1"}, wantReady: false},
+		{name: "a CP whose events cannot be read is recorded (today's behaviour)",
+			vms: []maint.Machine{cp("cp-1", "Deployed")}, eventsErr: errors.New("status: 500"),
+			wantAffected: []string{clusterTag}, wantPending: []string{"cp-1"}, wantReady: false},
+		{name: "without an event reader a Deployed CP is recorded",
+			vms: []maint.Machine{cp("cp-1", "Deployed")}, noReader: true,
+			wantAffected: []string{clusterTag}, wantPending: []string{"cp-1"}, wantReady: false},
+		{name: "only the releasing CP is left out when the cluster has another CP on the host",
+			vms:          []maint.Machine{cp("old-cp", "Deployed"), cp("cp-2", "Deployed")},
+			events:       map[string][]maasclient.Event{"old-cp": refused, "cp-2": healthy},
+			wantAffected: []string{clusterTag}, wantPending: []string{"cp-2"}, wantReady: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(hmcTestScheme(t)).Build()
+			if _, err := maint.StartSession(ctx, c, "default", "host-1"); err != nil {
+				t.Fatalf("StartSession: %v", err)
+			}
+			// The old CP VM keeps blocking the empty gate in every case, so check
+			// the replacement gate on its own through the session it leaves.
+			inventory := &gateInventory{host: maint.Machine{SystemID: "host-1", ResourcePool: "pool"}, vms: tt.vms}
+			svc := &HostMaintenanceService{client: c, namespace: "default", inventoryService: inventory}
+			if !tt.noReader {
+				svc.vmEvents = func(_ context.Context, id string) ([]maasclient.Event, error) {
+					return tt.events[id], tt.eventsErr
+				}
+			}
+			if err := svc.CaptureSnapshotForHost(ctx, "host-1", logr.Discard()); err != nil {
+				t.Fatalf("CaptureSnapshotForHost: %v", err)
+			}
+			st, _, err := maint.LoadSession(ctx, c, "default")
+			if err != nil {
+				t.Fatalf("LoadSession: %v", err)
+			}
+			if !st.SnapshotInitialized {
+				t.Fatal("snapshot not initialized")
+			}
+			if !equalStrings(st.AffectedWLCClusters, tt.wantAffected) || !equalStrings(st.PendingReadyVMReplacements, tt.wantPending) {
+				t.Fatalf("affected=%v pending=%v, want %v %v", st.AffectedWLCClusters, st.PendingReadyVMReplacements, tt.wantAffected, tt.wantPending)
+			}
+			ready, err := svc.checkWLCReadyTags(ctx, "host-1", tt.vms, inventory.host, logr.Discard())
+			if err != nil {
+				t.Fatalf("checkWLCReadyTags: %v", err)
+			}
+			if ready != tt.wantReady {
+				t.Fatalf("replacement gate ready=%v, want %v", ready, tt.wantReady)
+			}
+			// The empty gate is unchanged: the old record still blocks until it goes.
+			if remaining := emptyGateRemaining(tt.vms, false); len(remaining) != len(tt.vms) {
+				t.Fatalf("empty gate remaining=%d, want %d", len(remaining), len(tt.vms))
+			}
+		})
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestReplacementGateRequiresEveryAffectedWLC(t *testing.T) {
