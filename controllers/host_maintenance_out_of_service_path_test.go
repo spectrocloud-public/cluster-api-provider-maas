@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	conditions "sigs.k8s.io/cluster-api/util/conditions/deprecated/v1beta1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
@@ -1494,6 +1496,76 @@ func TestReconcileOutOfServiceHostReportsUnmanagedVMs(t *testing.T) {
 				t.Fatalf("the generic %s event must be replaced by the unmanaged-VM warning: %s", tc.notEvent, ev)
 			}
 		})
+	}
+}
+
+// PCP-8362: at the evacuation timeout an out-of-service host halts until an
+// operator acts (for example, a 1-CP WLC cannot replace its only CP). The
+// condition and event name the blocking VM and the skip-evacuation command for
+// this MaasMachine, like the planned path, and the event repeats every 30m.
+func TestReconcileOutOfServiceHostTimeoutNamesBlockersAndCommand(t *testing.T) {
+	inv := &fakeInventory{
+		vms: map[string][]maintenance.Machine{"host": {{SystemID: "vm1", Hostname: "vm-wlc-cp-stlsl",
+			Tags: []string{maintenance.TagVMControlPlane, "maas-lxd-wlc-abc"}}}},
+		hosts: map[string]maintenance.Machine{"host": {SystemID: "host", PowerType: "ipmi", Tags: []string{maintenance.TagHostOutOfService}}},
+	}
+	r, svc, mm, _ := verdictFixtureWith(t, inv)
+	since := time.Now().Add(-r.evacuationTimeout() - time.Minute)
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.reconcileOutOfServiceHost(context.Background(), mm, svc, "host", "op-1", since, logr.Discard()); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	reconcile()
+
+	got := &infrav1beta1.MaasMachine{}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(mm), got); err != nil {
+		t.Fatalf("get MaasMachine: %v", err)
+	}
+	cond := conditions.Get(got, infrav1beta1.HostEvacuationReadyCondition)
+	if cond == nil || cond.Reason != infrav1beta1.HostEvacuationTimedOutReason {
+		t.Fatalf("condition = %+v, want reason %s", cond, infrav1beta1.HostEvacuationTimedOutReason)
+	}
+	command := `kubectl annotate maasmachine mm -n ns ` + maintenance.SkipEvacuationAnnotation + `="timed-out"`
+	for _, want := range []string{"opID=op-1", "out-of-service host host evacuation timed out after " + r.evacuationTimeout().String(),
+		"1 VM(s) remaining (wlc-cp=1, unmanaged=0): vm-wlc-cp-stlsl (wlc-cp)", command} {
+		if !strings.Contains(cond.Message, want) {
+			t.Fatalf("condition message %q is missing %q", cond.Message, want)
+		}
+	}
+
+	ev := drainEvents(r)
+	if !strings.Contains(ev, EvacuationTimedOutEvent) || !strings.Contains(ev, "vm-wlc-cp-stlsl") || !strings.Contains(ev, command) {
+		t.Fatalf("EvacuationTimedOut event must carry the blocker and the command: %s", ev)
+	}
+
+	reconcile()
+	if ev := drainEvents(r); strings.Contains(ev, EvacuationTimedOutEvent) {
+		t.Fatalf("the event must not repeat within 30m: %s", ev)
+	}
+
+	key := evacuationStateKey(mm) + "|out-of-service-timeout"
+	r.evacuationState.states.Store(key, evacuationStateEntry{signature: "op-1", at: time.Now().Add(-evacuationHaltNoticeInterval - time.Minute)})
+	reconcile()
+	if ev := drainEvents(r); !strings.Contains(ev, EvacuationTimedOutEvent) || !strings.Contains(ev, command) {
+		t.Fatalf("the event must repeat after 30m: %s", ev)
+	}
+}
+
+// Both timeout paths build the same halt notice; only the subject differs.
+func TestEvacuationTimedOutMessage(t *testing.T) {
+	mm := &infrav1beta1.MaasMachine{ObjectMeta: metav1.ObjectMeta{Name: "host-mm", Namespace: "hcp"}}
+	vms := []maintenance.Machine{{SystemID: "vm1", Hostname: "cp-1", Tags: []string{maintenance.TagVMControlPlane, "maas-lxd-wlc-abc"}}}
+	planned := evacuationTimedOutMessage("op", "", 2*time.Hour, vms, mm)
+	want := `opID=op; evacuation timed out after 2h0m0s; 1 VM(s) remaining (wlc-cp=1, unmanaged=0): cp-1 (wlc-cp); ` +
+		`move or delete the VMs, or run: kubectl annotate maasmachine host-mm -n hcp ` + maintenance.SkipEvacuationAnnotation + `="timed-out"`
+	if planned != want {
+		t.Fatalf("planned message\n got %q\nwant %q", planned, want)
+	}
+	oos := evacuationTimedOutMessage("op", "out-of-service host h1 ", 2*time.Hour, vms, mm)
+	if oos != strings.Replace(want, "opID=op; ", "opID=op; out-of-service host h1 ", 1) {
+		t.Fatalf("out-of-service message differs from the planned one beyond its subject: %q", oos)
 	}
 }
 

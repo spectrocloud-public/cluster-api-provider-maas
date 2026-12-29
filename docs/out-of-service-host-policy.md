@@ -134,6 +134,15 @@ each VM is gone or orphaned:
 3. With only orphaned VMs left, the host completes. Its MaasMachine and Machine
    are removed and the MachineSet replaces it.
 
+A VM whose Machine is never deleted keeps blocking: for example, the only CP of
+a 1-CP WLC, which KCP cannot replace because no live CP is left to join. When
+the evacuation timeout (`--hmc-evacuation-timeout`, 2h) passes, the host halts
+with `EvacuationTimedOut`. Like a planned evacuation, the condition and the
+Warning event (repeated every 30m) name the blocking VMs and the command to
+unblock it: `kubectl annotate maasmachine <name> -n <namespace>
+maas.lxd.io/skip-evacuation="timed-out"`. For a 1-CP WLC, skip-evacuation, then
+restore the cluster.
+
 Orphaned records stop blocking a host's evacuation under the same test that
 orphaned them: the host has the verdict tag (even while it is on), or its power
 controller reports it off. Without either, they still block. Passing this gate
