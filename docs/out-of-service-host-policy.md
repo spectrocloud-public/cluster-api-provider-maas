@@ -157,14 +157,18 @@ VM Deployed when it refuses the release because LXD is unreachable). Its record
 still blocks the empty gate until its release completes.
 
 If the WLC deletes that CP just after the host recorded it, the WLC answers the
-session itself: while one of its CP Machines is deleting on a host with a live
-maintenance op, it has no other CP on that host, and its control plane is whole
-without the deleting CP (as many non-deleting CP Machines as KCP replicas, each
-Ready, NodeHealthy, UpToDate and EtcdMemberHealthy, KCP Available and not
-paused), it tags one healthy CP VM in the host's resource pool with the host's
-ready-op tag. It never does this on an out-of-service host or during a dry-run
-hold (no op tag). This needs the WLC's CAPMAAS to include it; a WLC without it
-still needs `maas.lxd.io/skip-evacuation` once its KCP is healthy.
+session itself. On each pass without a session of its own (every 5 minutes, or
+every 30 seconds while an acknowledgement waits), it looks for hosts with a live
+maintenance op in the resource pool of one of its CP VMs. For such a host with
+no non-deleting CP of this cluster on it, once its control plane is whole (as
+many non-deleting CP Machines as KCP replicas, each Ready, NodeHealthy, UpToDate
+and EtcdMemberHealthy, KCP Available and not paused), it tags one CP VM in the
+host's resource pool with the host's ready-op tag. This does not depend on the
+WLC seeing the old CP Machine while it is deleting. A session that never
+recorded this cluster ignores the tag, and the HCP deletes the ready-op tag when
+the session ends. It never does this on an out-of-service host or during a
+dry-run hold (no op tag). This needs the WLC's CAPMAAS to include it; a WLC
+without it still needs `maas.lxd.io/skip-evacuation` once its KCP is healthy.
 
 On completion, with `--hmc-out-of-service-host-mark-broken` (default on), the host is
 marked Broken in MAAS with the opID in the MAAS comment. MAAS releases a Deployed

@@ -214,18 +214,18 @@ func (r *VMEvacuationReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	// Step 3: No active session. First answer a host session for a CP this
-	// cluster already replaced on its own (its MachineHealthCheck deleted it):
-	// the steps below only evict CP Machines that are not deleting, so they never
-	// tag a replacement for it (PCP-8361).
-	cpDeleting := false
+	// Step 3: No active session. First answer a host session that may be waiting
+	// on a CP this cluster no longer has on that host (its MachineHealthCheck
+	// replaced it): the steps below only evict CP Machines that are not
+	// deleting, so they never tag a replacement for it (PCP-8361).
+	ackWaiting := false
 	if kcp, kerr := r.getKubeadmControlPlane(ctx, cluster); kerr != nil {
-		log.V(1).Info("KubeadmControlPlane not readable; skipping the acknowledgement of CPs replaced outside a session", "error", kerr.Error())
+		log.V(1).Info("KubeadmControlPlane not readable; skipping the acknowledgement of host sessions without a CP of this cluster", "error", kerr.Error())
 	} else {
 		var ackErr error
-		cpDeleting, ackErr = r.acknowledgeCPsReplacedOutsideSession(ctx, maasClient, cluster, kcp, log)
+		ackWaiting, ackErr = r.acknowledgeHostSessionsWithoutOurCP(ctx, maasClient, cluster, kcp, log)
 		if ackErr != nil {
-			log.Error(ackErr, "failed to acknowledge a host session for a CP replaced outside it")
+			log.Error(ackErr, "failed to acknowledge a host session without a CP of this cluster")
 		}
 	}
 
@@ -237,9 +237,9 @@ func (r *VMEvacuationReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if len(cpMachinesOnMaintenanceHosts) == 0 {
-		// No CP machines on maintenance hosts. While a CP Machine is deleting, look
-		// again soon: a host may take its session at any time.
-		if cpDeleting {
+		// No CP machines on maintenance hosts. While a host session waits for this
+		// cluster's acknowledgement, look again soon.
+		if ackWaiting {
 			return ctrl.Result{RequeueAfter: cpAckRequeue}, nil
 		}
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
