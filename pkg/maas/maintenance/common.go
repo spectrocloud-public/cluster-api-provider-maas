@@ -138,6 +138,7 @@ func machineFromClient(det maasclient.Machine) Machine {
 		ResourcePool: det.ResourcePoolName(),
 		FQDN:         det.FQDN(),
 		PowerState:   det.PowerState(),
+		Status:       det.State(),
 		PowerType:    det.PowerType(),
 		Hostname:     det.Hostname(),
 		IPAddresses:  convertIPAddresses(det.IPAddresses()),

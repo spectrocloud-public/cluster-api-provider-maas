@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/go-logr/logr"
 	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	maint "github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
+	"github.com/spectrocloud/maas-client-go/maasclient"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -44,6 +46,9 @@ type HostMaintenanceService struct {
 	// hostPower queries a host's power controller live. Nil means it cannot be
 	// read, so a host without the verdict tag is treated as in service.
 	hostPower func(ctx context.Context, systemID string) (string, error)
+	// vmEvents reads a VM's most recent MAAS events, newest first. Nil means
+	// they cannot be read, so a Deployed VM is treated as not being released.
+	vmEvents func(ctx context.Context, systemID string) ([]maasclient.Event, error)
 }
 
 // NewHostMaintenanceService creates a new host maintenance service.
@@ -61,6 +66,11 @@ func NewHostMaintenanceService(k8sClient client.Client, namespace string) (*Host
 			return queryHostPowerWithin(ctx, func(qctx context.Context) (string, error) {
 				return maasClient.Machines().Machine(systemID).QueryPowerState(qctx)
 			})
+		},
+		vmEvents: func(ctx context.Context, systemID string) ([]maasclient.Event, error) {
+			ectx, cancel := context.WithTimeout(ctx, vmEventsTimeout)
+			defer cancel()
+			return maasClient.Machines().Machine(systemID).Events(ectx, maint.ReleaseUnderwayEventsLimit)
 		},
 	}, nil
 }
@@ -133,6 +143,31 @@ func (s *HostMaintenanceService) CheckEvacuationGates(ctx context.Context, maasM
 
 	log.V(1).Info("All evacuation gates met", "host", hostSystemID, "outOfServiceHost", outOfServiceHost)
 	return true, vms, "", nil
+}
+
+// vmEventsTimeout bounds the MAAS event-log read for one VM at snapshot time.
+const vmEventsTimeout = 30 * time.Second
+
+// cpReleaseUnderway reports whether MAAS shows that a CP VM's release has already
+// started. A releasing status is enough. A VM MAAS still shows as Deployed is
+// checked against its event log: MAAS keeps the status Deployed when it refuses
+// a release (a pod VM whose LXD host is unreachable) but logs a "Releasing"
+// event. When the log cannot be read the VM is recorded, which keeps today's
+// behaviour.
+func (s *HostMaintenanceService) cpReleaseUnderway(ctx context.Context, vm maint.Machine, log logr.Logger) (bool, string) {
+	if underway, reason := maint.ReleaseUnderwayFromStatus(vm.Status); underway {
+		return true, reason
+	}
+	if !maint.NeedsReleaseEvents(vm.Status) || s.vmEvents == nil {
+		return false, ""
+	}
+	events, err := s.vmEvents(ctx, vm.SystemID)
+	if err != nil {
+		log.Info("Could not read a CP VM's MAAS events; recording it in the evacuation snapshot",
+			"vm", vm.SystemID, "error", err.Error())
+		return false, ""
+	}
+	return maint.ReleaseUnderwayFromEvents(events)
 }
 
 // queryHostPowerWithin runs a live power query bounded by
@@ -422,6 +457,17 @@ func (s *HostMaintenanceService) CaptureSnapshotForHost(
 	pending := make([]string, 0)
 	for _, vm := range vms {
 		if classifyMaintenanceVM(vm) != vmClassControlPlane {
+			continue
+		}
+		// A CP VM whose release has already started is being removed by its WLC
+		// outside this session: the WLC's MachineHealthCheck deleted it and KCP is
+		// replacing it. The WLC evacuation controller skips a deleting CP Machine,
+		// so it would never tag a replacement for this session, and the gate could
+		// only time out (PCP-8361). Leaving the host does not take a live CP away,
+		// and the empty gate still waits for the record to go.
+		if underway, reason := s.cpReleaseUnderway(ctx, vm, log); underway {
+			log.Info("Leaving a CP VM out of the evacuation snapshot: its release is already under way",
+				"host", hostSystemID, "opID", session.OpID, "vm", vm.SystemID, "reason", reason)
 			continue
 		}
 		clusterTag := ""

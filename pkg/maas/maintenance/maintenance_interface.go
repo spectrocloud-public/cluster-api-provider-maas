@@ -88,6 +88,8 @@ type Machine struct {
 	FQDN string
 	// PowerState is the power state of the machine.
 	PowerState string
+	// Status is the MAAS status name (for example "Deployed" or "Releasing").
+	Status string
 	// PowerType is the power type of the machine.
 	PowerType string
 	// Hostname is the hostname of the machine.
