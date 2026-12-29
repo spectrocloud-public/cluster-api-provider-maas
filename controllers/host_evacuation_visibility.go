@@ -122,6 +122,23 @@ func maintenanceVMName(vm maint.Machine) string {
 	}
 }
 
+// evacuationHaltNoticeInterval is how often a timed-out evacuation repeats its
+// EvacuationTimedOut event while it waits for an operator.
+const evacuationHaltNoticeInterval = 30 * time.Minute
+
+// evacuationTimedOutMessage is the condition and event message for a timed-out
+// evacuation, planned or out of service: the blocking VMs and the
+// skip-evacuation command for this host's MaasMachine. subject, when set,
+// prefixes "evacuation timed out" and ends with a space.
+func evacuationTimedOutMessage(opID, subject string, timeout time.Duration, vms []maint.Machine, maasMachine *infrav1beta1.MaasMachine) string {
+	detail := buildHostEvacuationMessage(opID, buildHostEvacuationSnapshot(vms))
+	detail = strings.TrimPrefix(detail, fmt.Sprintf("opID=%s; ", opID))
+	return fmt.Sprintf("opID=%s; %sevacuation timed out after %s; %s; move or delete the VMs, or run: "+
+		"kubectl annotate maasmachine %s -n %s %s=\"timed-out\"",
+		opID, subject, timeout, detail, maasMachine.Name, maasMachine.Namespace,
+		maint.SkipEvacuationAnnotation)
+}
+
 // buildHostEvacuationMessage is the condition message: opID, remaining count,
 // per-class counts and the first five VM names.
 func buildHostEvacuationMessage(opID string, snap hostEvacuationSnapshot) string {
