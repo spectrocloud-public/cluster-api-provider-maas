@@ -184,6 +184,9 @@ func (r *HMCMaintenanceReconciler) Reconcile(ctx context.Context, request ctrl.R
 	// Try ConfigMap
 	var configMap corev1.ConfigMap
 	if err := r.Get(ctx, request.NamespacedName, &configMap); err == nil {
+		if request.Name == maint.OutOfServiceHostPolicyConfigMap {
+			return r.reconcileOutOfServiceHostPolicy(ctx, &configMap)
+		}
 		// Successfully got ConfigMap, handle maintenance triggers
 		return r.reconcileConfigMap(ctx, request)
 	}
@@ -601,26 +604,70 @@ type outOfServiceHostEvaluation struct {
 // outOfServiceHostPolicyFor loads the effective policy, falling back to code defaults on any
 // read or parse failure. Invalid fields are reported once an hour per host.
 func (r *HMCMaintenanceReconciler) outOfServiceHostPolicyFor(ctx context.Context, namespace string, maasMachine *infrav1beta1.MaasMachine, log logr.Logger) maint.OutOfServiceHostPolicy {
-	load := r.outOfServiceHostPolicy
-	if load == nil {
-		load = func(ctx context.Context, ns string) (maint.OutOfServiceHostPolicy, []string) {
-			return maint.LoadOutOfServiceHostPolicy(ctx, r.Client, ns)
-		}
-	}
-	policy, warns := load(ctx, namespace)
+	policy, warns := r.loadOutOfServiceHostPolicy(ctx, namespace)
 	if len(warns) > 0 {
 		signature := strings.Join(warns, "; ")
 		if r.evacuationState.shouldEmit(evacuationStateKey(maasMachine)+"|out-of-service-host-policy", signature, time.Hour) {
 			log.Info("Out-of-service host policy: invalid or unknown fields use their defaults", "warnings", signature)
 			if r.Recorder != nil {
-				// Palette shows only the message, so it names the source and the fix.
-				r.Recorder.Eventf(maasMachine, corev1.EventTypeWarning, OutOfServiceHostPolicyIgnoredFieldsEvent,
-					"Out-of-service host policy (cluster.outOfServiceHostPolicy, ConfigMap %s/%s): ignored: %s. Unknown or invalid keys use their defaults; clamped keys use the stated limit.",
-					namespace, maint.OutOfServiceHostPolicyConfigMap, signature)
+				r.Recorder.Event(maasMachine, corev1.EventTypeWarning, OutOfServiceHostPolicyIgnoredFieldsEvent,
+					outOfServiceHostPolicyIgnoredMessage(namespace, signature))
 			}
 		}
 	}
 	return policy
+}
+
+func (r *HMCMaintenanceReconciler) loadOutOfServiceHostPolicy(ctx context.Context, namespace string) (maint.OutOfServiceHostPolicy, []string) {
+	if r.outOfServiceHostPolicy != nil {
+		return r.outOfServiceHostPolicy(ctx, namespace)
+	}
+	return maint.LoadOutOfServiceHostPolicy(ctx, r.Client, namespace)
+}
+
+// outOfServiceHostPolicyIgnoredMessage is the OutOfServiceHostPolicyIgnoredFields text.
+// Palette shows only the message, so it names the source and the fix.
+func outOfServiceHostPolicyIgnoredMessage(namespace, signature string) string {
+	return fmt.Sprintf("Out-of-service host policy (cluster.outOfServiceHostPolicy, ConfigMap %s/%s): ignored: %s. Unknown or invalid keys use their defaults; clamped keys use the stated limit.",
+		namespace, maint.OutOfServiceHostPolicyConfigMap, signature)
+}
+
+// reconcileOutOfServiceHostPolicy reports an invalid policy as soon as the ConfigMap
+// is written (and once at controller start, from the initial list), instead of only
+// when a host is next evaluated, which may be during a real host failure (PCP-8363).
+// The event goes on the namespace's MaasCluster, or on the ConfigMap if there is none.
+func (r *HMCMaintenanceReconciler) reconcileOutOfServiceHostPolicy(ctx context.Context, cm *corev1.ConfigMap) (ctrl.Result, error) {
+	key := cm.Namespace + "|out-of-service-host-policy-configmap"
+	_, warns := r.loadOutOfServiceHostPolicy(ctx, cm.Namespace)
+	if len(warns) == 0 {
+		// Valid again: a later mistake with the same text is reported at once.
+		r.evacuationState.forget(key)
+		return ctrl.Result{}, nil
+	}
+	signature := strings.Join(warns, "; ")
+	if !r.evacuationState.shouldEmit(key, signature, time.Hour) {
+		return ctrl.Result{}, nil
+	}
+	r.Log.Info("Out-of-service host policy: invalid or unknown fields use their defaults",
+		"namespace", cm.Namespace, "warnings", signature)
+	if r.Recorder == nil {
+		return ctrl.Result{}, nil
+	}
+	clusters := &infrav1beta1.MaasClusterList{}
+	if err := r.List(ctx, clusters, client.InNamespace(cm.Namespace)); err != nil {
+		// Forget the signature so the retry reports it.
+		r.evacuationState.forget(key)
+		return ctrl.Result{}, err
+	}
+	msg := outOfServiceHostPolicyIgnoredMessage(cm.Namespace, signature)
+	if len(clusters.Items) == 0 {
+		r.Recorder.Event(cm, corev1.EventTypeWarning, OutOfServiceHostPolicyIgnoredFieldsEvent, msg)
+		return ctrl.Result{}, nil
+	}
+	for i := range clusters.Items {
+		r.Recorder.Event(&clusters.Items[i], corev1.EventTypeWarning, OutOfServiceHostPolicyIgnoredFieldsEvent, msg)
+	}
+	return ctrl.Result{}, nil
 }
 
 // guardOptionsFor builds the guard peer set from the policy and the host's placement.
@@ -2037,7 +2084,7 @@ func (r *HMCMaintenanceReconciler) SetupWithManager(ctx context.Context, mgr ctr
 		Watches(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-				if obj.GetName() == maint.SessionCMName {
+				if obj.GetName() == maint.SessionCMName || obj.GetName() == maint.OutOfServiceHostPolicyConfigMap {
 					return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}}}
 				}
 				return nil

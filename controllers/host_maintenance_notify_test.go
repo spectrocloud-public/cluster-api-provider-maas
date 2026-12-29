@@ -7,6 +7,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	infrav1beta1 "github.com/spectrocloud/cluster-api-provider-maas/api/v1beta1"
 	"github.com/spectrocloud/cluster-api-provider-maas/pkg/maas/maintenance"
 )
 
@@ -184,5 +192,98 @@ func TestOutOfServiceHostEvidence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// PCP-8363: an invalid policy is reported when the ConfigMap is written, without
+// waiting for a host to be evaluated.
+func policyConfigMapFixture(t *testing.T, policyYAML string, objs ...client.Object) (*HMCMaintenanceReconciler, *corev1.ConfigMap) {
+	t.Helper()
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: maintenance.OutOfServiceHostPolicyConfigMap, Namespace: "ns"},
+		Data:       map[string]string{maintenance.OutOfServiceHostPolicyDataKey: policyYAML},
+	}
+	objs = append(objs, cm)
+	r, _ := testHMC(fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...), &outOfServicePathTags{}, &fakeInventory{})
+	// Read the real ConfigMap, not the test default policy.
+	r.outOfServiceHostPolicy = nil
+	return r, cm
+}
+
+func reconcilePolicyConfigMap(t *testing.T, r *HMCMaintenanceReconciler) {
+	t.Helper()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: maintenance.OutOfServiceHostPolicyConfigMap}}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPolicyConfigMapInvalidReportedOnMaasCluster(t *testing.T) {
+	mc := &infrav1beta1.MaasCluster{ObjectMeta: metav1.ObjectMeta{Name: "hcp", Namespace: "ns"}}
+	r, _ := policyConfigMapFixture(t, "dryRun: true\ngracePeriod: 1m\nbogusKey: 1\nlxd:\n  unknownNested: x\n", mc)
+
+	reconcilePolicyConfigMap(t, r)
+	events := drainEvents(r)
+	if strings.Count(events, OutOfServiceHostPolicyIgnoredFieldsEvent) != 1 {
+		t.Fatalf("want one ignored-fields event, got:\n%s", events)
+	}
+	for _, want := range []string{
+		"Warning " + OutOfServiceHostPolicyIgnoredFieldsEvent,
+		"ConfigMap ns/" + maintenance.OutOfServiceHostPolicyConfigMap,
+		"bogusKey: unknown field",
+		"lxd.unknownNested: unknown field",
+		"gracePeriod: clamped",
+	} {
+		if !strings.Contains(events, want) {
+			t.Errorf("event missing %q:\n%s", want, events)
+		}
+	}
+
+	// A resync with the same warnings is not reported again.
+	reconcilePolicyConfigMap(t, r)
+	if events := drainEvents(r); events != "" {
+		t.Fatalf("same warnings must not repeat on resync, got:\n%s", events)
+	}
+}
+
+func TestPolicyConfigMapChangedWarningsReportedAtOnce(t *testing.T) {
+	mc := &infrav1beta1.MaasCluster{ObjectMeta: metav1.ObjectMeta{Name: "hcp", Namespace: "ns"}}
+	r, cm := policyConfigMapFixture(t, "bogusKey: 1\n", mc)
+	reconcilePolicyConfigMap(t, r)
+	_ = drainEvents(r)
+
+	cm.Data[maintenance.OutOfServiceHostPolicyDataKey] = "otherKey: 1\n"
+	if err := r.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePolicyConfigMap(t, r)
+	if events := drainEvents(r); !strings.Contains(events, "otherKey: unknown field") {
+		t.Fatalf("changed warnings must be reported at once, got:\n%s", events)
+	}
+
+	// Fixed, then the first mistake again: reported at once, not held for an hour.
+	cm.Data[maintenance.OutOfServiceHostPolicyDataKey] = "dryRun: true\n"
+	if err := r.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePolicyConfigMap(t, r)
+	if events := drainEvents(r); events != "" {
+		t.Fatalf("a valid policy must not send an event, got:\n%s", events)
+	}
+	cm.Data[maintenance.OutOfServiceHostPolicyDataKey] = "otherKey: 1\n"
+	if err := r.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePolicyConfigMap(t, r)
+	if events := drainEvents(r); !strings.Contains(events, "otherKey: unknown field") {
+		t.Fatalf("a mistake repeated after a fix must be reported at once, got:\n%s", events)
+	}
+}
+
+func TestPolicyConfigMapWithoutMaasClusterReportedOnConfigMap(t *testing.T) {
+	r, _ := policyConfigMapFixture(t, "bogusKey: 1\n")
+	reconcilePolicyConfigMap(t, r)
+	if events := drainEvents(r); strings.Count(events, OutOfServiceHostPolicyIgnoredFieldsEvent) != 1 {
+		t.Fatalf("want one ignored-fields event with no MaasCluster, got:\n%s", events)
 	}
 }
