@@ -312,17 +312,50 @@ func (r *MaasMachineReconciler) orphanEligible(
 	cfg maint.ReleaseConfig,
 	state releaseAttempts,
 ) bool {
+	due, ok := orphanWindowOpens(machineScope, cfg, state)
+	return ok && !time.Now().Before(due)
+}
+
+// orphanWindowOpens is when the current failure sequence becomes old enough to
+// orphan the VM. ok is false when the sequence cannot orphan at all.
+func orphanWindowOpens(
+	machineScope *scope.MachineScope,
+	cfg maint.ReleaseConfig,
+	state releaseAttempts,
+) (time.Time, bool) {
 	if !cfg.OrphanOnOutOfServiceHost || state.SubmitOK || !machineScope.GetDynamicLXD() {
-		return false
+		return time.Time{}, false
 	}
 	if !eligibleReleaseClass(state.Class) || state.EligibleSince == "" {
-		return false
+		return time.Time{}, false
 	}
 	first, err := time.Parse(time.RFC3339, state.EligibleSince)
-	if err != nil || time.Since(first) < cfg.OutOfServiceParentReleaseGrace {
-		return false
+	if err != nil {
+		return time.Time{}, false
 	}
-	return true
+	return first.Add(cfg.OutOfServiceParentReleaseGrace), true
+}
+
+// retryReleaseBeforeOrphan backs off a failed release like retryReleaseWithState,
+// but wakes when the orphan window opens if that comes first. The orphan check
+// runs only on a failed attempt, so with the full backoff (up to 10m) an orphan
+// that was due waited for it: 8m32s late in the TC9 upgrade run.
+func (r *MaasMachineReconciler) retryReleaseBeforeOrphan(
+	ctx context.Context,
+	machineScope *scope.MachineScope,
+	cfg maint.ReleaseConfig,
+	state releaseAttempts,
+	cause error,
+) (ctrl.Result, error) {
+	d := releaseBackoff(state, cfg)
+	if due, ok := orphanWindowOpens(machineScope, cfg, state); ok {
+		// EligibleSince has second precision; the extra second makes sure the
+		// window is open when the attempt runs.
+		if wait := time.Until(due) + time.Second; wait > 0 && wait < d {
+			d = wait
+		}
+	}
+	return r.retryReleaseAfter(ctx, machineScope.MaasMachine, state, cause, d)
 }
 
 // orphanOnOutOfServiceParent releases the finalizer and leaves the MAAS record when
@@ -539,7 +572,7 @@ func (r *MaasMachineReconciler) retryPollFailure(
 			return ctrl.Result{}, true, nil
 		}
 	}
-	res, err := r.retryReleaseWithState(ctx, machineScope.MaasMachine, state, cause)
+	res, err := r.retryReleaseBeforeOrphan(ctx, machineScope, cfg, state, cause)
 	return res, false, err
 }
 
