@@ -754,6 +754,53 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 	}
 }
 
+// A rolled-back release waits the submit backoff before the next attempt, and
+// the orphan check runs only on that attempt. In the TC9 upgrade run the orphan
+// window opened during an 8m backoff and the orphan came 8m32s late. The retry
+// now wakes when the window opens, unless the backoff ends first.
+func TestReleaseRetryWakesWhenOrphanWindowOpens(t *testing.T) {
+	outOfService := maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"}
+	live := maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"}
+	for _, tc := range []struct {
+		name     string
+		count    int           // failed attempts so far; the backoff is 1, 2, 4, 8, then 10m (±20%)
+		eligible time.Duration // age of the orphan sequence; the window opens at 10m
+		parent   maasmachine.ParentHostInfo
+		min, max time.Duration
+	}{
+		// 8m backoff, window opens in 3m: wake at the window.
+		{"window opens before the backoff ends", 4, 7 * time.Minute, outOfService, 2*time.Minute + 50*time.Second, 3*time.Minute + 2*time.Second},
+		// 1m backoff, window opens in 7m: the backoff is unchanged.
+		{"backoff ends first", 1, 3 * time.Minute, outOfService, 48 * time.Second, 72 * time.Second},
+		// Window already open but the parent is live: no orphan, normal backoff.
+		{"window open, parent live", 4, 12 * time.Minute, live, 384 * time.Second, 576 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := time.Now().Add(-tc.eligible).UTC().Format(time.RFC3339)
+			mm := deletingVM("rollback", tc.eligible)
+			mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+				`{"class":"submitted","count":%d,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`,
+				tc.count, first, first, first)}
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+			// MAAS rolled the release back to Deployed.
+			svc := &fakeReleaseService{parent: tc.parent, state: infrav1beta1.MachineStateDeployed}
+			res, orphaned, err := runRelease(t, r, mm, svc)
+			if err != nil || orphaned {
+				t.Fatalf("orphaned=%v err=%v", orphaned, err)
+			}
+			if res.after < tc.min || res.after > tc.max {
+				t.Fatalf("requeue=%s, want %s to %s", res.after, tc.min, tc.max)
+			}
+			state := r.loadReleaseAttempts(mm)
+			next, perr := time.Parse(time.RFC3339, state.NextAttempt)
+			if perr != nil || time.Until(next) > tc.max+time.Second {
+				t.Fatalf("nextAttempt=%q, want within %s", state.NextAttempt, tc.max)
+			}
+		})
+	}
+}
+
 // Review on #474: a MAAS 5xx while releasing a VM counts toward the parent
 // host's placement cooldown for the cluster; a timeout does not.
 func TestReleaseServerErrorCountsTowardParentCooldown(t *testing.T) {
