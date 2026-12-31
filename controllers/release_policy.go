@@ -168,6 +168,17 @@ func (r *MaasMachineReconciler) releaseMachineWithPolicy(
 		return ctrl.Result{RequeueAfter: cfg.InitialBackoff}, false, nil
 	}
 
+	// The last attempt failed and its orphan window is now open: this is the
+	// reconcile retryReleaseBeforeOrphan woke for. Orphan before submitting
+	// again. A new submit would delay the check by a poll interval, and an
+	// ineligible answer (a 409, say) would reset the window.
+	if r.orphanEligible(machineScope, cfg, state) {
+		if r.orphanOnOutOfServiceParent(ctx, machineScope, machineSvc, m, state, cfg,
+			fmt.Errorf("release did not take (state=%s)", st)) {
+			return ctrl.Result{}, true, nil
+		}
+	}
+
 	releaseErase := eraseMode
 	if skip {
 		releaseErase = infrav1beta1.EraseModeNone
@@ -347,15 +358,15 @@ func (r *MaasMachineReconciler) retryReleaseBeforeOrphan(
 	state releaseAttempts,
 	cause error,
 ) (ctrl.Result, error) {
-	d := releaseBackoff(state, cfg)
-	if due, ok := orphanWindowOpens(machineScope, cfg, state); ok {
+	var untilOrphan time.Duration
+	// Only while the window is still closed: once it is open, this attempt
+	// already ran the orphan check, so the normal backoff applies.
+	if due, ok := orphanWindowOpens(machineScope, cfg, state); ok && time.Now().Before(due) {
 		// EligibleSince has second precision; the extra second makes sure the
 		// window is open when the attempt runs.
-		if wait := time.Until(due) + time.Second; wait > 0 && wait < d {
-			d = wait
-		}
+		untilOrphan = time.Until(due) + time.Second
 	}
-	return r.retryReleaseAfter(ctx, machineScope.MaasMachine, state, cause, d)
+	return r.retryReleaseUntil(ctx, machineScope.MaasMachine, state, cause, releaseBackoff(state, cfg), untilOrphan)
 }
 
 // orphanOnOutOfServiceParent releases the finalizer and leaves the MAAS record when
@@ -613,6 +624,21 @@ func (r *MaasMachineReconciler) retryReleaseAfter(
 	cause error,
 	d time.Duration,
 ) (ctrl.Result, error) {
+	return r.retryReleaseUntil(ctx, mm, state, cause, d, 0)
+}
+
+// retryReleaseUntil is retryReleaseAfter with a ceiling: when maxWait > 0 the
+// next attempt runs within maxWait, even after ReleaseStuck has stretched the
+// wait to MaxBackoff. The retry budget counts from the first failure and the
+// orphan window from the first eligible one, so the budget can run out first.
+func (r *MaasMachineReconciler) retryReleaseUntil(
+	ctx context.Context,
+	mm *infrav1beta1.MaasMachine,
+	state releaseAttempts,
+	cause error,
+	d time.Duration,
+	maxWait time.Duration,
+) (ctrl.Result, error) {
 	cfg := r.releaseConfig()
 	if r.reportReleaseStuckIfNeeded(ctx, mm, &state, cfg) {
 		d = cfg.MaxBackoff
@@ -621,6 +647,9 @@ func (r *MaasMachineReconciler) retryReleaseAfter(
 			clusterv1.ConditionSeverityWarning,
 			fmt.Sprintf("release failed (%s, attempt %d, first failure %s): %v",
 				state.Class, state.Count, state.FirstFailure, cause))
+	}
+	if maxWait > 0 && maxWait < d {
+		d = maxWait
 	}
 	r.deferRelease(&state, d)
 	r.saveReleaseAttempts(ctx, mm, state)
