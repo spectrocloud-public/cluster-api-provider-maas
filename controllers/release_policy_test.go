@@ -726,8 +726,10 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 		`{"class":"failed-releasing","count":3,"firstFailure":%q,"eligibleSince":%q}`, first, first)}
 	r, _ := newReleaseTestReconciler(t, mm, true)
 	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	// The parent has no verdict yet, so the window is open but nothing orphans
+	// before the submit; the verdict lands before the poll.
 	svc := &fakeReleaseService{
-		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"},
 		state:      infrav1beta1.MachineStateDeployed,
 		releaseErr: errors.New("status: 500, message: ExitError: exit status 1"),
 	}
@@ -735,6 +737,7 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 	if err != nil || orphaned {
 		t.Fatalf("an ambiguous submit must poll before orphaning: orphaned=%v err=%v", orphaned, err)
 	}
+	svc.parent = maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"}
 	if res.after > 72*time.Second {
 		t.Fatalf("requeue after an ambiguous submit = %s, want the poll interval, not the submit backoff", res.after)
 	}
@@ -751,6 +754,153 @@ func TestReleaseAmbiguousSubmitPollsSoon(t *testing.T) {
 	}
 	if svc.releaseCalls != 1 {
 		t.Fatalf("release calls=%d, want no second submit before the poll", svc.releaseCalls)
+	}
+}
+
+// A rolled-back release waits the submit backoff before the next attempt, and
+// the orphan check runs only on that attempt. In the TC9 upgrade run the orphan
+// window opened during an 8m backoff and the orphan came 8m32s late. The retry
+// now wakes when the window opens, unless the backoff ends first.
+func TestReleaseRetryWakesWhenOrphanWindowOpens(t *testing.T) {
+	outOfService := maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"}
+	live := maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"}
+	for _, tc := range []struct {
+		name     string
+		count    int           // failed attempts so far; the backoff is 1, 2, 4, 8, then 10m (±20%)
+		eligible time.Duration // age of the orphan sequence; the window opens at 10m
+		parent   maasmachine.ParentHostInfo
+		min, max time.Duration
+	}{
+		// 8m backoff, window opens in 3m: wake at the window.
+		{"window opens before the backoff ends", 4, 7 * time.Minute, outOfService, 2*time.Minute + 50*time.Second, 3*time.Minute + 2*time.Second},
+		// 1m backoff, window opens in 7m: the backoff is unchanged.
+		{"backoff ends first", 1, 3 * time.Minute, outOfService, 48 * time.Second, 72 * time.Second},
+		// Window already open but the parent is live: no orphan, normal backoff.
+		{"window open, parent live", 4, 12 * time.Minute, live, 384 * time.Second, 576 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := time.Now().Add(-tc.eligible).UTC().Format(time.RFC3339)
+			mm := deletingVM("rollback", tc.eligible)
+			mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+				`{"class":"submitted","count":%d,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`,
+				tc.count, first, first, first)}
+			r, _ := newReleaseTestReconciler(t, mm, true)
+			r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+			// MAAS rolled the release back to Deployed.
+			svc := &fakeReleaseService{parent: tc.parent, state: infrav1beta1.MachineStateDeployed}
+			res, orphaned, err := runRelease(t, r, mm, svc)
+			if err != nil || orphaned {
+				t.Fatalf("orphaned=%v err=%v", orphaned, err)
+			}
+			if res.after < tc.min || res.after > tc.max {
+				t.Fatalf("requeue=%s, want %s to %s", res.after, tc.min, tc.max)
+			}
+			state := r.loadReleaseAttempts(mm)
+			next, perr := time.Parse(time.RFC3339, state.NextAttempt)
+			if perr != nil || time.Until(next) > tc.max+time.Second {
+				t.Fatalf("nextAttempt=%q, want within %s", state.NextAttempt, tc.max)
+			}
+		})
+	}
+}
+
+// The reconcile that wakes when the orphan window opens orphans before it
+// submits again (review on #491). A new submit would wait a poll interval for
+// the check, and an ineligible answer such as a 409 would reset the window.
+func TestReleaseWakeOrphansBeforeResubmit(t *testing.T) {
+	first := time.Now().Add(-11 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("woken", 11*time.Minute)
+	// State a failed poll leaves behind: release not in flight, eligible class.
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"failed-releasing","count":4,"firstFailure":%q,"eligibleSince":%q}`, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent:     maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
+		state:      infrav1beta1.MachineStateDeployed,
+		releaseErr: errors.New("status: 409 conflict"),
+	}
+	_, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || !orphaned {
+		t.Fatalf("orphaned=%v err=%v, want the orphan on the woken reconcile", orphaned, err)
+	}
+	if svc.releaseCalls != 0 {
+		t.Fatalf("release calls=%d, want no new submit before the orphan", svc.releaseCalls)
+	}
+}
+
+// With the parent still live, the woken reconcile submits again as before.
+func TestReleaseWakeResubmitsWhenParentLive(t *testing.T) {
+	first := time.Now().Add(-11 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("woken-live", 11*time.Minute)
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"failed-releasing","count":4,"firstFailure":%q,"eligibleSince":%q}`, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"},
+		state:  infrav1beta1.MachineStateDeployed,
+	}
+	_, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	if svc.releaseCalls != 1 {
+		t.Fatalf("release calls=%d, want the normal resubmit", svc.releaseCalls)
+	}
+}
+
+// An orphan declined in the first second after the window opens (the parent is
+// live) keeps the normal backoff instead of retrying within a second (review on
+// #491).
+func TestReleaseDeclinedOrphanKeepsBackoff(t *testing.T) {
+	// The window opened up to a second ago (EligibleSince has second precision).
+	first := time.Now().Truncate(time.Second).Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("declined", 10*time.Minute)
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"submitted","count":4,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`,
+		first, first, first)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", PowerState: "on"},
+		state:  infrav1beta1.MachineStateDeployed,
+	}
+	res, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	if res.after < 384*time.Second {
+		t.Fatalf("requeue=%s, want the 8m backoff (±20%%)", res.after)
+	}
+}
+
+// The retry budget counts from the first failure and the orphan window from the
+// first eligible one. When the budget runs out first, ReleaseStuck stretches the
+// wait to MaxBackoff, but the wake for the orphan window still applies (review
+// on #491).
+func TestReleaseStuckKeepsOrphanWake(t *testing.T) {
+	firstFailure := time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
+	eligible := time.Now().Add(-7 * time.Minute).UTC().Format(time.RFC3339)
+	mm := deletingVM("stuck-wake", 31*time.Minute)
+	mm.Annotations = map[string]string{ReleaseAttemptsAnnotation: fmt.Sprintf(
+		`{"class":"submitted","count":4,"firstFailure":%q,"eligibleSince":%q,"submitted":true,"submitTime":%q}`,
+		firstFailure, eligible, eligible)}
+	r, _ := newReleaseTestReconciler(t, mm, true)
+	r.OutOfServiceParentReleaseGrace = 10 * time.Minute
+	svc := &fakeReleaseService{
+		parent: maasmachine.ParentHostInfo{SystemID: "host-1", Tags: []string{maint.TagHostNoSchedule, maint.TagHostOutOfService}, PowerState: "on"},
+		state:  infrav1beta1.MachineStateDeployed,
+	}
+	res, orphaned, err := runRelease(t, r, mm, svc)
+	if err != nil || orphaned {
+		t.Fatalf("orphaned=%v err=%v", orphaned, err)
+	}
+	if !r.loadReleaseAttempts(mm).StuckNotified {
+		t.Fatal("want ReleaseStuck reported: the budget is spent")
+	}
+	if res.after < 2*time.Minute+50*time.Second || res.after > 3*time.Minute+2*time.Second {
+		t.Fatalf("requeue=%s, want the orphan window (~3m), not MaxBackoff", res.after)
 	}
 }
 
